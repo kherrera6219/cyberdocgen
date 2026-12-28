@@ -178,7 +178,7 @@ jobs:
 
       - name: Upload audit results
         if: always()
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: npm-audit-results
           path: npm-audit-results.json
@@ -237,7 +237,7 @@ jobs:
           echo "SBOM generated — $(jq '.components | length' sbom.cdx.json) components"
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: sbom-${{ github.sha }}
           path: sbom.cdx.json
@@ -280,7 +280,7 @@ jobs:
           VITE_BUILD_SHA: ${{ github.sha }}
 
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: dist-${{ github.sha }}
           path: dist/
@@ -324,7 +324,7 @@ jobs:
 
       - name: Upload Playwright report
         if: always()
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: playwright-report-${{ github.sha }}
           path: playwright-report/
@@ -373,7 +373,7 @@ jobs:
 
       - name: Upload signed Windows artifacts
         if: always()
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: windows-release-${{ github.ref_name }}
           path: dist/release/
@@ -381,7 +381,7 @@ jobs:
 
       - name: Upload signature verification report
         if: always()
-        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        uses: actions/upload-artifact@v7.0.2 # dependabot-managed
         with:
           name: windows-signature-report-${{ github.ref_name }}
           path: artifacts/signature-reports/*.json
