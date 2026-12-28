@@ -32,7 +32,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -64,7 +64,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -111,7 +111,7 @@ jobs:
       security-events: write
       actions: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -145,7 +145,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -192,7 +192,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -217,7 +217,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -253,7 +253,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -296,7 +296,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -341,7 +341,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed

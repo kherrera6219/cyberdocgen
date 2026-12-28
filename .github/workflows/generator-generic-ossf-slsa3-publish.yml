@@ -18,7 +18,7 @@ jobs:
       digests: ${{ steps.hash.outputs.digests }}
 
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
