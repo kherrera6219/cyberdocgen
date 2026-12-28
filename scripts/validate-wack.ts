@@ -581,13 +581,19 @@ async function validateWACK() {
     logger.warn('! Package.json "main" does not point to dist/electron/main.js');
   }
 
+  const buildWinScript = packageJson.scripts?.['build:win'];
+  const buildWinReleaseScript = packageJson.scripts?.['build:win:release'];
   const hasWindowsBuildScript =
-    typeof packageJson.scripts?.['build:win'] === 'string' &&
-    packageJson.scripts['build:win'].includes('electron-builder');
+    (typeof buildWinScript === 'string' &&
+      (buildWinScript.includes('electron-builder') || buildWinScript.includes('build:win:release'))) ||
+    (typeof buildWinReleaseScript === 'string' &&
+      buildWinReleaseScript.includes('electron-builder'));
   if (hasWindowsBuildScript) {
-    logger.info('✓ Windows build script configured (build:win)');
+    logger.info(
+      `✓ Windows build script configured (${buildWinScript ? 'build:win' : 'build:win:release'})`,
+    );
   } else {
-    logger.error('✗ Missing or invalid "build:win" script in package.json');
+    logger.error('✗ Missing or invalid "build:win" / "build:win:release" script in package.json');
     errors++;
   }
 

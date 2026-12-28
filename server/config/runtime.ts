@@ -126,6 +126,22 @@ function resolveLocalMigrationsPath(): string | undefined {
   return fallbackMigrationCandidates.find((candidate) => fs.existsSync(candidate));
 }
 
+function resolvePostgresMigrationsPath(): string {
+  const configuredMigrationsPath =
+    process.env.MIGRATIONS_PATH?.trim() ||
+    process.env.POSTGRES_MIGRATIONS_PATH?.trim();
+  if (configuredMigrationsPath) {
+    return path.resolve(configuredMigrationsPath);
+  }
+
+  const distMigrationsPath = path.resolve(process.cwd(), 'dist', 'migrations', 'postgres');
+  if (fs.existsSync(distMigrationsPath)) {
+    return distMigrationsPath;
+  }
+
+  return path.resolve(process.cwd(), 'server', 'migrations', 'postgres');
+}
+
 function buildCloudModeConfig(): RuntimeConfig {
   const port = parseValidPort(process.env.PORT, 5000);
   const configuredBaseUrl = process.env.BASE_URL?.trim();
@@ -143,7 +159,7 @@ function buildCloudModeConfig(): RuntimeConfig {
     database: {
       type: 'postgres',
       connection: process.env.DATABASE_URL,
-      migrationsPath: 'server/migrations/postgres',
+      migrationsPath: resolvePostgresMigrationsPath(),
     },
     storage: {
       type: 'cloud',

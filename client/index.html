@@ -4,13 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CyberDocGen - Enterprise Compliance Management</title>
-    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="apple-touch-icon" href="/icons/app-icon.svg" />
 
-    <!-- Content Security Policy (Defense-in-Depth, Zero External Font/Third-Party Script Egress) -->
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' https://*.ingest.sentry.io https://*.ingest.us.sentry.io; object-src 'none'; base-uri 'self'; form-action 'self';"
-    />
+    <!-- Content Security Policy is enforced authoritatively via server HTTP headers -->
 
     <!-- PWA Meta Tags -->
     <meta name="theme-color" content="#2563eb" media="(prefers-color-scheme: light)" />

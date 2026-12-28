@@ -1,8 +1,17 @@
-import OpenAI from "openai";
-import Anthropic from '@anthropic-ai/sdk';
 import { type CompanyProfile } from "@shared/schema";
 import { logger } from "../utils/logger";
 import { getOpenAIClient, getAnthropicClient } from "./aiClients";
+
+function extractAnthropicText(
+  content: ReadonlyArray<{ type?: string; text?: string }> | undefined
+): string {
+  if (!Array.isArray(content)) return "";
+  const textBlock = content.find(
+    (block): block is { type: "text"; text: string } =>
+      block?.type === "text" && typeof block.text === "string"
+  );
+  return textBlock?.text ?? "";
+}
 
 export interface DocumentAnalysisResult {
   summary: string;
@@ -72,7 +81,10 @@ Focus on cybersecurity, data protection, and compliance aspects.`;
         }]
       });
 
-      const analysisText = (response.content[0] as any).text;
+      const analysisText = extractAnthropicText(response.content);
+      if (!analysisText) {
+        return this.parseAnalysisText("", filename);
+      }
       
       // Parse JSON response or create structured response
       try {
@@ -115,7 +127,7 @@ Only include fields with actual values found in the document.`;
         max_tokens: 1000
       });
 
-      return JSON.parse(response.choices[0].message.content || "{}");
+      return JSON.parse(response.choices?.[0]?.message?.content || "{}");
     } catch (error) {
       logger.error("Company profile extraction failed:", error);
       return {};
@@ -132,7 +144,11 @@ Only include fields with actual values found in the document.`;
         input: content,
       });
 
-      return response.data[0].embedding;
+      const embedding = response.data?.[0]?.embedding;
+      if (!embedding) {
+        throw new Error("OpenAI returned an empty embedding payload");
+      }
+      return embedding;
     } catch (error) {
       logger.error("Embedding generation failed:", error);
       throw new Error("Failed to generate embeddings");
@@ -147,11 +163,7 @@ Only include fields with actual values found in the document.`;
     ragContexts: RAGContext[],
     topK: number = 5
   ): Promise<RAGContext[]> {
-    // Generate query embedding
-    const queryEmbedding = await this.generateEmbeddings(query);
-    
-    // In a production system, this would use a vector database
-    // For now, we'll use a simple text similarity approach
+    // HIGH-04: Avoid discarding paid OpenAI embedding calls; rank using lightweight text similarity
     const similarities = ragContexts.map(context => ({
       context,
       score: this.calculateTextSimilarity(query, context.content)
@@ -200,7 +212,7 @@ Keep the response focused and actionable.`;
         }]
       });
 
-      return (response.content[0] as any).text;
+      return extractAnthropicText(response.content);
     } catch (error) {
       logger.error("RAG insights generation failed:", error);
       throw new Error("Failed to generate insights");

@@ -43,7 +43,13 @@ export function ComplianceInsights({
         method: "POST", 
         body: { companyProfileId, framework }
       });
-      return response;
+      const payload = response?.data ?? response ?? {};
+      return {
+        riskScore: Number(payload.riskScore ?? 0),
+        keyRisks: Array.isArray(payload.keyRisks) ? payload.keyRisks : [],
+        recommendations: Array.isArray(payload.recommendations) ? payload.recommendations : [],
+        priorityActions: Array.isArray(payload.priorityActions) ? payload.priorityActions : [],
+      };
     },
     onSuccess: (data: ComplianceInsightsData) => {
       setInsights(data);

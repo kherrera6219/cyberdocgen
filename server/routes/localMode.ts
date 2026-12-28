@@ -9,7 +9,7 @@
  * - Storage statistics
  */
 
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -21,6 +21,7 @@ import { backupLocalDatabase, restoreLocalDatabase, runLocalDatabaseMaintenance 
 import type { IDbProvider, IStorageProvider } from '../providers/interfaces';
 import type { PgliteDbStats } from '../providers/db/pglite';
 import { logger } from '../utils/logger';
+import { safeCompareStrings } from '../utils/cryptoCompare';
 
 const router = express.Router();
 type SupportedApiKeyProvider = 'OPENAI' | 'ANTHROPIC' | 'GOOGLE_AI';
@@ -28,6 +29,93 @@ const SUPPORTED_API_KEY_PROVIDERS = new Set<SupportedApiKeyProvider>(['OPENAI', 
 const MAX_API_KEY_LENGTH = 4096;
 const MAX_PATH_LENGTH = 1024;
 const isTestRuntime = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+
+function isLoopbackAddress(rawIp: string | undefined): boolean {
+  if (!rawIp) {
+    return false;
+  }
+  const normalized = rawIp.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1' ||
+    normalized === 'localhost'
+  );
+}
+
+function isLoopbackOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) {
+    return true;
+  }
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * OPS-H7: Loopback-only graceful shutdown handler for local desktop / stop.bat.
+ * Verifies local mode, loopback client address, non-cross-site origin, and LOCAL_IPC_TOKEN when configured.
+ */
+export function handleLocalShutdown(req: Request, res: Response): void {
+  if (!isLocalMode()) {
+    res.status(403).json({
+      error: 'This endpoint is only available in local mode',
+    });
+    return;
+  }
+
+  const remoteIp = req.socket?.remoteAddress || req.ip;
+  if (!isLoopbackAddress(remoteIp)) {
+    logger.warn('Rejected non-loopback shutdown request', { remoteIp });
+    res.status(403).json({
+      error: 'Shutdown endpoint is restricted to loopback addresses',
+    });
+    return;
+  }
+
+  const fetchSite = typeof req.headers['sec-fetch-site'] === 'string'
+    ? req.headers['sec-fetch-site'].toLowerCase()
+    : '';
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (fetchSite === 'cross-site' || !isLoopbackOrigin(originHeader)) {
+    logger.warn('Rejected cross-origin shutdown request', { fetchSite, originHeader });
+    res.status(403).json({
+      error: 'Cross-origin shutdown requests are forbidden',
+    });
+    return;
+  }
+
+  const expectedIpcToken = process.env.LOCAL_IPC_TOKEN?.trim();
+  if (expectedIpcToken) {
+    const providedToken =
+      typeof req.headers['x-local-ipc-token'] === 'string'
+        ? req.headers['x-local-ipc-token'].trim()
+        : '';
+    if (!providedToken || !safeCompareStrings(expectedIpcToken, providedToken)) {
+      logger.warn('Rejected local shutdown request with missing or invalid LOCAL_IPC_TOKEN');
+      res.status(403).json({
+        error: 'Valid X-Local-IPC-Token header is required',
+      });
+      return;
+    }
+  }
+
+  logger.info('Graceful local shutdown requested via POST /api/local/shutdown');
+  res.status(202).json({
+    success: true,
+    message: 'Graceful shutdown initiated',
+  });
+
+  setTimeout(() => {
+    process.emit('SIGTERM');
+  }, 50);
+}
 
 router.use((_req, res, next) => {
   if (!isLocalMode()) {
@@ -37,6 +125,9 @@ router.use((_req, res, next) => {
   }
   return next();
 });
+
+// Mount loopback shutdown endpoint before isAuthenticated so standalone local stop.bat works cleanly
+router.post('/shutdown', handleLocalShutdown);
 
 router.use(isAuthenticated);
 

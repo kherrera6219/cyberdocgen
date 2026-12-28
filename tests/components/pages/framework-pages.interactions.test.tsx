@@ -6,6 +6,7 @@ import ISO27001Framework from "../../../client/src/pages/iso27001-framework";
 import SOC2Framework from "../../../client/src/pages/soc2-framework";
 import FedRAMPFramework from "../../../client/src/pages/fedramp-framework";
 import NISTFramework from "../../../client/src/pages/nist-framework";
+import { clearCsrfTokenCache } from "../../../client/src/lib/queryClient";
 import {
   createTestQueryClient,
   renderWithProviders,
@@ -95,6 +96,30 @@ function stubFrameworkApi(options: {
     updatedAt: string;
   }>>();
 
+  const savedMappings: Array<{
+    id: string;
+    evidenceId: string;
+    framework: string;
+    controlId: string;
+  }> = [];
+
+  for (const [fw, files] of Object.entries(options.evidence ?? {})) {
+    for (const file of files ?? []) {
+      for (const tag of file.metadata?.tags ?? []) {
+        if (tag.startsWith("control:")) {
+          savedMappings.push({
+            id: `map-${file.id}-${tag.slice(8)}`,
+            evidenceId: file.id,
+            framework: fw,
+            controlId: tag.slice(8),
+          });
+        }
+      }
+    }
+  }
+
+  const allEvidenceFiles = Object.values(options.evidence ?? {}).flatMap((list) => list ?? []);
+
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = resolveUrl(input);
     const method = (init?.method ?? "GET").toUpperCase();
@@ -103,15 +128,36 @@ function stubFrameworkApi(options: {
       return jsonResponse({ csrfToken: "framework-csrf-token" });
     }
 
-    if (url.includes("/api/evidence?framework=")) {
-      const match = url.match(/framework=(iso27001|soc2|fedramp|nist)/);
-      const fw = match?.[1] as "iso27001" | "soc2" | "fedramp" | "nist" | undefined;
-      const list = (fw ? options.evidence?.[fw] : undefined) ?? [];
-      return jsonResponse({ evidence: list, count: list.length });
+    const getStatusesMatch = url.match(/\/api\/frameworks\/(iso27001|soc2|fedramp|nist)\/control-statuses(?:\?.*)?$/);
+    if (getStatusesMatch && method === "GET") {
+      const fw = getStatusesMatch[1]!;
+      return jsonResponse(savedStatuses.get(fw) ?? []);
     }
 
-    if (url.match(/\/api\/evidence\/[^/]+\/controls$/) && method === "POST") {
-      return jsonResponse({ success: true });
+    if (url.startsWith("/api/evidence/mappings") && method === "GET") {
+      const match = url.match(/framework=(iso27001|soc2|fedramp|nist)/);
+      const fw = match?.[1];
+      const filtered = fw ? savedMappings.filter((m) => m.framework === fw) : savedMappings;
+      return jsonResponse(filtered);
+    }
+
+    if (url === "/api/evidence/mappings" && method === "POST") {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const record = {
+        id: `map-${savedMappings.length + 1}`,
+        evidenceId: body.evidenceId,
+        framework: body.framework,
+        controlId: body.controlId,
+      };
+      savedMappings.push(record);
+      return jsonResponse(record, 201);
+    }
+
+    if (url.startsWith("/api/evidence") && method === "GET") {
+      const match = url.match(/framework=(iso27001|soc2|fedramp|nist)/);
+      const fw = match?.[1] as "iso27001" | "soc2" | "fedramp" | "nist" | undefined;
+      const list = fw ? (options.evidence?.[fw] ?? []) : allEvidenceFiles;
+      return jsonResponse({ evidence: list, count: list.length });
     }
 
     const putMatch = url.match(/\/api\/frameworks\/(iso27001|soc2|fedramp|nist)\/control-statuses\/(.+)$/);
@@ -196,6 +242,7 @@ async function selectOption(
 describe("Framework page interactions (unified ComplianceFrameworkPage)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearCsrfTokenCache();
     document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   });
 
@@ -238,7 +285,7 @@ describe("Framework page interactions (unified ComplianceFrameworkPage)", () => 
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/evidence/iso-new/controls",
+        "/api/evidence/mappings",
         expect.objectContaining({
           method: "POST",
           headers: expect.objectContaining({ "X-CSRF-Token": "framework-csrf-token" }),
@@ -246,7 +293,7 @@ describe("Framework page interactions (unified ComplianceFrameworkPage)", () => 
       );
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["/api/evidence", "iso27001"],
+      queryKey: ["/api/evidence/mappings", "iso27001"],
     });
   });
 
@@ -280,7 +327,7 @@ describe("Framework page interactions (unified ComplianceFrameworkPage)", () => 
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/evidence/soc2-new/controls",
+        "/api/evidence/mappings",
         expect.objectContaining({ method: "POST" }),
       );
     });
@@ -317,7 +364,7 @@ describe("Framework page interactions (unified ComplianceFrameworkPage)", () => 
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/evidence/fedramp-new/controls",
+        "/api/evidence/mappings",
         expect.objectContaining({ method: "POST" }),
       );
     });
@@ -354,7 +401,7 @@ describe("Framework page interactions (unified ComplianceFrameworkPage)", () => 
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/evidence/nist-new/controls",
+        "/api/evidence/mappings",
         expect.objectContaining({ method: "POST" }),
       );
     });

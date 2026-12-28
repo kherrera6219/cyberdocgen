@@ -1,5 +1,6 @@
 import { useState, useMemo, type ComponentType } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
+import { useLocation } from "wouter";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +28,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { useOrganizationOptional } from "@/contexts/OrganizationContext";
 import { FrameworkSpreadsheet } from "@/components/compliance/FrameworkSpreadsheet";
 import { QueryStateWrapper } from "@/components/ui/QueryStateWrapper";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -46,16 +48,27 @@ export type ComplianceBaseline = "low" | "moderate" | "high";
 
 export interface ComplianceEvidenceFile {
   id: string;
+  organizationId?: string;
   fileName: string;
   fileType: string;
   fileSize: number;
   mimeType: string;
   downloadUrl: string | null;
   createdAt: string;
+  mappingId?: string;
   metadata: {
     tags?: string[];
     description?: string;
   } | null;
+}
+
+interface EvidenceControlMappingRecord {
+  id: string;
+  evidenceId: string;
+  framework: string;
+  controlId: string;
+  organizationId?: string;
+  evidence?: ComplianceEvidenceFile | null;
 }
 
 export interface ComplianceControlItem {
@@ -111,6 +124,29 @@ export function useOptimisticControlStatus(frameworkKey: ComplianceFrameworkKey)
 
   const statusQuery = useQuery<FrameworkControlStatus[]>({
     queryKey: statusQueryKey,
+    queryFn: async ({ signal }) => {
+      const pageSize = 100;
+      const maxPages = 20;
+      const allStatuses: FrameworkControlStatus[] = [];
+
+      for (let page = 1; page <= maxPages; page++) {
+        const res = await apiRequest(
+          `/api/frameworks/${frameworkKey}/control-statuses?limit=${pageSize}&page=${page}`,
+          { method: "GET", signal }
+        );
+        const rawList = Array.isArray(res)
+          ? res
+          : Array.isArray(res?.data)
+            ? res.data
+            : [];
+        allStatuses.push(...(rawList as FrameworkControlStatus[]));
+        if (rawList.length < pageSize) {
+          break;
+        }
+      }
+
+      return allStatuses;
+    },
   });
 
   const updateStatusMutation = useMutation({
@@ -222,6 +258,9 @@ export function ComplianceFrameworkPage({
   accordionTestIdPrefix = "accordion-domain",
 }: ComplianceFrameworkPageProps) {
   const { toast } = useToast();
+  const [, setLocation] = useLocation();
+  const organizationContext = useOrganizationOptional();
+  const activeOrganizationId = organizationContext?.profile?.organizationId ?? undefined;
   const [searchTerm, setSearchTerm] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [groupFilter, setGroupFilter] = useState<string>("all");
@@ -246,34 +285,82 @@ export function ComplianceFrameworkPage({
     updateStatusMutation,
   } = useOptimisticControlStatus(frameworkKey);
 
-  const evidenceQueryKey = ["/api/evidence", frameworkKey] as const;
+  const evidenceQueryKey = ["/api/evidence"] as const;
+  const mappingsQueryKey = ["/api/evidence/mappings", frameworkKey] as const;
+
   const { data: evidenceData } = useQuery<{
     evidence: ComplianceEvidenceFile[];
     count: number;
   }>({
     queryKey: evidenceQueryKey,
     queryFn: async ({ signal }) => {
-      const json = await apiRequest(`/api/evidence?framework=${frameworkKey}`, {
+      const json = await apiRequest(`/api/evidence?limit=100`, {
         method: "GET",
         signal,
       });
-      return json?.data ?? json ?? { evidence: [], count: 0 };
+      const payload = json?.data ?? json;
+      const list = Array.isArray(payload?.evidence)
+        ? payload.evidence
+        : Array.isArray(payload)
+          ? payload
+          : [];
+      return { evidence: list as ComplianceEvidenceFile[], count: list.length };
     },
   });
 
+  const { data: evidenceMappings = [] } = useQuery<EvidenceControlMappingRecord[]>({
+    queryKey: mappingsQueryKey,
+    queryFn: async ({ signal }) => {
+      const pageSize = 100;
+      const maxPages = 10;
+      const allMappings: EvidenceControlMappingRecord[] = [];
+      for (let page = 1; page <= maxPages; page++) {
+        const json = await apiRequest(
+          `/api/evidence/mappings?framework=${encodeURIComponent(frameworkKey)}&limit=${pageSize}&page=${page}`,
+          { method: "GET", signal }
+        );
+        const list = Array.isArray(json)
+          ? json
+          : Array.isArray(json?.data)
+            ? json.data
+            : [];
+        allMappings.push(...(list as EvidenceControlMappingRecord[]));
+        if (list.length < pageSize) {
+          break;
+        }
+      }
+      return allMappings;
+    },
+  });
+
+  const evidenceById = useMemo(() => {
+    const map = new Map<string, ComplianceEvidenceFile>();
+    for (const file of evidenceData?.evidence ?? []) {
+      map.set(file.id, file);
+    }
+    return map;
+  }, [evidenceData]);
+
   const getControlEvidence = (controlId: string): ComplianceEvidenceFile[] => {
-    if (!evidenceData?.evidence) return [];
-    return evidenceData.evidence.filter((file) =>
-      file.metadata?.tags?.includes(`control:${controlId}`)
-    );
+    const matchedMappings = evidenceMappings.filter((m) => m.controlId === controlId);
+    const items: ComplianceEvidenceFile[] = [];
+    for (const m of matchedMappings) {
+      const file = m.evidence ?? evidenceById.get(m.evidenceId);
+      if (file) {
+        items.push({ ...file, mappingId: m.id });
+      }
+    }
+    return items;
   };
 
   const getAvailableEvidence = (): ComplianceEvidenceFile[] => {
     if (!evidenceData?.evidence || !selectedControlForEvidence) return [];
-    return evidenceData.evidence.filter(
-      (file) =>
-        !file.metadata?.tags?.includes(`control:${selectedControlForEvidence.id}`)
+    const linkedIds = new Set(
+      evidenceMappings
+        .filter((m) => m.controlId === selectedControlForEvidence.id)
+        .map((m) => m.evidenceId)
     );
+    return evidenceData.evidence.filter((file) => !linkedIds.has(file.id));
   };
 
   const linkEvidenceMutation = useMutation({
@@ -281,21 +368,41 @@ export function ComplianceFrameworkPage({
       evidenceId,
       controlId,
       action,
+      mappingId,
     }: {
       evidenceId: string;
       controlId: string;
       action: "add" | "remove";
+      mappingId?: string;
     }) => {
-      return await apiRequest(`/api/evidence/${evidenceId}/controls`, {
+      if (action === "remove") {
+        const resolvedMappingId =
+          mappingId ??
+          evidenceMappings.find(
+            (m) => m.evidenceId === evidenceId && m.controlId === controlId
+          )?.id;
+        if (!resolvedMappingId) {
+          throw new Error("Could not locate evidence mapping to remove.");
+        }
+        return await apiRequest(`/api/evidence/mappings/${encodeURIComponent(resolvedMappingId)}`, {
+          method: "DELETE",
+        });
+      }
+
+      const fileRecord = evidenceById.get(evidenceId);
+      const organizationId = activeOrganizationId ?? fileRecord?.organizationId;
+      return await apiRequest(`/api/evidence/mappings`, {
         method: "POST",
         body: {
-          controlIds: [controlId],
+          evidenceId,
           framework: frameworkKey,
-          action,
+          controlId,
+          ...(organizationId ? { organizationId } : {}),
         },
       });
     },
     onSuccess: (_data, variables) => {
+      queryClient.invalidateQueries({ queryKey: mappingsQueryKey });
       queryClient.invalidateQueries({ queryKey: evidenceQueryKey });
       toast({
         title: variables.action === "add" ? "Evidence Linked" : "Evidence Unlinked",
@@ -404,16 +511,20 @@ export function ComplianceFrameworkPage({
 
   const handleGenerateDocument = (controlId: string, controlName: string) => {
     toast({
-      title: "Generating Document",
-      description: `Creating documentation for ${controlId}: ${controlName}`,
+      title: "Opening Document Generator",
+      description: `Preparing ${spreadsheetFramework} documentation for ${controlId}: ${controlName}`,
     });
+    setLocation(
+      `/ai-doc-generator?framework=${encodeURIComponent(frameworkKey)}&control=${encodeURIComponent(controlId)}`
+    );
   };
 
   const handleGenerateAllDocuments = () => {
     toast({
-      title: "Generating All Documents",
-      description: `Creating documentation for all ${stats.total} ${spreadsheetFramework} controls`,
+      title: "Opening Document Generator",
+      description: `Preparing documentation suite for ${spreadsheetFramework} (${stats.total} controls)`,
     });
+    setLocation(`/ai-doc-generator?framework=${encodeURIComponent(frameworkKey)}`);
   };
 
   const hasActiveFilters =
@@ -1030,6 +1141,7 @@ export function ComplianceFrameworkPage({
                                     evidenceId: evidence.id,
                                     controlId: selectedControlForEvidence.id,
                                     action: "remove",
+                                    mappingId: evidence.mappingId,
                                   });
                                 }
                               }}

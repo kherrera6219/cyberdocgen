@@ -11,6 +11,8 @@ import { logger } from './logger';
 import { auditService } from '../services/auditService';
 import { getUserId } from '../replitAuth';
 import { getRequestId } from './requestContext';
+import { captureException } from '../monitoring/sentry';
+import { reportGcpError } from '../monitoring/googleCloud';
 import {
   AppError,
   ValidationError,
@@ -268,15 +270,27 @@ export function secureHandler(
       const isClientError = normalized.statusCode < 500;
 
       if (!isClientError) {
+        const errorObj = error instanceof Error ? error : new Error(String(error));
         logger.error('Request failed', {
           requestId,
           path: req.path,
           method: req.method,
-          error: error instanceof Error ? error.message : String(error),
-          stack: error instanceof Error ? error.stack : undefined,
+          error: errorObj.message,
+          stack: errorObj.stack,
           userId: getUserId(req),
           duration: Date.now() - startTime,
         });
+        // BE-H04: Forward 5xx errors directly to Sentry and GCP Error Reporting so routes
+        // wrapped in secureHandler are never invisible to observability backends.
+        captureException(errorObj, {
+          requestId,
+          path: req.path,
+          method: req.method,
+          statusCode: normalized.statusCode,
+          code: normalized.code,
+          userId: getUserId(req),
+        });
+        reportGcpError(errorObj);
       }
 
       if (!res.headersSent) {

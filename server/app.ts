@@ -13,7 +13,7 @@ import {
 } from "./utils/health";
 import { getRuntimeConfig, isLocalMode, logRuntimeConfig } from "./config/runtime";
 import { getProviders } from "./providers";
-import { closeDatabaseConnections } from "./db";
+import { closeDatabaseConnections, getDbAsync } from "./db";
 import { initializeSentry, setupSentryExpressErrorHandler, closeSentry, captureException } from "./monitoring/sentry";
 import { initTelemetry, shutdownTelemetry } from "./monitoring/telemetry";
 import { initializeGoogleCloudOperations, mountGcpErrorHandler, reportGcpError } from "./monitoring/googleCloud";
@@ -178,6 +178,7 @@ export async function initializeApp(
   logger.info("Database connection established");
 
   await providers.db.migrate();
+  await getDbAsync();
   setMigrationsReady(true);
   logger.info("Database migrations complete");
 
@@ -302,6 +303,12 @@ export async function gracefulShutdown(reason: string, exitCode?: number): Promi
     } catch {
       // ignore if not loaded
     }
+    try {
+      const { threatDetectionService } = await import("./services/threatDetectionService");
+      threatDetectionService.dispose();
+    } catch {
+      // ignore if not loaded
+    }
 
     // Drain active HTTP connections
     await drainHttpServer(activeHttpServer);
@@ -375,10 +382,27 @@ export function registerProcessLifecycleHandlers(): void {
     void gracefulShutdown("SIGINT", 0);
   });
 
-  // Electron IPC graceful shutdown handshake (`electron/main.ts` sends `{ type: 'shutdown' }`)
-  process.on("message", (msg: unknown) => {
+  // Electron IPC graceful shutdown handshake (`electron/main.ts` sends `{ type: 'shutdown' }`).
+  // Support both Node `child_process` IPC (`process.on('message')`) and Electron `utilityProcess`
+  // (`process.parentPort.on('message')`).
+  const handleIpcShutdownMessage = (msg: unknown, label: string) => {
     if (msg && typeof msg === "object" && (msg as { type?: unknown }).type === "shutdown") {
-      void gracefulShutdown("electron_ipc_shutdown", 0);
+      void gracefulShutdown(label, 0);
     }
+  };
+
+  process.on("message", (msg: unknown) => {
+    handleIpcShutdownMessage(msg, "electron_ipc_shutdown");
+  });
+
+  const parentPort = (
+    process as NodeJS.Process & {
+      parentPort?: {
+        on?: (event: "message", cb: (event: { data?: unknown }) => void) => void;
+      };
+    }
+  ).parentPort;
+  parentPort?.on?.("message", (event) => {
+    handleIpcShutdownMessage(event?.data ?? event, "electron_utility_ipc_shutdown");
   });
 }

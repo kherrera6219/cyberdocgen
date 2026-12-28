@@ -47,9 +47,9 @@ export default function AdminSettings() {
     return [];
   }, [rawOrgs]);
 
-  // Get roles for selected organization
+  // Get roles for selected organization (GET /api/roles lists all organization roles)
   const { data: roles = [], isLoading: rolesLoading } = useQuery<Role[]>({
-    queryKey: ['/api/roles', selectedOrgId],
+    queryKey: ['/api/roles'],
     enabled: !!selectedOrgId,
   });
 

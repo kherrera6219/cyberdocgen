@@ -7,6 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ErrorCard } from "@/components/ui/loading-error-states";
 import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { apiRequest } from "@/lib/queryClient";
 import { 
   Sparkles, 
   FileText, 
@@ -59,9 +60,126 @@ interface HubInsightsResponse {
 export default function AIHub() {
   const [activeTab, setActiveTab] = useState("insights");
 
-  // Fetch real data from the hub-insights endpoint
+  // Aggregate live data from existing backend endpoints (/api/dashboard/stats, /api/risks, /api/gap-analysis)
   const { data: hubData, isLoading, isError, error, refetch } = useQuery<HubInsightsResponse>({
-    queryKey: ["/api/ai/hub-insights"],
+    queryKey: ["/api/dashboard/stats", "ai-hub-insights"],
+    queryFn: async ({ signal }) => {
+      const [dashboardRes, risksRes, gapsRes] = await Promise.allSettled([
+        apiRequest("/api/dashboard/stats", { method: "GET", signal }),
+        apiRequest("/api/risks", { method: "GET", signal }),
+        apiRequest("/api/gap-analysis", { method: "GET", signal }),
+      ]);
+
+      if (
+        dashboardRes.status === "rejected" &&
+        risksRes.status === "rejected" &&
+        gapsRes.status === "rejected"
+      ) {
+        throw dashboardRes.reason;
+      }
+
+      const dashboard =
+        dashboardRes.status === "fulfilled"
+          ? (dashboardRes.value?.data ?? dashboardRes.value ?? {})
+          : {};
+      const risksPayload =
+        risksRes.status === "fulfilled"
+          ? (risksRes.value?.data ?? risksRes.value ?? [])
+          : [];
+      const gapsPayload =
+        gapsRes.status === "fulfilled"
+          ? (gapsRes.value?.data ?? gapsRes.value ?? [])
+          : [];
+
+      const riskList = Array.isArray(risksPayload) ? risksPayload : [];
+      const gapList = Array.isArray(gapsPayload) ? gapsPayload : [];
+
+      const totalDocuments = Number(dashboard?.documents?.total ?? 0);
+      const completedDocuments = Number(dashboard?.documents?.completed ?? 0);
+      const controlsTotal = Number(dashboard?.controls?.total ?? 0);
+      const controlsImplemented = Number(dashboard?.controls?.implemented ?? 0);
+      const controlsInProgress = Number(dashboard?.controls?.inProgress ?? 0);
+      const controlsNotStarted = Number(dashboard?.controls?.notStarted ?? 0);
+      const complianceScore = Number(dashboard?.compliance?.overallScore ?? 0);
+
+      const insights: AIInsight[] = [];
+      if (totalDocuments === 0) {
+        insights.push({
+          id: "generate-initial-docs",
+          type: "recommendation",
+          title: "Generate Baseline Compliance Policies",
+          description:
+            "Start building your compliance repository by generating framework-aligned security policies with AI.",
+          actionUrl: "/ai-doc-generator",
+        });
+      } else if (completedDocuments < totalDocuments) {
+        insights.push({
+          id: "complete-draft-docs",
+          type: "info",
+          title: `${totalDocuments - completedDocuments} Documents Awaiting Completion`,
+          description:
+            "Review and finalize draft compliance policies to strengthen audit readiness.",
+          actionUrl: "/documents",
+        });
+      }
+
+      if (controlsNotStarted > 0) {
+        insights.push({
+          id: "not-started-controls",
+          type: "warning",
+          title: `${controlsNotStarted} Controls Not Started`,
+          description:
+            "Prioritize unimplemented controls across your active compliance frameworks to close audit gaps.",
+          actionUrl: "/gap-analysis",
+        });
+      }
+
+      if (gapList.length === 0) {
+        insights.push({
+          id: "run-gap-analysis",
+          type: "recommendation",
+          title: "Run an Automated Gap Analysis",
+          description:
+            "Evaluate your current controls against ISO 27001, SOC 2, NIST, or FedRAMP requirements.",
+          actionUrl: "/gap-analysis",
+        });
+      }
+
+      const mappedRisks: RiskItem[] = riskList.slice(0, 10).map((r: any, idx: number) => {
+        const score = Number(r.residualScore ?? r.inherentScore ?? 0);
+        const severity: RiskItem["severity"] =
+          score >= 16 ? "critical" : score >= 10 ? "high" : score >= 5 ? "medium" : "low";
+        return {
+          id: String(r.id ?? `risk-${idx}`),
+          title: String(r.title ?? "Identified Risk"),
+          severity,
+          framework: String(r.category ?? "General"),
+          control: Array.isArray(r.mitigatingControls) && r.mitigatingControls.length > 0
+            ? r.mitigatingControls.join(", ")
+            : "Unmapped Control",
+          recommendation: String(
+            r.treatmentPlan || r.description || "Review and assign remediation controls."
+          ),
+        };
+      });
+
+      return {
+        success: true,
+        stats: {
+          documentsGenerated: totalDocuments,
+          totalDocuments,
+          gapsIdentified: gapList.length,
+          risksAssessed: riskList.length,
+          complianceScore,
+          controlsTotal,
+          controlsImplemented,
+          controlsInProgress,
+          controlsNotStarted,
+        },
+        insights,
+        risks: mappedRisks,
+      };
+    },
   });
 
   const stats = hubData?.stats;

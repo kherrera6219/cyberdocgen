@@ -1,6 +1,6 @@
 import { db } from "../db";
-import { mockAudits, documents, type MockAudit, type InsertMockAudit } from "@shared/schema";
-import { eq, and } from "drizzle-orm";
+import { companyProfiles, documents } from "@shared/schema";
+import { eq } from "drizzle-orm";
 import { aiOrchestrator } from "./aiOrchestrator";
 import { storage } from "../storage";
 import { logger } from "../utils/logger";
@@ -11,7 +11,11 @@ export class DigitalTwinService {
    * Run the digital twin mock audit simulation asynchronously
    */
   async runSimulation(auditId: string, organizationId: string, userId: string): Promise<void> {
-    logger.info(`[DigitalTwinService] Starting audit twin simulation for run ${auditId}`);
+    logger.info(`[DigitalTwinService] Starting audit twin simulation for run ${auditId}`, {
+      auditId,
+      organizationId,
+      userId,
+    });
     
     try {
       // 1. Load the mock audit job
@@ -22,15 +26,19 @@ export class DigitalTwinService {
 
       await storage.updateMockAudit(auditId, { status: "running" });
 
-      // 2. Fetch company profile & active policies to inject as context
+      // 2. Fetch company profile & active policies to inject as context (HIGH-02)
       const profile = await db.query.companyProfiles.findFirst({
-        where: eq(mockAudits.organizationId, organizationId)
+        where: eq(companyProfiles.organizationId, organizationId)
       });
       const companyName = profile?.companyName || "Our Enterprise";
       
-      const policies = await db.query.documents.findFirst({
-        where: eq(documents.companyProfileId, profile?.id || "")
-      });
+      const policies = profile?.id
+        ? await db.query.documents.findFirst({
+            where: eq(documents.companyProfileId, profile.id)
+          })
+        : await db.query.documents.findFirst({
+            where: eq(documents.organizationId, organizationId)
+          });
       const policiesContext = policies 
         ? `Policy title: ${policies.title}\nContent:\n${policies.content.substring(0, 1000)}`
         : "No custom policy documents uploaded yet. Relying on default baseline controls.";

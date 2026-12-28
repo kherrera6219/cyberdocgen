@@ -139,15 +139,19 @@ Return a valid, raw JSON object (with NO markdown code blocks, NO preamble) matc
   private generateMermaid(nodes: ArchitectureNode[], edges: ArchitectureEdge[]): string {
     const lines = ["graph TD"];
 
-    // Group nodes by subnet
-    const subnets: Record<string, ArchitectureNode[]> = {};
+    // Group nodes by subnet using a Map to avoid prototype-property lookup collisions (HIGH-03)
+    const subnets = new Map<string, ArchitectureNode[]>();
     for (const node of nodes) {
       const s = node.subnet || "general";
-      if (!subnets[s]) subnets[s] = [];
-      subnets[s].push(node);
+      const existing = subnets.get(s);
+      if (existing) {
+        existing.push(node);
+      } else {
+        subnets.set(s, [node]);
+      }
     }
 
-    for (const [subnetName, subnetNodes] of Object.entries(subnets)) {
+    for (const [subnetName, subnetNodes] of subnets.entries()) {
       lines.push(`  subgraph ${subnetName.toUpperCase()}`);
       for (const n of subnetNodes) {
         lines.push(`    ${n.id}["${n.name} (${n.category})"]`);

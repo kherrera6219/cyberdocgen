@@ -1,10 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Grid3X3, AlertTriangle, Shield, CheckCircle, Info } from "lucide-react";
-import { apiRequest } from "@/lib/queryClient";
 
 interface ControlStatus {
   controlId: string;
@@ -26,7 +25,20 @@ interface RiskHeatmapProps {
 }
 
 const FRAMEWORKS = ["ISO 27001", "SOC 2", "NIST", "FedRAMP"];
-const FRAMEWORK_KEYS = ["ISO27001", "SOC2", "NIST", "FedRAMP"];
+const FRAMEWORK_KEYS = ["iso27001", "soc2", "nist", "fedramp"];
+
+function normalizeControlStatuses(payload: unknown): ControlStatus[] {
+  if (Array.isArray(payload)) {
+    return payload as ControlStatus[];
+  }
+  if (payload && typeof payload === "object" && "data" in payload) {
+    const inner = (payload as { data?: unknown }).data;
+    if (Array.isArray(inner)) {
+      return inner as ControlStatus[];
+    }
+  }
+  return [];
+}
 
 const CATEGORIES = [
   "Access Control",
@@ -76,24 +88,23 @@ function getRiskIcon(level: string) {
 }
 
 export function RiskHeatmap({ className }: RiskHeatmapProps) {
-  // Fetch real control statuses for each framework
-  const queries = FRAMEWORK_KEYS.map((fw) =>
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    useQuery<{ success: boolean; data: ControlStatus[] }>({
-      queryKey: [`/api/frameworks/${fw}/controls`],
+  // Fetch real control statuses for each framework using useQueries (Rules of Hooks compliant)
+  const queries = useQueries({
+    queries: FRAMEWORK_KEYS.map((fw) => ({
+      queryKey: [`/api/frameworks/${fw}/control-statuses`],
       staleTime: 60_000,
-    })
-  );
+    })),
+  });
 
   const isLoading = queries.some((q) => q.isLoading);
   const hasAnyData = queries.some(
-    (q) => q.data?.data && q.data.data.length > 0
+    (q) => normalizeControlStatuses(q.data).length > 0
   );
 
   // Build the cell matrix from real data
   const cellMatrix: RiskCell[][] = CATEGORIES.map((category) =>
-    FRAMEWORK_KEYS.map((fwKey, fwIdx) => {
-      const controls: ControlStatus[] = queries[fwIdx].data?.data ?? [];
+    FRAMEWORK_KEYS.map((_fwKey, fwIdx) => {
+      const controls: ControlStatus[] = normalizeControlStatuses(queries[fwIdx]?.data);
       // Filter by category if the control has category metadata; otherwise count all
       const categoryControls = controls.filter(
         (c) => !c.category || c.category.toLowerCase() === category.toLowerCase()

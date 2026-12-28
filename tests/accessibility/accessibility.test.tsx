@@ -37,21 +37,24 @@ vi.mock('../../client/src/hooks/useAuth', () => ({
   }),
 }));
 
+const mockOrgContext = {
+  profile: {
+    id: 'profile-test',
+    companyName: 'Test Company',
+    industry: 'Technology',
+    size: '51-200',
+    location: 'United States',
+  },
+  profiles: [],
+  isLoading: false,
+  isError: false,
+  refetch: vi.fn(),
+};
+
 vi.mock('../../client/src/contexts/OrganizationContext', () => ({
   OrganizationProvider: ({ children }: { children: React.ReactNode }) => children,
-  useOrganization: () => ({
-    profile: {
-      id: 'profile-test',
-      companyName: 'Test Company',
-      industry: 'Technology',
-      size: '51-200',
-      location: 'United States',
-    },
-    profiles: [],
-    isLoading: false,
-    isError: false,
-    refetch: vi.fn(),
-  }),
+  useOrganization: () => mockOrgContext,
+  useOrganizationOptional: () => mockOrgContext,
 }));
 
 vi.mock('@/components/dashboard/GenerationProgressDialog', () => ({

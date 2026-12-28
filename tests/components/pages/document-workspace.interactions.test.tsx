@@ -147,7 +147,7 @@ describe("DocumentWorkspace interactions", () => {
 
     await waitFor(() => {
       expect(apiRequestMock).toHaveBeenCalledWith(
-        "/api/documents/generate",
+        "/api/documents/from-template",
         expect.objectContaining({
           method: "POST",
           body: expect.objectContaining({ companyProfileId: "profile-1" }),

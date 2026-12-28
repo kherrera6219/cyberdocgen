@@ -118,7 +118,7 @@ export default function ResetPassword() {
               </Button>
 
               <Button asChild variant="outline" className="w-full">
-                <Link href="/signup">
+                <Link href="/enterprise-signup">
                   Create New Account
                 </Link>
               </Button>

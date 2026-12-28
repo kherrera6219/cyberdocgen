@@ -1,8 +1,17 @@
-import Anthropic from '@anthropic-ai/sdk';
-import OpenAI from "openai";
 import { type CompanyProfile } from "@shared/schema";
 import { logger } from "../utils/logger";
 import { getAnthropicClient, getOpenAIClient } from "./aiClients";
+
+function extractAnthropicText(
+  content: ReadonlyArray<{ type?: string; text?: string }> | undefined
+): string {
+  if (!Array.isArray(content)) return "";
+  const textBlock = content.find(
+    (block): block is { type: "text"; text: string } =>
+      block?.type === "text" && typeof block.text === "string"
+  );
+  return textBlock?.text ?? "";
+}
 
 export interface RiskFactor {
   category: string;
@@ -129,9 +138,12 @@ Focus on:
         }]
       });
 
-      const resultText = (response.content[0] as any).text;
+      const resultText = extractAnthropicText(response.content);
       
       try {
+        if (!resultText) {
+          return this.parseRiskAssessmentText("", companyProfile, frameworks);
+        }
         return JSON.parse(resultText);
       } catch {
         return this.parseRiskAssessmentText(resultText, companyProfile, frameworks);
@@ -190,7 +202,7 @@ Include:
         max_tokens: 2000
       });
 
-      const result = JSON.parse(response.choices[0].message.content || "{}");
+      const result = JSON.parse(response.choices?.[0]?.message?.content || "{}");
       return result as ThreatAssessment;
     } catch (error) {
       logger.error("Threat analysis with OpenAI failed, trying Gemini 3.5 Flash:", error);
@@ -274,9 +286,12 @@ Base assessment on:
         }]
       });
 
-      const resultText = (response.content[0] as any).text;
+      const resultText = extractAnthropicText(response.content);
       
       try {
+        if (!resultText) {
+          throw new Error("Empty Anthropic readiness response");
+        }
         return JSON.parse(resultText);
       } catch {
         // Fallback parsing
@@ -363,7 +378,7 @@ Prioritize by impact, feasibility, and cost-effectiveness.`;
         max_tokens: 2000
       });
 
-      return JSON.parse(response.choices[0].message.content || "{}");
+      return JSON.parse(response.choices?.[0]?.message?.content || "{}");
     } catch (error) {
       logger.error("Roadmap generation with OpenAI failed, trying Gemini 3.5 Flash:", error);
       try {

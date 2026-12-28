@@ -2,6 +2,7 @@ import type { PropsWithChildren } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearCsrfTokenCache } from "../../../client/src/lib/queryClient";
 import {
   useAnalysisStatus,
   useDeleteRepository,
@@ -52,6 +53,7 @@ function createWrapper() {
 describe("useRepositoryAPI hooks", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearCsrfTokenCache();
     document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   });
 

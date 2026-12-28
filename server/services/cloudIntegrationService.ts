@@ -66,7 +66,7 @@ async function axiosWithRetry<T>(
   throw lastError;
 }
 import { db } from '../db';
-import { cloudIntegrations, cloudFiles, oauthProviders } from '@shared/schema';
+import { cloudIntegrations, cloudFiles } from '@shared/schema';
 import { encryptionService, DataClassification } from './encryption';
 import { auditService, AuditAction, RiskLevel } from './auditService';
 import { systemConfigService } from './systemConfigService';
@@ -173,6 +173,9 @@ export class CloudIntegrationService {
     );
 
     const { tokens } = await oauth2Client.getToken(code);
+    if (!tokens.access_token || typeof tokens.access_token !== 'string') {
+      throw new BadGatewayError('Google OAuth token response missing access_token');
+    }
     oauth2Client.setCredentials(tokens);
 
     // Get user profile using the client directly
@@ -180,19 +183,27 @@ export class CloudIntegrationService {
       url: 'https://www.googleapis.com/oauth2/v2/userinfo',
       timeout: CLOUD_HTTP_TIMEOUT_MS,
     });
-    const userInfo = userInfoResponse.data as any;
+    const userInfo = (userInfoResponse.data ?? {}) as {
+      id?: string;
+      email?: string;
+      name?: string;
+    };
+
+    if (!userInfo.id || !userInfo.email) {
+      throw new BadGatewayError('Google OAuth profile response missing required id or email');
+    }
 
     return this.createIntegration({
       userId,
       organizationId,
       provider: 'google_drive',
-      accessToken: tokens.access_token!,
+      accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token || undefined,
       expiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : undefined,
       userProfile: {
-        id: userInfo.id!,
-        email: userInfo.email!,
-        displayName: userInfo.name! || userInfo.email!,
+        id: userInfo.id,
+        email: userInfo.email,
+        displayName: userInfo.name || userInfo.email,
       },
     });
   }
@@ -246,6 +257,9 @@ export class CloudIntegrationService {
     );
 
     const tokens = tokenResponse.data;
+    if (!tokens?.access_token || typeof tokens.access_token !== 'string') {
+      throw new BadGatewayError('Microsoft OAuth token response missing access_token');
+    }
 
     // Get user profile from Graph with explicit timeout and retry
     const graphResponse = await axiosWithRetry('microsoft_graph_me', () =>
@@ -256,6 +270,14 @@ export class CloudIntegrationService {
     );
 
     const userInfo = graphResponse.data;
+    const email = userInfo?.userPrincipalName || userInfo?.mail;
+    if (!userInfo?.id || !email) {
+      throw new BadGatewayError('Microsoft Graph profile response missing required id or email');
+    }
+    const expiresInSeconds =
+      typeof tokens.expires_in === 'number' && Number.isFinite(tokens.expires_in)
+        ? tokens.expires_in
+        : 3600;
 
     return this.createIntegration({
       userId,
@@ -263,11 +285,11 @@ export class CloudIntegrationService {
       provider: 'onedrive',
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
-      expiresAt: new Date(Date.now() + tokens.expires_in * 1000),
+      expiresAt: new Date(Date.now() + expiresInSeconds * 1000),
       userProfile: {
         id: userInfo.id,
-        email: userInfo.userPrincipalName || userInfo.mail,
-        displayName: userInfo.displayName || userInfo.userPrincipalName,
+        email,
+        displayName: userInfo.displayName || email,
       },
     });
   }
@@ -479,17 +501,31 @@ export class CloudIntegrationService {
         })
       );
 
-      return response.data.files?.map((file: drive_v3.Schema$File) => ({
-        id: file.id!,
-        name: file.name!,
-        mimeType: file.mimeType!,
-        size: parseInt(file.size || '0'),
-        modifiedTime: new Date(file.modifiedTime!),
-        webViewLink: file.webViewLink || undefined,
-        downloadLink: file.webContentLink || undefined,
-        thumbnailLink: file.thumbnailLink || undefined,
-        parents: file.parents || undefined,
-      })) || [];
+      return (response.data.files ?? [])
+        .filter(
+          (file: drive_v3.Schema$File): file is drive_v3.Schema$File & { id: string; name: string } =>
+            typeof file.id === 'string' &&
+            file.id.length > 0 &&
+            typeof file.name === 'string' &&
+            file.name.length > 0
+        )
+        .map((file) => {
+          const parsedModifiedTime = file.modifiedTime ? new Date(file.modifiedTime) : new Date();
+          const modifiedTime = Number.isNaN(parsedModifiedTime.getTime())
+            ? new Date()
+            : parsedModifiedTime;
+          return {
+            id: file.id,
+            name: file.name,
+            mimeType: file.mimeType || 'application/octet-stream',
+            size: Number.parseInt(file.size || '0', 10) || 0,
+            modifiedTime,
+            webViewLink: file.webViewLink || undefined,
+            downloadLink: file.webContentLink || undefined,
+            thumbnailLink: file.thumbnailLink || undefined,
+            parents: file.parents || undefined,
+          };
+        });
     } catch (error: unknown) {
       if (error instanceof AppError) throw error;
       const errMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -678,13 +714,22 @@ export class CloudIntegrationService {
       conditions.push(eq(cloudFiles.securityLevel, filters.securityLevel));
     }
 
-    return db.query.cloudFiles.findMany({
+    const rows = await db.query.cloudFiles.findMany({
       where: and(...conditions),
       with: {
         integration: true,
       },
       orderBy: [cloudFiles.lastModified],
     });
+
+    if (filters?.provider) {
+      return rows.filter((row) => {
+        const integration = (row as { integration?: { provider?: string } | null }).integration;
+        return integration?.provider === filters.provider;
+      });
+    }
+
+    return rows;
   }
 
   /**

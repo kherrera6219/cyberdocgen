@@ -6,6 +6,22 @@ import {
   type InsertComplianceMaturityAssessment,
 } from "@shared/schema";
 
+const MATURITY_LEVEL_TO_NUM = new Map<string, number>([
+  ["Initial", 1],
+  ["Developing", 2],
+  ["Defined", 3],
+  ["Managed", 4],
+  ["Optimizing", 5],
+]);
+
+const MATURITY_NUM_TO_LEVEL = new Map<number, string>([
+  [1, "Initial"],
+  [2, "Developing"],
+  [3, "Defined"],
+  [4, "Managed"],
+  [5, "Optimizing"],
+]);
+
 export function createComplianceMaturityRepository(dbClient: typeof db) {
   return {
     async createComplianceMaturityAssessment(
@@ -16,14 +32,9 @@ export function createComplianceMaturityRepository(dbClient: typeof db) {
 
       let maturityLevel = 3;
       if (typeof inputMaturityLevel === "string") {
-        const map: Record<string, number> = {
-          Initial: 1,
-          Developing: 2,
-          Defined: 3,
-          Managed: 4,
-          Optimizing: 5,
-        };
-        maturityLevel = map[inputMaturityLevel] ?? (parseInt(inputMaturityLevel, 10) || 3);
+        maturityLevel =
+          MATURITY_LEVEL_TO_NUM.get(inputMaturityLevel) ??
+          (parseInt(inputMaturityLevel, 10) || 3);
       } else if (typeof inputMaturityLevel === "number") {
         maturityLevel = inputMaturityLevel;
       }
@@ -43,16 +54,9 @@ export function createComplianceMaturityRepository(dbClient: typeof db) {
         .returning();
 
       if (newAssessment) {
-        const mapBack: Record<number, string> = {
-          1: "Initial",
-          2: "Developing",
-          3: "Defined",
-          4: "Managed",
-          5: "Optimizing",
-        };
         return {
           ...newAssessment,
-          maturityLevel: (mapBack[newAssessment.maturityLevel] ?? newAssessment.maturityLevel) as any,
+          maturityLevel: (MATURITY_NUM_TO_LEVEL.get(newAssessment.maturityLevel) ?? newAssessment.maturityLevel) as any,
           overallScore: (newAssessment.assessmentData as any)?.overallScore ?? newAssessment.maturityLevel,
         } as any;
       }
@@ -79,16 +83,9 @@ export function createComplianceMaturityRepository(dbClient: typeof db) {
         .limit(1);
 
       if (assessment) {
-        const mapBack: Record<number, string> = {
-          1: "Initial",
-          2: "Developing",
-          3: "Defined",
-          4: "Managed",
-          5: "Optimizing",
-        };
         return {
           ...assessment,
-          maturityLevel: (mapBack[assessment.maturityLevel] ?? assessment.maturityLevel) as any,
+          maturityLevel: (MATURITY_NUM_TO_LEVEL.get(assessment.maturityLevel) ?? assessment.maturityLevel) as any,
           overallScore: (assessment.assessmentData as any)?.overallScore ?? assessment.maturityLevel,
         } as any;
       }

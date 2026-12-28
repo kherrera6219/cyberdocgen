@@ -1,18 +1,20 @@
 // AI Fine-tuning Routes
 // Custom fine-tuning and optimization
 import { Router, Response, NextFunction } from 'express';
-import { storage } from '../../storage';
 import { auditService } from '../../services/auditService';
+import { getClientIp } from '../../utils/errorHandling';
 import {
   isAuthenticated,
   getRequiredUserId,
   secureHandler,
   validateInput,
+  ForbiddenError,
   requireOrganization,
   type MultiTenantRequest,
   aiLimiter,
   validateAIRequestSize,
-  crypto
+  aiGuardrailsService,
+  crypto,
 } from './shared';
 import { fineTuneSchema, generateOptimizedSchema, assessRisksSchema } from '../../validation/requestSchemas';
 
@@ -62,6 +64,22 @@ export function registerFineTuningRoutes(router: Router) {
     const userId = getRequiredUserId(req);
     const organizationId = req.organizationId!;
 
+    const guardrailCheck = await aiGuardrailsService.checkGuardrails(
+      JSON.stringify({ documentType, context }),
+      null,
+      {
+        userId,
+        organizationId,
+        requestId: req.requestId || crypto.randomUUID(),
+        modelProvider: 'openai',
+        modelName: 'gpt-5.4',
+        ipAddress: getClientIp(req),
+      }
+    );
+    if (!guardrailCheck.allowed) {
+      throw new ForbiddenError('Request blocked by AI safety guardrails');
+    }
+
     const { AIFineTuningService } = await import('../../services/aiFineTuningService');
     const service = new AIFineTuningService();
     
@@ -95,6 +113,22 @@ export function registerFineTuningRoutes(router: Router) {
     const { industryId, organizationContext } = req.body;
     const userId = getRequiredUserId(req);
     const organizationId = req.organizationId!;
+
+    const guardrailCheck = await aiGuardrailsService.checkGuardrails(
+      JSON.stringify({ industryId, organizationContext }),
+      null,
+      {
+        userId,
+        organizationId,
+        requestId: req.requestId || crypto.randomUUID(),
+        modelProvider: 'openai',
+        modelName: 'gpt-5.4',
+        ipAddress: getClientIp(req),
+      }
+    );
+    if (!guardrailCheck.allowed) {
+      throw new ForbiddenError('Request blocked by AI safety guardrails');
+    }
 
     const { AIFineTuningService } = await import('../../services/aiFineTuningService');
     const service = new AIFineTuningService();

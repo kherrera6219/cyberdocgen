@@ -1,11 +1,7 @@
-import { 
-  Shield, AlertCircle, Users, Lock, Server, Eye, Key, AlertTriangle, 
-  Wrench, ClipboardList, Target, ShieldCheck, Zap, RotateCcw,
-  Activity, Briefcase, FileCheck, CheckSquare, Search, FileText,
-  HardDrive, MapPin, UserCheck, ShoppingCart, Wifi, Bug, Link,
-  Building, Cpu, CheckCircle, Clock, XCircle, Download, ChevronRight,
-  Filter, Calendar, Link as LinkIcon, Unlink, Paperclip, Plus,
-  Table as TableIcon, Trash2, ExternalLink
+import {
+  Shield, AlertCircle, Users, Lock, Server, Eye, Key, AlertTriangle,
+  Wrench, ClipboardList, Target, Briefcase,
+  HardDrive, MapPin, UserCheck, ShoppingCart, Wifi, Bug, Link
 } from "lucide-react";
 
 // Evidence file interface for type safety (matches ISO 27001 pattern)

@@ -4,15 +4,18 @@ copyright: "Copyright © 2026 Lucentry.AI"
 directories:
   output: dist/release
   buildResources: build
-npmRebuild: false
+npmRebuild: true
 files:
   - dist/index.cjs
   - dist/*.wasm
   - dist/*.data
   - dist/vector.tar.gz
   - dist/public/**/*
+  - dist/electron/package.json
   - dist/electron/**/*
   - dist/migrations/pglite/**/*
+  - build/icon.ico
+  - public/favicon.ico
   - package.json
   - node_modules/**/*
 asar: true
@@ -22,6 +25,8 @@ asarUnpack:
   - dist/*.data
   - dist/vector.tar.gz
   - dist/migrations/pglite/**/*
+  - build/icon.ico
+  - public/favicon.ico
   - node_modules/keytar/**/*
 publish:
   - provider: github

@@ -1,4 +1,6 @@
-import { db, executeWithRetry } from "../db";
+import type { PoolClient } from "pg";
+import { db, executeWithRetry, pool } from "../db";
+import { getActivePostgresPool } from "../providers/db/registry";
 import { organizations } from "@shared/schema";
 import { eq, sql } from "drizzle-orm";
 import { dataRetentionService } from "./dataRetentionService";
@@ -69,30 +71,93 @@ class RetentionSchedulerService {
     this.stop();
   }
 
-  private async tryAcquireDistributedLock(): Promise<boolean> {
+  private async tryAcquireDistributedLock(): Promise<{
+    acquired: boolean;
+    release: () => Promise<void>;
+  }> {
+    const activePool = pool || getActivePostgresPool()?.pool;
+
+    // BE-H01: Acquire and release session-level pg_try_advisory_lock on the SAME
+    // dedicated checked-out pg.Pool client so the lock is never orphaned on a random pooled connection.
+    if (activePool) {
+      let client: PoolClient | null = null;
+      try {
+        client = await activePool.connect();
+        const result = await client.query<{ locked?: boolean }>(
+          "SELECT pg_try_advisory_lock($1, $2) AS locked",
+          [RETENTION_LOCK_CLASS_ID, RETENTION_LOCK_OBJ_ID]
+        );
+        const locked = result.rows?.[0]?.locked === true;
+        if (!locked) {
+          client.release();
+          return { acquired: false, release: async () => {} };
+        }
+
+        const lockedClient = client;
+        let released = false;
+        return {
+          acquired: true,
+          release: async () => {
+            if (released) return;
+            released = true;
+            try {
+              await lockedClient.query("SELECT pg_advisory_unlock($1, $2)", [
+                RETENTION_LOCK_CLASS_ID,
+                RETENTION_LOCK_OBJ_ID,
+              ]);
+            } catch (error) {
+              logger.debug("Retention scheduler advisory unlock warning", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            } finally {
+              lockedClient.release();
+            }
+          },
+        };
+      } catch (error) {
+        if (client) {
+          try {
+            client.release(error instanceof Error ? error : undefined);
+          } catch {
+            // ignore client release error
+          }
+        }
+        logger.warn("Retention scheduler advisory lock unavailable; proceeding locally", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return { acquired: true, release: async () => {} };
+      }
+    }
+
+    // Embedded single-connection PGlite fallback
     try {
       const result = await db.execute(
         sql`SELECT pg_try_advisory_lock(${RETENTION_LOCK_CLASS_ID}, ${RETENTION_LOCK_OBJ_ID}) AS locked`
       );
-      const row = (result as any)?.rows?.[0] as { locked?: boolean } | undefined;
-      return row?.locked !== false;
+      const row = (result as { rows?: Array<{ locked?: boolean }> })?.rows?.[0];
+      const acquired = row?.locked !== false;
+      if (!acquired) {
+        return { acquired: false, release: async () => {} };
+      }
+      return {
+        acquired: true,
+        release: async () => {
+          try {
+            await db.execute(
+              sql`SELECT pg_advisory_unlock(${RETENTION_LOCK_CLASS_ID}, ${RETENTION_LOCK_OBJ_ID})`
+            );
+          } catch (error) {
+            logger.debug("Retention scheduler advisory unlock warning", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        },
+      };
     } catch (error) {
       logger.warn("Retention scheduler advisory lock unavailable; proceeding locally", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return true;
-    }
-  }
-
-  private async releaseDistributedLock(): Promise<void> {
-    try {
-      await db.execute(
-        sql`SELECT pg_advisory_unlock(${RETENTION_LOCK_CLASS_ID}, ${RETENTION_LOCK_OBJ_ID})`
-      );
-    } catch (error) {
-      logger.debug("Retention scheduler advisory unlock warning", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      return { acquired: true, release: async () => {} };
     }
   }
 
@@ -115,8 +180,8 @@ class RetentionSchedulerService {
   }
 
   private async executeSweep(): Promise<RetentionRunSummary> {
-    const lockAcquired = await this.tryAcquireDistributedLock();
-    if (!lockAcquired) {
+    const lock = await this.tryAcquireDistributedLock();
+    if (!lock.acquired) {
       const skippedSummary: RetentionRunSummary = {
         runAt: new Date().toISOString(),
         organizationsScanned: 0,
@@ -182,7 +247,7 @@ class RetentionSchedulerService {
       logger.info("Retention scheduler run completed", summary);
       return summary;
     } finally {
-      await this.releaseDistributedLock();
+      await lock.release();
     }
   }
 

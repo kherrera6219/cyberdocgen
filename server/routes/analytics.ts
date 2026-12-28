@@ -20,6 +20,20 @@ import {
   complianceChatRequestSchema,
 } from '../validation/requestSchemas';
 
+function extractAnthropicText(
+  contentBlocks: Array<{ type?: string; text?: string }> | undefined | null,
+  fallback: string
+): string {
+  if (!Array.isArray(contentBlocks) || contentBlocks.length === 0) {
+    return fallback;
+  }
+  const textBlock = contentBlocks.find(
+    (block): block is { type: 'text'; text: string } =>
+      block?.type === 'text' && typeof block.text === 'string'
+  );
+  return textBlock?.text ?? fallback;
+}
+
 export function registerAnalyticsRoutes(router: Router) {
   router.post(
     '/risk-assessment',
@@ -73,8 +87,7 @@ export function registerAnalyticsRoutes(router: Router) {
         ],
       });
 
-      const content = response.content[0];
-      const analysisText = content.type === 'text' ? content.text : 'Risk analysis completed';
+      const analysisText = extractAnthropicText(response.content, 'Risk analysis completed');
 
       await auditService.logAction({
         action: AuditAction.ASSESS,
@@ -274,9 +287,7 @@ export function registerAnalyticsRoutes(router: Router) {
         ],
       });
 
-      const analysisContent = response.content[0];
-      const qualityText =
-        analysisContent.type === 'text' ? analysisContent.text : 'Quality analysis completed';
+      const qualityText = extractAnthropicText(response.content, 'Quality analysis completed');
 
       await auditService.logAction({
         action: AuditAction.SCORE,
@@ -373,11 +384,10 @@ export function registerAnalyticsRoutes(router: Router) {
         ],
       });
 
-      const responseContent = response.content[0];
-      const replyText =
-        responseContent.type === 'text'
-          ? responseContent.text
-          : 'I can help you with compliance questions.';
+      const replyText = extractAnthropicText(
+        response.content,
+        'I can help you with compliance questions.'
+      );
 
       await auditService.logAction({
         action: AuditAction.CHAT,

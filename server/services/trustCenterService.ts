@@ -19,6 +19,33 @@ import { storage } from "../storage";
 
 const EPHEMERAL_PDF_DIR = path.join(os.tmpdir(), "cyberdocgen-trust-center");
 const EPHEMERAL_PDF_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const ALLOWED_TRUST_CENTER_POLICY_STATUSES = ["approved", "published"] as const;
+
+/**
+ * Sanitize text to WinAnsi-encodable characters so pdf-lib StandardFonts
+ * never throw HTTP 500 on Unicode bullets, arrows, or emoji (BE-M06).
+ */
+function sanitizeWinAnsiText(input: string): string {
+  const normalized = input
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u2022/g, "*")
+    .replace(/\u2192/g, "->")
+    .replace(/\u2264/g, "<=")
+    .replace(/\u2265/g, ">=");
+
+  let out = "";
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x20 && code <= 0xff)) {
+      out += normalized.charAt(i);
+    } else {
+      out += " ";
+    }
+  }
+  return out;
+}
 
 export interface TrustCenterDownloadResult {
   filePath: string;
@@ -65,6 +92,7 @@ export class TrustCenterService {
    * shared `cloud_files` / `pdf_security_settings` records or shared disk paths (CRM-04, DM-H6).
    */
   private async watermarkPdfBuffer(sourceBuffer: Buffer, watermarkText: string): Promise<Buffer> {
+    const safeWatermark = sanitizeWinAnsiText(watermarkText);
     const pdfDoc = await PDFDocument.load(sourceBuffer, { ignoreEncryption: true });
     const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
     const pages = pdfDoc.getPages();
@@ -72,9 +100,9 @@ export class TrustCenterService {
     for (const page of pages) {
       const { width, height } = page.getSize();
       const fontSize = Math.max(10, Math.min(18, Math.floor(width / 42)));
-      const textWidth = font.widthOfTextAtSize(watermarkText, fontSize);
+      const textWidth = font.widthOfTextAtSize(safeWatermark, fontSize);
 
-      page.drawText(watermarkText, {
+      page.drawText(safeWatermark, {
         x: Math.max(24, (width - textWidth * 0.7) / 2),
         y: height / 2,
         size: fontSize,
@@ -93,6 +121,10 @@ export class TrustCenterService {
    * List all security documents available in the trust center (DM-C4 fix).
    */
   async getTrustCenterDocuments(organizationId: string) {
+    if (!organizationId || !organizationId.trim()) {
+      throw new AppError("Organization context is required", 403, "ORGANIZATION_REQUIRED");
+    }
+
     const files = await db
       .select()
       .from(cloudFiles)
@@ -118,7 +150,11 @@ export class TrustCenterService {
       .select()
       .from(documents)
       .where(
-        and(orgScopeCondition, eq(documents.status, "approved"), isNull(documents.deletedAt))
+        and(
+          orgScopeCondition,
+          inArray(documents.status, [...ALLOWED_TRUST_CENTER_POLICY_STATUSES]),
+          isNull(documents.deletedAt)
+        )
       );
 
     return {
@@ -199,6 +235,10 @@ export class TrustCenterService {
   }): Promise<TrustCenterDownloadResult> {
     const { organizationId, ndaId, targetId, targetType, ipAddress } = params;
 
+    if (!organizationId || !organizationId.trim()) {
+      throw new AppError("Organization context is required", 403, "ORGANIZATION_REQUIRED");
+    }
+
     const nda = await storage.getTrustCenterNda(ndaId, organizationId);
     if (!nda || nda.organizationId !== organizationId || nda.status !== "active") {
       throw new AppError("Active NDA is required to download secure documents", 403, "NDA_REQUIRED");
@@ -263,22 +303,28 @@ export class TrustCenterService {
         }
       }
     } else {
+      // BE-H08: Filter out soft-deleted and unapproved/draft policies, and fail closed when organizationId is null/empty
       const policyRecord = await db.query.documents.findFirst({
-        where: eq(documents.id, targetId),
+        where: and(eq(documents.id, targetId), isNull(documents.deletedAt)),
       });
-      if (!policyRecord) {
+      if (
+        !policyRecord ||
+        policyRecord.deletedAt != null ||
+        !policyRecord.status ||
+        !(ALLOWED_TRUST_CENTER_POLICY_STATUSES as readonly string[]).includes(policyRecord.status)
+      ) {
         throw new AppError("Policy document not found", 404, "DOCUMENT_NOT_FOUND");
       }
 
-      // Verify tenant ownership for policy download
-      let policyOrgId = policyRecord.organizationId ?? null;
+      // Verify tenant ownership for policy download — fail closed when organizationId is null/empty
+      let policyOrgId = policyRecord.organizationId?.trim() || null;
       if (!policyOrgId && policyRecord.companyProfileId) {
         const profile = await db.query.companyProfiles.findFirst({
           where: eq(companyProfiles.id, policyRecord.companyProfileId),
         });
-        policyOrgId = profile?.organizationId ?? null;
+        policyOrgId = profile?.organizationId?.trim() || null;
       }
-      if (policyOrgId && policyOrgId !== organizationId) {
+      if (!policyOrgId || policyOrgId !== organizationId) {
         throw new AppError("Policy document not found", 404, "DOCUMENT_NOT_FOUND");
       }
 
@@ -292,21 +338,25 @@ export class TrustCenterService {
 
       const { width, height } = page.getSize();
 
-      page.drawText(policyRecord.title, {
+      page.drawText(sanitizeWinAnsiText(policyRecord.title), {
         x: 50,
         y: height - 50,
         size: 20,
         font: boldFont,
       });
 
-      page.drawText(`Framework: ${policyRecord.framework} | Category: ${policyRecord.category}`, {
-        x: 50,
-        y: height - 75,
-        size: 10,
-        font,
-      });
+      page.drawText(
+        sanitizeWinAnsiText(`Framework: ${policyRecord.framework} | Category: ${policyRecord.category}`),
+        {
+          x: 50,
+          y: height - 75,
+          size: 10,
+          font,
+        }
+      );
 
-      const textLines = policyRecord.content.split("\n").flatMap((line) => {
+      const safeContent = sanitizeWinAnsiText(policyRecord.content);
+      const textLines = safeContent.split("\n").flatMap((line) => {
         const words = line.split(" ");
         const linesArr: string[] = [];
         let curLine = "";

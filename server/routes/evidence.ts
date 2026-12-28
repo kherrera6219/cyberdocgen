@@ -88,9 +88,10 @@ const listEvidenceQuerySchema = paginationQuerySchema.extend({
 });
 
 const listMappingsQuerySchema = paginationQuerySchema.extend({
-  framework: z.string().max(64).optional(),
-  controlId: z.string().max(128).optional(),
-  evidenceId: z.string().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  framework: z.string().trim().max(64).optional(),
+  controlId: z.string().trim().max(128).optional(),
+  evidenceId: z.string().trim().min(1).optional(),
 });
 
 const auditVisionBodySchema = z.object({
@@ -410,11 +411,22 @@ export function registerEvidenceRoutes(app: Router) {
       const organizationId = req.organizationId!;
       const userId = getRequiredUserId(req);
 
-      const payload = insertEvidenceControlMappingSchema.parse(req.body);
-
-      if (payload.organizationId !== organizationId) {
+      const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      if (
+        typeof rawBody.organizationId === 'string' &&
+        rawBody.organizationId.trim().length > 0 &&
+        rawBody.organizationId !== organizationId
+      ) {
         throw new AppError('Cross-organization mapping is not allowed', 403, 'FORBIDDEN');
       }
+
+      const payload = insertEvidenceControlMappingSchema.parse({
+        ...rawBody,
+        organizationId,
+      });
 
       // Verify evidence file belongs to current organization
       const evidenceFile = await db.query.cloudFiles.findFirst({
@@ -428,7 +440,7 @@ export function registerEvidenceRoutes(app: Router) {
         where: and(
           eq(evidenceControlMappings.organizationId, organizationId),
           eq(evidenceControlMappings.evidenceId, payload.evidenceId),
-          eq(evidenceControlMappings.framework, payload.framework),
+          sql`LOWER(${evidenceControlMappings.framework}) = LOWER(${payload.framework})`,
           eq(evidenceControlMappings.controlId, payload.controlId)
         ),
       });
@@ -446,6 +458,10 @@ export function registerEvidenceRoutes(app: Router) {
           mappedBy: userId,
         })
         .returning();
+
+      if (!mapping) {
+        throw new AppError('Failed to create evidence mapping', 500, 'INTERNAL_ERROR');
+      }
 
       await auditService.logAction({
         action: AuditAction.CREATE,
@@ -477,7 +493,9 @@ export function registerEvidenceRoutes(app: Router) {
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
       const filters = [eq(evidenceControlMappings.organizationId, organizationId)];
-      if (query.framework) filters.push(eq(evidenceControlMappings.framework, query.framework));
+      if (query.framework) {
+        filters.push(sql`LOWER(${evidenceControlMappings.framework}) = LOWER(${query.framework})`);
+      }
       if (query.controlId) filters.push(eq(evidenceControlMappings.controlId, query.controlId));
       if (query.evidenceId) filters.push(eq(evidenceControlMappings.evidenceId, query.evidenceId));
 

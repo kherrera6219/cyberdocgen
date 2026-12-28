@@ -125,6 +125,15 @@ async function build() {
       console.log('[build-server] Built Electron preload: dist/electron/preload.js');
     }
 
+    // Write CommonJS package boundary for dist/electron so Electron/Node loads
+    // bundled CJS .js files cleanly even when root package.json sets "type": "module".
+    const electronDistDir = path.join(targetDistDir, 'electron');
+    if (fs.existsSync(electronDistDir)) {
+      const electronPkgPath = path.join(electronDistDir, 'package.json');
+      fs.writeFileSync(electronPkgPath, `${JSON.stringify({ type: 'commonjs' }, null, 2)}\n`, 'utf8');
+      console.log('[build-server] Wrote dist/electron/package.json ({"type": "commonjs"})');
+    }
+
     // Remove any stale legacy SQLite migrations from dist/migrations
     const legacySqliteTarget = path.join(targetDistDir, 'migrations', 'sqlite');
     if (fs.existsSync(legacySqliteTarget)) {

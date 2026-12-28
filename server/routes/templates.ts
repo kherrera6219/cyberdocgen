@@ -13,13 +13,79 @@ import {
   requireOrganization,
   getCompanyProfileWithOrgCheck,
 } from '../middleware/multiTenant';
+import { frameworkSpreadsheetService } from '../services/frameworkSpreadsheetService';
+import type { CompanyProfile } from '@shared/schema';
 
 // Validation schemas for control status updates
 const controlStatusSchema = z.enum(['not_started', 'in_progress', 'implemented', 'not_applicable']);
 const evidenceStatusSchema = z.enum(['none', 'partial', 'complete']);
 
+type DbFrameworkEnum = 'fedramp' | 'iso27001' | 'soc2' | 'nist';
+
+const DB_FRAMEWORK_ALIASES = new Map<string, DbFrameworkEnum>([
+  ['soc2', 'soc2'],
+  ['soc-2', 'soc2'],
+  ['soc_2', 'soc2'],
+  ['iso27001', 'iso27001'],
+  ['iso-27001', 'iso27001'],
+  ['iso_27001', 'iso27001'],
+  ['nist', 'nist'],
+  ['nist-800-53', 'nist'],
+  ['nist_800_53', 'nist'],
+  ['nist-csf', 'nist'],
+  ['fedramp', 'fedramp'],
+  ['fedramp-low', 'fedramp'],
+  ['fedramp-moderate', 'fedramp'],
+  ['fedramp-high', 'fedramp'],
+]);
+
+const SPREADSHEET_FRAMEWORK_ALIASES = new Map<string, string>([
+  ['iso27001', 'ISO27001'],
+  ['iso-27001', 'ISO27001'],
+  ['iso_27001', 'ISO27001'],
+  ['soc2', 'SOC2'],
+  ['soc-2', 'SOC2'],
+  ['soc_2', 'SOC2'],
+  ['fedramp', 'FedRAMP'],
+  ['fedramp-low', 'FedRAMP-Low'],
+  ['fedramp-moderate', 'FedRAMP-Moderate'],
+  ['fedramp-high', 'FedRAMP-High'],
+  ['nist', 'NIST'],
+  ['nist-800-53', 'NIST-800-53'],
+  ['nist_800_53', 'NIST-800-53'],
+]);
+
+/**
+ * Normalize uppercase/mixed-case framework names to lowercase DB enum values so PG 22P02 never occurs (BE-H09).
+ */
+export function normalizeDbFrameworkParam(raw: unknown): DbFrameworkEnum {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ValidationError('Framework parameter is required');
+  }
+  const normalized = DB_FRAMEWORK_ALIASES.get(raw.trim().toLowerCase());
+  if (!normalized) {
+    throw new ValidationError(
+      `Unsupported framework '${raw}'. Supported frameworks: soc2, iso27001, nist, fedramp`
+    );
+  }
+  return normalized;
+}
+
+function normalizeSpreadsheetFrameworkParam(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ValidationError('Framework parameter is required');
+  }
+  const canonical = SPREADSHEET_FRAMEWORK_ALIASES.get(raw.trim().toLowerCase());
+  if (!canonical) {
+    throw new ValidationError(
+      `Unsupported framework '${raw}'. Supported frameworks: ISO27001, SOC2, FedRAMP, FedRAMP-Low, FedRAMP-Moderate, FedRAMP-High, NIST, NIST-800-53`
+    );
+  }
+  return canonical;
+}
+
 const controlStatusListQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(100).default(100),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
   offset: z.coerce.number().int().min(0).default(0),
   page: z.coerce.number().int().min(1).optional(),
 });
@@ -53,6 +119,53 @@ const bulkUpdateSchema = z.object({
     )
     .min(1, { message: 'At least one update must be provided' }),
 });
+
+const spreadsheetTemplatesQuerySchema = z.object({
+  framework: z.string().trim().min(1).max(64).optional(),
+  companyProfileId: z.string().trim().max(128).optional(),
+});
+
+const spreadsheetAutofillSchema = z.object({
+  framework: z.string().trim().min(1).max(64).optional(),
+  templateId: z.string().trim().min(1, 'templateId is required').max(128),
+  companyProfileId: z.string().trim().min(1, 'companyProfileId is required').max(128),
+  emptyFields: z
+    .array(
+      z.object({
+        fieldId: z.string().min(1),
+        variableKey: z.string().min(1),
+        label: z.string().min(1),
+        type: z.string().min(1),
+      })
+    )
+    .min(1, 'At least one empty field is required')
+    .max(200),
+});
+
+const spreadsheetTemplateDataSchema = z.object({
+  framework: z.string().trim().min(1).max(64).optional(),
+  companyProfileId: z.string().trim().min(1, 'companyProfileId is required').max(128),
+  fieldUpdates: z
+    .array(
+      z.object({
+        fieldId: z.string().min(1).max(256),
+        value: z.string().max(10_000),
+      })
+    )
+    .min(1, 'At least one field update is required')
+    .max(500),
+});
+
+function parseOptionalProfileId(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') {
+    return null;
+  }
+  return trimmed;
+}
 
 export function registerTemplatesRoutes(router: Router) {
   /**
@@ -95,6 +208,197 @@ export function registerTemplatesRoutes(router: Router) {
 }
 
 export function registerFrameworksRoutes(router: Router) {
+  /**
+   * Shared handler for GET /spreadsheet-templates (query-param and path-param variants — FE-C08)
+   */
+  const handleGetSpreadsheetTemplates = secureHandler(
+    async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const query = (req.validatedQuery ?? spreadsheetTemplatesQuerySchema.parse(req.query)) as z.infer<
+        typeof spreadsheetTemplatesQuerySchema
+      >;
+      const rawFramework = req.params.framework || query.framework;
+      const canonicalFramework = normalizeSpreadsheetFrameworkParam(rawFramework);
+      const companyProfileId = parseOptionalProfileId(
+        req.params.companyProfileId ?? query.companyProfileId
+      );
+
+      let companyProfile: CompanyProfile | null = null;
+      if (companyProfileId) {
+        const { profile, authorized } = await getCompanyProfileWithOrgCheck(
+          companyProfileId,
+          organizationId
+        );
+        if (!authorized || !profile) {
+          throw new NotFoundError('Company profile not found');
+        }
+        companyProfile = profile;
+      }
+
+      const templates = await frameworkSpreadsheetService.getSpreadsheetTemplates(
+        canonicalFramework,
+        companyProfile
+      );
+
+      // Merge any previously saved manual edits for this framework + companyProfile
+      if (companyProfileId) {
+        const savedData = await frameworkSpreadsheetService.getSavedTemplateData(
+          canonicalFramework,
+          companyProfileId
+        );
+        const savedMap = new Map(Object.entries(savedData));
+        if (savedMap.size > 0) {
+          for (const template of templates) {
+            for (const field of template.fields) {
+              const savedVal = savedMap.get(field.id);
+              if (savedVal !== undefined) {
+                field.currentValue = savedVal;
+                field.status = savedVal ? 'manual' : 'empty';
+              }
+            }
+          }
+        }
+      }
+
+      res.json({ success: true, data: templates });
+    }
+  );
+
+  /**
+   * Shared handler for POST /autofill and POST /:framework/autofill (FE-C08)
+   */
+  const handleAutofill = secureHandler(
+    async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const body = req.body as z.infer<typeof spreadsheetAutofillSchema>;
+      const canonicalFramework = normalizeSpreadsheetFrameworkParam(
+        req.params.framework || body.framework
+      );
+
+      const { profile, authorized } = await getCompanyProfileWithOrgCheck(
+        body.companyProfileId,
+        organizationId
+      );
+      if (!authorized || !profile) {
+        throw new NotFoundError('Company profile not found');
+      }
+
+      const results = await frameworkSpreadsheetService.autofillTemplateFields(
+        canonicalFramework,
+        body.templateId,
+        body.emptyFields,
+        profile
+      );
+
+      res.json({ success: true, data: results });
+    }
+  );
+
+  /**
+   * Shared handler for POST/PATCH /template-data and POST/PATCH /:framework/template-data (FE-C08)
+   */
+  const handleSaveTemplateData = secureHandler(
+    async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const body = req.body as z.infer<typeof spreadsheetTemplateDataSchema>;
+      const canonicalFramework = normalizeSpreadsheetFrameworkParam(
+        req.params.framework || body.framework
+      );
+
+      const { authorized } = await getCompanyProfileWithOrgCheck(
+        body.companyProfileId,
+        organizationId
+      );
+      if (!authorized) {
+        throw new NotFoundError('Company profile not found');
+      }
+
+      await frameworkSpreadsheetService.saveTemplateData(
+        canonicalFramework,
+        body.companyProfileId,
+        body.fieldUpdates
+      );
+
+      res.json({
+        success: true,
+        data: {
+          framework: canonicalFramework,
+          companyProfileId: body.companyProfileId,
+          savedCount: body.fieldUpdates.length,
+          storageMode: frameworkSpreadsheetService.storageMode,
+        },
+      });
+    },
+    { audit: { action: 'update', entityType: 'frameworkTemplateData' } }
+  );
+
+  // Register static spreadsheet routes BEFORE /:framework wildcard routes
+  router.get(
+    '/spreadsheet-templates',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(spreadsheetTemplatesQuerySchema),
+    handleGetSpreadsheetTemplates
+  );
+  router.post(
+    '/autofill',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetAutofillSchema),
+    handleAutofill
+  );
+  router.post(
+    '/template-data',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetTemplateDataSchema),
+    handleSaveTemplateData
+  );
+  router.patch(
+    '/template-data',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetTemplateDataSchema),
+    handleSaveTemplateData
+  );
+
+  // Param-prefixed spreadsheet routes for FrameworkSpreadsheet.tsx compatibility
+  router.get(
+    '/:framework/spreadsheet-templates',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(spreadsheetTemplatesQuerySchema),
+    handleGetSpreadsheetTemplates
+  );
+  router.get(
+    '/:framework/spreadsheet-templates/:companyProfileId',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(spreadsheetTemplatesQuerySchema),
+    handleGetSpreadsheetTemplates
+  );
+  router.post(
+    '/:framework/autofill',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetAutofillSchema),
+    handleAutofill
+  );
+  router.post(
+    '/:framework/template-data',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetTemplateDataSchema),
+    handleSaveTemplateData
+  );
+  router.patch(
+    '/:framework/template-data',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(spreadsheetTemplateDataSchema),
+    handleSaveTemplateData
+  );
+
   /**
    * Get required templates for a framework
    */
@@ -145,11 +449,17 @@ export function registerFrameworksRoutes(router: Router) {
         limit: 100,
         page: 1,
       });
-      const frameworkDocs = documents.filter((doc) => doc.framework === framework);
-      const templateMap = new Map<string, any[]>(
-        Object.entries(frameworkTemplates as Record<string, any[]>)
+      const normalizedTarget = framework.trim().toLowerCase();
+      const frameworkDocs = documents.filter(
+        (doc) => doc.framework.trim().toLowerCase() === normalizedTarget
       );
-      const templates = templateMap.get(framework) || [];
+      const templateMap = new Map<string, unknown[]>(
+        Object.entries(frameworkTemplates as Record<string, unknown[]>)
+      );
+      const templates =
+        templateMap.get(framework) ||
+        templateMap.get(SPREADSHEET_FRAMEWORK_ALIASES.get(normalizedTarget) ?? '') ||
+        [];
 
       const completedDocs = frameworkDocs.filter((doc) => doc.status === 'complete').length;
       const totalDocs = templates.length;
@@ -169,7 +479,7 @@ export function registerFrameworksRoutes(router: Router) {
   );
 
   /**
-   * Get control statuses for a framework (paginated)
+   * Get control statuses for a framework (paginated up to 500, BE-H09 normalized enum)
    */
   router.get(
     '/:framework/control-statuses',
@@ -178,23 +488,27 @@ export function registerFrameworksRoutes(router: Router) {
     validateQuery(controlStatusListQuerySchema),
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
       const { storage } = await import('../storage');
-      const { framework } = req.params;
+      const normalizedFramework = normalizeDbFrameworkParam(req.params.framework);
       const organizationId = req.organizationId!;
       const query = (req.validatedQuery ?? controlStatusListQuerySchema.parse(req.query)) as z.infer<
         typeof controlStatusListQuerySchema
       >;
       const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
 
-      const controlStatuses = await storage.getFrameworkControlStatuses(organizationId, framework, {
-        limit: query.limit,
-        page,
-      });
+      const controlStatuses = await storage.getFrameworkControlStatuses(
+        organizationId,
+        normalizedFramework,
+        {
+          limit: query.limit,
+          page,
+        }
+      );
       res.json({ success: true, data: controlStatuses });
     })
   );
 
   /**
-   * Update a specific control status
+   * Update a specific control status (BE-H09 normalized enum + atomic upsert)
    */
   router.put(
     '/:framework/control-statuses/:controlId',
@@ -204,7 +518,8 @@ export function registerFrameworksRoutes(router: Router) {
     secureHandler(
       async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
         const { storage } = await import('../storage');
-        const { framework, controlId } = req.params;
+        const normalizedFramework = normalizeDbFrameworkParam(req.params.framework);
+        const { controlId } = req.params;
         const userId = getRequiredUserId(req);
         const organizationId = req.organizationId!;
 
@@ -212,7 +527,7 @@ export function registerFrameworksRoutes(router: Router) {
 
         const updated = await storage.updateFrameworkControlStatus(
           organizationId,
-          framework,
+          normalizedFramework,
           controlId,
           {
             status,
@@ -228,7 +543,7 @@ export function registerFrameworksRoutes(router: Router) {
   );
 
   /**
-   * Bulk update control statuses
+   * Bulk update control statuses (BE-H09 normalized enum + atomic upsert)
    */
   router.post(
     '/:framework/control-statuses/bulk',
@@ -238,7 +553,7 @@ export function registerFrameworksRoutes(router: Router) {
     secureHandler(
       async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
         const { storage } = await import('../storage');
-        const { framework } = req.params;
+        const normalizedFramework = normalizeDbFrameworkParam(req.params.framework);
         const userId = getRequiredUserId(req);
         const organizationId = req.organizationId!;
 
@@ -253,7 +568,7 @@ export function registerFrameworksRoutes(router: Router) {
 
         const results = await Promise.all(
           updates.map((update: UpdateItem) =>
-            storage.updateFrameworkControlStatus(organizationId, framework, update.controlId, {
+            storage.updateFrameworkControlStatus(organizationId, normalizedFramework, update.controlId, {
               status: update.status,
               evidenceStatus: update.evidenceStatus,
               notes: update.notes,

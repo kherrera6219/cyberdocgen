@@ -8,7 +8,7 @@
 import crypto from "crypto";
 import { Router, Response } from "express";
 import { z } from "zod";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import { usageMetrics } from "@shared/schema";
 import { storage } from "../storage";
@@ -59,6 +59,10 @@ const createCommentSchema = z.object({
   status: z.enum(["open", "resolved", "info"]).optional().default("open"),
 });
 
+const commentIdParamSchema = z.object({
+  id: z.string().trim().min(1, "Comment ID is required").max(128),
+});
+
 const updateCommentStatusSchema = z.object({
   status: z.enum(["open", "resolved", "info"]),
 });
@@ -82,11 +86,17 @@ function parseCommentRow(eventData: string | null): AuditorCommentRecord | null 
 }
 
 async function loadOrganizationComments(organizationId: string): Promise<AuditorCommentRecord[]> {
+  const escapedOrgPattern = `%"organizationId":"${organizationId.replace(/[%_\\]/g, "\\$&")}"%`;
   const rows = await db
     .select()
     .from(usageMetrics)
-    .where(eq(usageMetrics.eventType, AUDITOR_COMMENT_EVENT_TYPE))
-    .orderBy(desc(usageMetrics.timestamp));
+    .where(
+      and(
+        eq(usageMetrics.eventType, AUDITOR_COMMENT_EVENT_TYPE),
+        sql`${usageMetrics.eventData} LIKE ${escapedOrgPattern}`
+      )
+    )
+    .orderBy(desc(usageMetrics.timestamp), desc(usageMetrics.id));
 
   // Keep latest snapshot per comment ID (supports append-only status updates cleanly)
   const latestById = new Map<string, AuditorCommentRecord>();
@@ -175,6 +185,14 @@ router.post(
       }
     }
 
+    if (parentCommentId) {
+      const existingOrgComments = await loadOrganizationComments(organizationId);
+      const parentExists = existingOrgComments.some((c) => c.id === parentCommentId);
+      if (!parentExists) {
+        throw new NotFoundError("Parent comment not found");
+      }
+    }
+
     const user = await storage.getUser(userId);
     const authorName =
       user && (user.firstName || user.lastName)
@@ -236,6 +254,7 @@ router.patch(
   "/:id",
   isAuthenticated,
   requireOrganization,
+  validateInput(commentIdParamSchema, { source: "params" }),
   validateInput(updateCommentStatusSchema),
   secureHandler(async (req: MultiTenantRequest, res: Response) => {
     const userId = getRequiredUserId(req);

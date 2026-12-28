@@ -60,15 +60,15 @@ describe('FrameworkSpreadsheet Component', () => {
         });
         vi.clearAllMocks();
         
-        // Default response for templates
-        mockApiRequest.mockImplementation((url) => {
-            if (url.includes('spreadsheet-templates')) {
-                return {
-                    ok: true,
-                    json: async () => mockTemplates
-                };
+        // Default response for templates (apiRequest returns parsed JSON directly)
+        mockApiRequest.mockImplementation((urlOrMethod, maybeUrl) => {
+            const targetUrl = typeof maybeUrl === 'string' && !['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(maybeUrl)
+                ? maybeUrl
+                : String(urlOrMethod);
+            if (targetUrl.includes('spreadsheet-templates')) {
+                return Promise.resolve(mockTemplates);
             }
-            return { ok: true, json: async () => ({}) };
+            return Promise.resolve({});
         });
     });
 
@@ -95,10 +95,7 @@ describe('FrameworkSpreadsheet Component', () => {
     });
 
     it('shows empty state if no templates', async () => {
-        mockApiRequest.mockResolvedValue({
-            ok: true,
-            json: async () => []
-        });
+        mockApiRequest.mockResolvedValue([]);
         renderSpreadsheet();
         await waitFor(() => {
             expect(screen.getByText(/No templates found/i)).toBeInTheDocument();
@@ -146,14 +143,14 @@ describe('FrameworkSpreadsheet Component', () => {
 
     it('calls save API when "Save All Changes" is clicked', async () => {
         // Refine mock to handle both query and mutation
-        mockApiRequest.mockImplementation((url, method) => {
-            if (url.includes('spreadsheet-templates')) {
-                return { ok: true, json: async () => mockTemplates };
+        mockApiRequest.mockImplementation((urlOrMethod, maybeUrl) => {
+            if (typeof urlOrMethod === 'string' && urlOrMethod.includes('spreadsheet-templates')) {
+                return Promise.resolve(mockTemplates);
             }
-            if (method === 'PATCH' && url.includes('template-data')) {
-                return { ok: true, json: async () => ({ success: true }) };
+            if (urlOrMethod === 'POST' && typeof maybeUrl === 'string' && maybeUrl.includes('template-data')) {
+                return Promise.resolve({ success: true });
             }
-            return { ok: true, json: async () => ({}) };
+            return Promise.resolve({});
         });
         
         renderSpreadsheet({ framework: 'iso27001', companyProfileId: 'cp-1' });
@@ -174,8 +171,6 @@ describe('FrameworkSpreadsheet Component', () => {
         await waitFor(() => expect(screen.getByText('Modified')).toBeInTheDocument());
         
         const saveAllButton = screen.getByTestId('button-save-all-changes');
-        console.log('Button HTML:', saveAllButton.outerHTML);
-        console.log('Button Disabled:', saveAllButton.hasAttribute('disabled'));
         
         await waitFor(() => {
             expect(saveAllButton).not.toBeDisabled();
@@ -184,7 +179,7 @@ describe('FrameworkSpreadsheet Component', () => {
         fireEvent.click(saveAllButton);
         
         await waitFor(() => {
-            expect(mockApiRequest).toHaveBeenCalledWith('PATCH', expect.stringContaining('template-data'), expect.any(Object));
+            expect(mockApiRequest).toHaveBeenCalledWith('POST', expect.stringContaining('template-data'), expect.any(Object));
         });
     });
 });

@@ -92,6 +92,7 @@ export default defineConfig({
       "cross-env DEPLOYMENT_MODE=local LOCAL_AUTH_BYPASS=false LOCAL_SERVER=true NODE_ENV=test HOST=127.0.0.1 PORT=5000 LOCAL_PORT=5000 tsx server/index.ts",
     env: {
       ...process.env,
+      LOCAL_SERVER: "true",
       LOCAL_DATA_PATH: e2eLocalDataPath,
     },
     url: "http://localhost:5000",

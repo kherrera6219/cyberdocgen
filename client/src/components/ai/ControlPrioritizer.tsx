@@ -129,27 +129,31 @@ function getControlFramework(controlId: string): string {
 export function ControlPrioritizer({ className, onImplementControl }: ControlPrioritizerProps) {
   const [, setLocation] = useLocation();
 
-  // Fetch all gap analysis reports
-  const { data: reportsResp, isLoading: reportsLoading } = useQuery<{
-    success: boolean;
-    data: GapAnalysisReport[];
-  }>({
+  // Fetch all gap analysis reports (getQueryFn already unwraps { success, data })
+  const { data: reportsResp, isLoading: reportsLoading } = useQuery<
+    GapAnalysisReport[] | { success?: boolean; data?: GapAnalysisReport[] }
+  >({
     queryKey: ["/api/gap-analysis"],
     staleTime: 60_000,
   });
 
-  const reports = reportsResp?.data ?? [];
+  const reports = Array.isArray(reportsResp)
+    ? reportsResp
+    : Array.isArray(reportsResp?.data)
+      ? reportsResp.data
+      : [];
   const completedReport = reports.find((r) => r.status === "completed");
 
+  type ReportDetailPayload = {
+    report?: GapAnalysisReport;
+    findings?: GapFinding[];
+    recommendations?: RemediationRecommendation[];
+  };
+
   // Fetch findings for the most recent completed report
-  const { data: reportDetailResp, isLoading: detailLoading } = useQuery<{
-    success: boolean;
-    data: {
-      report: GapAnalysisReport;
-      findings: GapFinding[];
-      recommendations: RemediationRecommendation[];
-    };
-  }>({
+  const { data: reportDetailResp, isLoading: detailLoading } = useQuery<
+    ReportDetailPayload | { success?: boolean; data?: ReportDetailPayload }
+  >({
     queryKey: [`/api/gap-analysis/reports/${completedReport?.id}`],
     enabled: !!completedReport?.id,
     staleTime: 60_000,
@@ -157,8 +161,19 @@ export function ControlPrioritizer({ className, onImplementControl }: ControlPri
 
   const isLoading = reportsLoading || detailLoading;
 
-  const findings: GapFinding[] = reportDetailResp?.data?.findings ?? [];
-  const recommendations: RemediationRecommendation[] = reportDetailResp?.data?.recommendations ?? [];
+  const resolvedDetail: ReportDetailPayload | undefined =
+    reportDetailResp && "data" in reportDetailResp && reportDetailResp.data
+      ? reportDetailResp.data
+      : (reportDetailResp as ReportDetailPayload | undefined);
+
+  const findings: GapFinding[] = Array.isArray(resolvedDetail?.findings)
+    ? resolvedDetail.findings
+    : [];
+  const recommendations: RemediationRecommendation[] = Array.isArray(
+    resolvedDetail?.recommendations
+  )
+    ? resolvedDetail.recommendations
+    : [];
 
   // Sort findings by priority desc, take top 5
   const topFindings = [...findings]

@@ -85,6 +85,24 @@ export default function EmployeePortal() {
     return documents.find(d => d.id === selectedDocId) || null;
   }, [documents, selectedDocId]);
 
+  // Fetch the full document body (GET /api/documents/:id) so employees review real policy content before e-signing
+  const { data: selectedDocDetail, isLoading: selectedDocLoading } = useQuery<Document | { data?: Document }>({
+    queryKey: ["/api/documents", selectedDocId],
+    enabled: Boolean(selectedDocId),
+  });
+
+  const resolvedSelectedDoc = useMemo(() => {
+    if (!selectedDoc) return null;
+    const detail =
+      selectedDocDetail && typeof selectedDocDetail === "object" && "data" in selectedDocDetail && selectedDocDetail.data
+        ? selectedDocDetail.data
+        : (selectedDocDetail as Document | undefined);
+    if (detail && detail.id === selectedDoc.id) {
+      return { ...selectedDoc, ...detail };
+    }
+    return selectedDoc;
+  }, [selectedDoc, selectedDocDetail]);
+
   const isAlreadySigned = useMemo(() => {
     if (!selectedDocId) return false;
     return acknowledgments.some(ack => ack.documentId === selectedDocId);
@@ -282,21 +300,22 @@ export default function EmployeePortal() {
                     </div>
                   </CardHeader>
                   <CardContent className="p-6 max-h-[45vh] overflow-y-auto text-sm text-gray-700 dark:text-gray-300 leading-relaxed space-y-4">
-                    {/* Simulated elegant markdown document reading */}
-                    <div className="prose dark:prose-invert max-w-none">
-                      <p className="font-semibold text-gray-900 dark:text-white">1. Objective & Scope</p>
-                      <p>
-                        This policy outlines our commitments and regulatory mandates matching the {selectedDoc.framework} controls framework. It is intended to govern user activities, system administration, and operational auditing protocols in all corporate scopes.
-                      </p>
-                      <p className="font-semibold text-gray-950 dark:text-white">2. Technical Responsibilities</p>
-                      <p>
-                        All company representatives, full-time staff, and contractors are bound to enforce and comply with these policies without deviation. Failure to attune to security guardrails constitutes immediate ground for privilege suspensions.
-                      </p>
-                      <p className="font-semibold text-gray-950 dark:text-white">3. System Auditing Controls</p>
-                      <p>
-                        Our automated agent systems, including compliance tracking ledgers and database metrics, continuously scan host VM configurations to ensure alignment. Log entries are archived locally inside PGlite persistent stores.
-                      </p>
-                    </div>
+                    {selectedDocLoading ? (
+                      <div className="space-y-3" aria-busy="true">
+                        <Skeleton className="h-4 w-3/4" />
+                        <Skeleton className="h-4 w-full" />
+                        <Skeleton className="h-4 w-5/6" />
+                      </div>
+                    ) : resolvedSelectedDoc?.content ? (
+                      <div className="prose dark:prose-invert max-w-none whitespace-pre-wrap">
+                        {resolvedSelectedDoc.content}
+                      </div>
+                    ) : (
+                      <div className="text-muted-foreground italic">
+                        {resolvedSelectedDoc?.description ||
+                          "No policy body text has been published for this document yet."}
+                      </div>
+                    )}
                   </CardContent>
                 </Card>
 

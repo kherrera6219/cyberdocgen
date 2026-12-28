@@ -108,7 +108,7 @@ describe("RiskAssessment interactions", () => {
   it("shows a destructive toast when company profile is missing", async () => {
     const user = userEvent.setup();
     const queryClient = createTestQueryClient({
-      "/api/company-profile": null,
+      "/api/company-profiles": [],
     });
 
     renderWithProviders(<RiskAssessment />, { queryClient });
@@ -137,10 +137,13 @@ describe("RiskAssessment interactions", () => {
 
   it("renders assessment and threat analysis results on success", async () => {
     const user = userEvent.setup();
-    const queryClient = createTestQueryClient();
-    queryClient.setQueryData(["/api/company-profile"], {
-      industry: "Technology",
-      companySize: "100-500",
+    const queryClient = createTestQueryClient({
+      "/api/company-profiles": [
+        {
+          industry: "Technology",
+          companySize: "100-500",
+        },
+      ],
     });
     apiRequestMock.mockImplementation(async (url: string) => {
       if (url === "/api/ai/risk-assessment") {
@@ -189,10 +192,13 @@ describe("RiskAssessment interactions", () => {
 
   it("shows assessment failure toast when the mutation errors", async () => {
     const user = userEvent.setup();
-    const queryClient = createTestQueryClient();
-    queryClient.setQueryData(["/api/company-profile"], {
-      industry: "Technology",
-      companySize: "100-500",
+    const queryClient = createTestQueryClient({
+      "/api/company-profiles": [
+        {
+          industry: "Technology",
+          companySize: "100-500",
+        },
+      ],
     });
     apiRequestMock.mockRejectedValueOnce(new Error("assessment service down"));
 

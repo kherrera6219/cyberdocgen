@@ -26,7 +26,12 @@ export function QualityAnalyzer({ content, framework, onAnalysisComplete }: Qual
   const analyzeQuality = useMutation({
     mutationFn: async (): Promise<QualityAnalysis> => {
       const response = await apiRequest("POST", "/api/ai/analyze-quality", { content, framework });
-      return await response.json();
+      const payload = response?.data ?? response ?? {};
+      return {
+        score: Number(payload.score ?? 0),
+        feedback: String(payload.feedback ?? ""),
+        suggestions: Array.isArray(payload.suggestions) ? payload.suggestions : [],
+      };
     },
     onSuccess: (data: QualityAnalysis) => {
       setAnalysis(data);

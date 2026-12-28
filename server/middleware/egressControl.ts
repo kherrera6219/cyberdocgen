@@ -338,6 +338,9 @@ export async function resolveAndValidateHost(hostname: string): Promise<Resolved
     }
 
     const primary = results[0];
+    if (!primary) {
+      return { valid: false, reason: `Hostname did not resolve: ${cleanHost}` };
+    }
     return {
       valid: true,
       pinnedAddress: primary.address,
@@ -357,7 +360,14 @@ export async function resolveAndValidateHost(hostname: string): Promise<Resolved
  * Removes phantom `/api/webhooks` bypass (API-16).
  */
 export function egressControlMiddleware(options: EgressControlOptions = {}) {
-  const sanitizedBypassPaths = (options.bypassPaths || []).filter(
+  // BE-C04: Default strictMode to false on the Express middleware so valid external customer
+  // domains proceed to route-level `safeFetch()` while still blocking all private/loopback/
+  // link-local/metadata/CGNAT IPs and non-HTTP schemes globally.
+  const resolvedOptions: EgressControlOptions = {
+    ...options,
+    strictMode: options.strictMode ?? false,
+  };
+  const sanitizedBypassPaths = (resolvedOptions.bypassPaths || []).filter(
     (p) => p !== '/api/webhooks' && !p.startsWith('/api/webhooks/')
   );
 
@@ -371,9 +381,9 @@ export function egressControlMiddleware(options: EgressControlOptions = {}) {
     const candidates = [...bodyCandidates, ...queryCandidates];
 
     for (const candidate of candidates) {
-      const validation = validateUrl(candidate.value, options);
+      const validation = validateUrl(candidate.value, resolvedOptions);
       if (!validation.valid) {
-        if (options.logBlocked) {
+        if (resolvedOptions.logBlocked) {
           logger.warn('SSRF egress request blocked', {
             type: 'ssrf_blocked',
             field: candidate.field,
@@ -422,10 +432,7 @@ async function executePinnedRequest(
     headers.set('host', parsedUrl.host);
   }
 
-  const headerRecord: Record<string, string> = {};
-  headers.forEach((val, key) => {
-    headerRecord[key] = val;
-  });
+  const headerRecord: Record<string, string> = Object.fromEntries(headers.entries());
 
   let bodyBuffer: Buffer | undefined;
   if (options.body !== undefined && options.body !== null) {

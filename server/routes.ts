@@ -69,6 +69,7 @@ import { registerRisksRoutes } from "./routes/risks";
 import { registerNetworkSettingsRoutes } from "./routes/networkSettings";
 import privacyRouter from "./routes/privacy";
 import auditorCommentsRouter from "./routes/auditorComments";
+import { handleLocalShutdown } from "./routes/localMode";
 
 const webVitalsSchema = z.object({
   name: z.enum(["CLS", "FID", "FCP", "INP", "LCP", "TTFB"]),
@@ -110,7 +111,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     app.use(securityHeaders);
   }
   app.use(metricsCollector.requestMetrics());
-  if (!hasMiddlewareMounted(app, "tracingMiddleware") && !hasMiddlewareMounted(app, "tracingHandler")) {
+  if (
+    !hasMiddlewareMounted(app, "tracingMiddleware") &&
+    !hasMiddlewareMounted(app, "tracingHandler") &&
+    !hasMiddlewareMounted(app, "tracingRequestHandler")
+  ) {
     app.use(tracingMiddleware());
   }
   app.use(cookieParser());
@@ -162,12 +167,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
     origin: isProduction ? productionOrigin : devOrigins,
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token", "X-Request-ID", "X-Organization-Id", "Idempotency-Key"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "X-CSRF-Token",
+      "X-Request-ID",
+      "X-Organization-Id",
+      "Idempotency-Key",
+      ...(isLocalMode() ? ["X-Local-IPC-Token"] : []),
+    ],
   };
   app.use(cors(corsOptions));
 
   // Public rate-limited Web Vitals telemetry endpoint (UX-M4) — mounted before CSRF so sendBeacon works on public pages
-  app.post("/api/telemetry/web-vitals", generalLimiter, (req: Request, res: Response) => {
+  // Note: generalLimiter is already mounted globally above; do not double-count web-vitals beacons (BE-L03).
+  app.post("/api/telemetry/web-vitals", (req: Request, res: Response) => {
     const parsed = webVitalsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -193,48 +207,107 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.status(204).end();
   });
 
+  // OPS-H7: Loopback-only local graceful shutdown endpoint mounted before CSRF so stop.bat can cleanly stop PGlite.
+  // Strictly enforces isLocalMode(), loopback remoteAddress, non-cross-site Origin/Sec-Fetch-Site, and optional LOCAL_IPC_TOKEN.
+  app.post("/api/local/shutdown", handleLocalShutdown);
+
   // 5. Session management (Must be before CSRF)
   app.use(getSession());
 
-  // 6. CSRF, Egress control and route validation (API-16: removed phantom /api/webhooks bypass)
+  // 6. CSRF, Egress control and route validation (API-16: removed phantom /api/webhooks bypass; BE-C04: strictMode false globally)
   app.use(csrfProtection);
   app.use(
     egressControlMiddleware({
-      strictMode: true,
+      strictMode: false,
       logBlocked: true,
-      bypassPaths: ["/api/client-errors", "/api/telemetry/web-vitals"],
+      bypassPaths: [
+        "/api/client-errors",
+        "/api/telemetry/web-vitals",
+        "/api/admin/ldap",
+        "/api/admin/network-settings",
+      ],
     })
   );
   app.use(validateRouteAccess);
   app.use(logRoutePerformance);
 
+  // FE-H05: Unified /api/logout handler supporting Enterprise, Temp, Local, and Replit OIDC sessions cleanly
+  const handleUnifiedLogout = (req: Request, res: Response, next: NextFunction) => {
+    const isReplitOidcSession = Boolean(
+      process.env.REPL_ID &&
+      req.isAuthenticated?.() &&
+      req.user?.claims?.sub &&
+      !req.session?.isTemporary &&
+      !req.session?.email
+    );
+    if (req.method === "GET" && isReplitOidcSession) {
+      next();
+      return;
+    }
+
+    const finalizeLogout = () => {
+      const clearCookieOptions = {
+        path: "/",
+        httpOnly: true,
+        secure: isProduction && !isLocalMode(),
+        sameSite: "lax" as const,
+      };
+      res.clearCookie("connect.sid", clearCookieOptions);
+      res.clearCookie("csrf-token", {
+        path: "/",
+        httpOnly: false,
+        secure: isProduction && !isLocalMode(),
+        sameSite: "strict" as const,
+      });
+
+      const acceptHeader = (req.headers.accept || "").toLowerCase();
+      if (req.method === "GET" && acceptHeader.includes("text/html")) {
+        res.redirect("/");
+        return;
+      }
+      res.json({ success: true });
+    };
+
+    const destroySession = () => {
+      if (req.session && typeof req.session.destroy === "function") {
+        req.session.destroy((err) => {
+          if (err) {
+            logger.error("Failed to destroy session on /api/logout", { error: err });
+            res.status(500).json({ success: false, message: "Logout failed" });
+            return;
+          }
+          finalizeLogout();
+        });
+        return;
+      }
+      finalizeLogout();
+    };
+
+    if (typeof req.logout === "function") {
+      req.logout(() => {
+        destroySession();
+      });
+    } else {
+      destroySession();
+    }
+  };
+  app.get("/api/logout", handleUnifiedLogout);
+  app.post("/api/logout", handleUnifiedLogout);
+
   // 7. Authentication setup (Uses sessions)
   await setupAuth(app);
 
-  // Force local auth bypass if in local mode (overrides passport)
-  const localAuthBypassEnabled =
-    isLocalMode() && process.env.LOCAL_AUTH_BYPASS?.toLowerCase() !== "false";
-
-  if (localAuthBypassEnabled) {
-    logger.info("Enabling Local Auth Bypass Middleware");
-    app.use(localAuthBypassMiddleware);
-  } else if (isLocalMode()) {
-    logger.info("Local Auth Bypass Middleware disabled (LOCAL_AUTH_BYPASS=false)");
-  }
-
-  // 8. High-risk operation protection
-  app.use("/api", requireMFAForHighRisk);
-
-  // Metrics endpoint (OBS-04, SEC-M02): constant-time API key comparison (x-metrics-key or Authorization: Bearer)
+  // Metrics endpoint (OBS-04, SEC-M02, SEC-H1): mounted BEFORE localAuthBypassMiddleware so
+  // METRICS_API_KEY is strictly enforced whenever configured and LOCAL_IPC_TOKEN does not block Prometheus scraping.
   // Returns Prometheus exposition text by default and JSON when ?format=json or Accept: application/json.
   app.get("/metrics", async (req: Request, res: Response, next: NextFunction) => {
     const allowPublicMetrics = process.env.ENABLE_PUBLIC_METRICS === "true";
 
     if (!allowPublicMetrics) {
-      const configuredKey = process.env.METRICS_API_KEY;
+      const configuredKey = process.env.METRICS_API_KEY?.trim();
       const headerApiKey =
         typeof req.headers["x-metrics-key"] === "string"
-          ? req.headers["x-metrics-key"]
+          ? req.headers["x-metrics-key"].trim()
           : undefined;
       const authHeader =
         typeof req.headers.authorization === "string" ? req.headers.authorization : "";
@@ -246,11 +319,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const hasValidApiKey = Boolean(
         configuredKey && candidateKey && safeCompareStrings(configuredKey, candidateKey)
       );
-      const isAuthed = Boolean(req.isAuthenticated?.() || req.user || req.session?.userId);
 
-      if (!isAuthed && !hasValidApiKey) {
-        res.status(401).json({ error: "Unauthorized - metrics access requires authentication" });
-        return;
+      if (configuredKey) {
+        if (!hasValidApiKey) {
+          res.status(401).json({ error: "Unauthorized - valid metrics API key required" });
+          return;
+        }
+      } else {
+        const isAuthed = Boolean(req.isAuthenticated?.() || req.user || req.session?.userId);
+        if (!isAuthed) {
+          res.status(401).json({ error: "Unauthorized - metrics access requires authentication" });
+          return;
+        }
       }
     }
 
@@ -275,6 +355,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Force local auth bypass if in local mode (overrides passport)
+  const localAuthBypassEnabled =
+    isLocalMode() && process.env.LOCAL_AUTH_BYPASS?.toLowerCase() !== "false";
+
+  if (localAuthBypassEnabled) {
+    logger.info("Enabling Local Auth Bypass Middleware");
+    app.use(localAuthBypassMiddleware);
+  } else if (isLocalMode()) {
+    logger.info("Local Auth Bypass Middleware disabled (LOCAL_AUTH_BYPASS=false)");
+  }
+
+  // 8. High-risk operation protection
+  app.use("/api", requireMFAForHighRisk);
+
   // Authenticated AI health check returning cached circuit-breaker health (ARCH-03: no unauthenticated 3-LLM probe!)
   app.get("/api/ai/health", isAuthenticated, async (_req: Request, res: Response, next: NextFunction) => {
     try {
@@ -289,9 +383,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Public non-secret runtime configuration endpoint (CFG-11, UX-H7)
+  // Public non-secret runtime configuration endpoint (CFG-11, UX-H7, FE-H04)
   app.get("/api/config", (_req: Request, res: Response) => {
     const runtime = getRuntimeConfig();
+    const localModeActive = isLocalMode();
+    const airGapMode = localModeActive || process.env.AIR_GAP_MODE === "true";
     res.json({
       deploymentMode: runtime.mode,
       isProduction: process.env.NODE_ENV === "production",
@@ -299,8 +395,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       appVersion: process.env.APP_VERSION || process.env.npm_package_version || "2.4.0",
       sentryDsn: process.env.SENTRY_DSN_PUBLIC || process.env.VITE_SENTRY_DSN || null,
       databaseEngine: runtime.database.type,
-      airGapMode: process.env.AIR_GAP_MODE === "true",
-      egressGated: true,
+      airGapMode,
+      egressGated: localModeActive || process.env.STRICT_EGRESS_GATING === "true",
       features: runtime.features,
       auth: {
         enabled: runtime.auth.enabled,
@@ -335,6 +431,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Multi-tenant context extraction - extracts organization context for authenticated users
   app.use("/api", extractOrganizationContext);
 
+  const fallbackCsrfSecret =
+    isLocalMode() || !isProduction ? crypto.randomBytes(32).toString("hex") : undefined;
+
   // CSRF token endpoint - session-bound and user-bound for enhanced security
   app.get("/api/csrf-token", (req: Request, res: Response) => {
     const session = req.session;
@@ -349,7 +448,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       !session.csrfToken || !session.csrfUserId || session.csrfUserId !== userId;
 
     if (shouldRegenerate) {
-      const sessionSecret = process.env.SESSION_SECRET;
+      const sessionSecret = process.env.SESSION_SECRET || fallbackCsrfSecret;
       if (!sessionSecret) {
         logger.error("CSRF token generation failed: SESSION_SECRET is not configured");
         res.status(500).json({ message: "CSRF secret not configured" });
@@ -370,7 +469,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.cookie("csrf-token", session.csrfToken, {
       httpOnly: false,
       sameSite: "strict",
-      secure: process.env.NODE_ENV === "production",
+      secure: isProduction && !isLocalMode(),
       path: "/",
       maxAge: 24 * 60 * 60 * 1000,
     });
@@ -564,7 +663,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
           res.status(500).json({ message: "Logout failed" });
           return;
         }
-        res.clearCookie("connect.sid");
+        res.clearCookie("connect.sid", {
+          path: "/",
+          httpOnly: true,
+          secure: isProduction && !isLocalMode(),
+          sameSite: "lax",
+        });
         res.json({ success: true });
       });
     });

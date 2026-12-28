@@ -148,6 +148,15 @@ export class LocalAuthBypassProvider implements IAuthProvider {
   }
 }
 
+const LOCAL_BYPASS_EXCLUDED_PATHS = ['/metrics', '/live', '/ready', '/health'];
+
+function isLocalBypassExcludedPath(pathname: string | undefined): boolean {
+  if (!pathname) return false;
+  return LOCAL_BYPASS_EXCLUDED_PATHS.some(
+    (excluded) => pathname === excluded || pathname.startsWith(`${excluded}/`)
+  );
+}
+
 /**
  * Express middleware for local mode auth bypass
  * Injects user and tenant into every request
@@ -160,6 +169,13 @@ export function localAuthBypassMiddleware(
   if (!isLocalMode()) {
     logger.warn('[LocalAuthBypassProvider] Blocked local bypass outside local mode');
     res.status(403).json({ message: 'Local auth bypass is only available in local mode' });
+    return;
+  }
+
+  // Skip operational/telemetry probes so METRICS_API_KEY is strictly enforced on /metrics
+  // and LOCAL_IPC_TOKEN does not interfere with Prometheus scraping or health checks (SEC-H1).
+  if (isLocalBypassExcludedPath(req.path)) {
+    next();
     return;
   }
 

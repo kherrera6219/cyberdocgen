@@ -7,10 +7,18 @@ param(
   [int]$StartupTimeoutSec = 90,
   [switch]$SkipLaunch,
   [switch]$KeepApiKey,
+  [string]$LocalIpcToken = "",
   [string]$ReportPath = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($LocalIpcToken) -and -not [string]::IsNullOrWhiteSpace($env:LOCAL_IPC_TOKEN)) {
+  $LocalIpcToken = $env:LOCAL_IPC_TOKEN
+}
+
+$script:WebSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$script:CsrfToken = $null
 
 if ([string]::IsNullOrWhiteSpace($ReportPath)) {
   $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
@@ -39,6 +47,37 @@ function Add-CheckResult {
   $script:report.checks += $entry
 }
 
+function Get-RequestHeaders {
+  param(
+    [bool]$IncludeCsrf = $false
+  )
+
+  $headers = @{}
+  if (-not [string]::IsNullOrWhiteSpace($LocalIpcToken)) {
+    $headers["x-local-ipc-token"] = $LocalIpcToken
+  }
+  if ($IncludeCsrf -and -not [string]::IsNullOrWhiteSpace($script:CsrfToken)) {
+    $headers["x-csrf-token"] = $script:CsrfToken
+  }
+  return $headers
+}
+
+function Ensure-CsrfToken {
+  param(
+    [string]$UrlBase
+  )
+
+  if (-not [string]::IsNullOrWhiteSpace($script:CsrfToken)) {
+    return
+  }
+
+  $headers = Get-RequestHeaders -IncludeCsrf:$false
+  $csrfResponse = Invoke-RestMethod -Method GET -Uri "$UrlBase/api/csrf-token" -Headers $headers -WebSession $script:WebSession -TimeoutSec 15
+  if ($csrfResponse -and -not [string]::IsNullOrWhiteSpace([string]$csrfResponse.csrfToken)) {
+    $script:CsrfToken = [string]$csrfResponse.csrfToken
+  }
+}
+
 function Invoke-JsonRequest {
   param(
     [ValidateSet("GET", "POST", "DELETE")]
@@ -47,11 +86,17 @@ function Invoke-JsonRequest {
     [hashtable]$Body
   )
 
+  $isMutation = ($Method -eq "POST" -or $Method -eq "DELETE")
+  if ($isMutation) {
+    Ensure-CsrfToken -UrlBase $BaseUrl
+  }
+  $headers = Get-RequestHeaders -IncludeCsrf:$isMutation
+
   if ($Method -eq "GET" -or $Method -eq "DELETE") {
-    return Invoke-RestMethod -Method $Method -Uri $Url -TimeoutSec 15
+    return Invoke-RestMethod -Method $Method -Uri $Url -Headers $headers -WebSession $script:WebSession -TimeoutSec 15
   }
 
-  return Invoke-RestMethod -Method "POST" -Uri $Url -ContentType "application/json" -Body ($Body | ConvertTo-Json -Compress) -TimeoutSec 15
+  return Invoke-RestMethod -Method "POST" -Uri $Url -Headers $headers -WebSession $script:WebSession -ContentType "application/json" -Body ($Body | ConvertTo-Json -Compress) -TimeoutSec 15
 }
 
 function Wait-ForHealth {

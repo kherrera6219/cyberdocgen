@@ -125,6 +125,30 @@ describe("CloudIntegrations page interactions", () => {
     });
 
     apiRequestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/cloud/files")) {
+        return {
+          files: [
+            {
+              id: "file-1",
+              fileName: "security-policy.pdf",
+              fileType: "pdf",
+              fileSize: 2048,
+              securityLevel: "confidential",
+              isSecurityLocked: true,
+              permissions: {
+                canView: true,
+                canEdit: true,
+                canDownload: true,
+                canShare: false,
+              },
+              webViewUrl: "https://example.com/view",
+              downloadUrl: "https://example.com/download",
+              lastModified: "2026-01-01T00:00:00.000Z",
+              syncedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        };
+      }
       if (url === "/api/cloud/adobe/sign") {
         return { data: { agreementId: "agreement-123" } };
       }

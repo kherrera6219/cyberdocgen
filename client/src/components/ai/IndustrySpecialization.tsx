@@ -97,7 +97,10 @@ export function IndustrySpecialization() {
   // Get specific industry configuration
   const { data: industryConfig } = useQuery<IndustryConfigResponse | undefined>({
     queryKey: ["/api/ai/industries", selectedIndustry],
-    queryFn: () => apiRequest(`/api/ai/industries/${selectedIndustry}`),
+    queryFn: async () => {
+      const response = await apiRequest(`/api/ai/industries/${selectedIndustry}`);
+      return (response?.data ?? response) as IndustryConfigResponse | undefined;
+    },
     enabled: !!selectedIndustry,
   });
 
@@ -111,13 +114,18 @@ export function IndustrySpecialization() {
     }) => {
       return apiRequest("/api/ai/fine-tune", {
         method: "POST",
-        body: JSON.stringify(data),
+        body: data,
       });
     },
-    onSuccess: (data) => {
+    onSuccess: (response) => {
+      const result = response?.data ?? response?.result ?? response;
+      const accuracyPct =
+        typeof result?.accuracy === "number"
+          ? `${(result.accuracy * 100).toFixed(1)}%`
+          : "high";
       toast({
         title: "Configuration Created",
-        description: `AI model fine-tuned with ${(data.result.accuracy * 100).toFixed(1)}% accuracy`,
+        description: `AI model fine-tuned with ${accuracyPct} accuracy`,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/ai/industries"] });
     },
@@ -138,7 +146,7 @@ export function IndustrySpecialization() {
     }) => {
       return apiRequest("/api/ai/generate-optimized", {
         method: "POST",
-        body: JSON.stringify(data),
+        body: data,
       });
     },
     onSuccess: () => {
@@ -164,7 +172,7 @@ export function IndustrySpecialization() {
     }) => {
       return apiRequest("/api/ai/assess-risks", {
         method: "POST",
-        body: JSON.stringify(data),
+        body: data,
       });
     },
     onSuccess: () => {
@@ -551,14 +559,14 @@ export function IndustrySpecialization() {
                 {generateOptimizedMutation.isPending ? "Generating..." : "Generate Optimized Document"}
               </Button>
 
-              {generateOptimizedMutation.data?.success && (
+              {Boolean(generateOptimizedMutation.data?.data?.content ?? generateOptimizedMutation.data?.content) && (
                 <Card className="mt-4">
                   <CardHeader>
                     <CardTitle className="text-lg">Generated Document</CardTitle>
                   </CardHeader>
                   <CardContent>
                     <pre className="whitespace-pre-wrap text-sm bg-muted p-4 rounded max-h-96 overflow-auto">
-                      {generateOptimizedMutation.data.content}
+                      {generateOptimizedMutation.data?.data?.content ?? generateOptimizedMutation.data?.content}
                     </pre>
                   </CardContent>
                 </Card>
@@ -611,7 +619,11 @@ export function IndustrySpecialization() {
               </CardContent>
             </Card>
 
-            {assessRisksMutation.data?.success && (
+            {(() => {
+              const riskAssessmentData: RiskAssessment | undefined =
+                assessRisksMutation.data?.data ?? assessRisksMutation.data?.assessment;
+              if (!riskAssessmentData) return null;
+              return (
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
@@ -623,18 +635,18 @@ export function IndustrySpecialization() {
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="font-medium">Overall Risk Score</span>
-                      <Badge variant={assessRisksMutation.data.assessment.riskScore > 70 ? 'destructive' : 
-                                   assessRisksMutation.data.assessment.riskScore > 40 ? 'default' : 'secondary'}>
-                        {assessRisksMutation.data.assessment.riskScore}/100
+                      <Badge variant={riskAssessmentData.riskScore > 70 ? 'destructive' : 
+                                   riskAssessmentData.riskScore > 40 ? 'default' : 'secondary'}>
+                        {riskAssessmentData.riskScore}/100
                       </Badge>
                     </div>
-                    <Progress value={assessRisksMutation.data.assessment.riskScore} className="h-2" />
+                    <Progress value={riskAssessmentData.riskScore} className="h-2" />
                   </div>
 
                   <div>
                     <h4 className="font-medium mb-2">Identified Risks</h4>
                     <div className="space-y-2 max-h-48 overflow-y-auto">
-                      {assessRisksMutation.data.assessment.identifiedRisks.map((risk: any, index: number) => (
+                      {(riskAssessmentData.identifiedRisks ?? []).map((risk: any, index: number) => (
                         <div key={index} className="p-3 border rounded">
                           <div className="flex items-center justify-between mb-1">
                             <span className="font-medium text-sm">{risk.category}</span>
@@ -652,7 +664,7 @@ export function IndustrySpecialization() {
                   <div>
                     <h4 className="font-medium mb-2">Recommendations</h4>
                     <ul className="text-sm space-y-1">
-                      {assessRisksMutation.data.assessment.recommendations.map((rec: string, index: number) => (
+                      {(riskAssessmentData.recommendations ?? []).map((rec: string, index: number) => (
                         <li key={index} className="flex items-start gap-2">
                           <CheckCircle className="h-3 w-3 text-green-500 mt-0.5 flex-shrink-0" />
                           {rec}
@@ -662,7 +674,8 @@ export function IndustrySpecialization() {
                   </div>
                 </CardContent>
               </Card>
-            )}
+              );
+            })()}
           </div>
         </TabsContent>
       </Tabs>

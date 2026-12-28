@@ -55,7 +55,10 @@ vi.mock("@tanstack/react-query", () => {
       }
     };
 
-    const fwCounts = counts[fw] || counts["ISO27001"];
+    const normalizedKey = Object.keys(counts).find(
+      (k) => k.toLowerCase() === fw.toLowerCase()
+    );
+    const fwCounts = (normalizedKey ? counts[normalizedKey] : undefined) || counts["ISO27001"];
     const list: any[] = [];
     
     categories.forEach((cat, catIdx) => {
@@ -73,8 +76,7 @@ vi.mock("@tanstack/react-query", () => {
     return list;
   }
 
-  return {
-    useQuery: ({ queryKey }: { queryKey: any[] }) => {
+  const resolveMockQuery = ({ queryKey }: { queryKey: any[] }) => {
       const key = String(queryKey[0]);
       if (key.includes("reports")) {
         return {
@@ -122,7 +124,12 @@ vi.mock("@tanstack/react-query", () => {
         isLoading: false,
         error: null
       };
-    }
+  };
+
+  return {
+    useQuery: resolveMockQuery,
+    useQueries: ({ queries }: { queries: Array<{ queryKey: any[] }> }) =>
+      queries.map((q) => resolveMockQuery({ queryKey: q.queryKey })),
   };
 });
 

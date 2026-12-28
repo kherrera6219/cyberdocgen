@@ -10,6 +10,7 @@ import connectPg from "connect-pg-simple";
 import createMemoryStore from "memorystore";
 import { storage } from "./storage";
 import { pool } from "./db";
+import { getActivePostgresPool } from "./providers/db/registry";
 import { isLocalMode } from "./config/runtime";
 import { logger } from "./utils/logger";
 import {
@@ -116,9 +117,10 @@ export function getSession() {
   const pgStore = connectPg(session);
   // Share the application pg.Pool when available rather than spawning an unmanaged pool;
   // pass ttl in seconds (connect-pg-simple expects seconds, not milliseconds).
-  const pgStoreOptions = pool
+  const activePool = pool || getActivePostgresPool()?.pool;
+  const pgStoreOptions = activePool
     ? {
-        pool,
+        pool: activePool,
         createTableIfMissing: true,
         ttl: sessionTtlSeconds,
         tableName: "sessions",
@@ -139,7 +141,7 @@ export function getSession() {
     cookie: {
       httpOnly: true,
       secure: isProduction,
-      sameSite: isProduction ? 'strict' : 'lax',
+      sameSite: 'lax',
       maxAge: sessionTtl,
     },
   });
@@ -773,6 +775,12 @@ function enforceSessionTimeouts(sess: Record<string, any> | undefined): string |
 
 export const isAuthenticated: RequestHandler = async (req, _res, next) => {
   try {
+    // Never authenticate a session that only holds pendingMfaUserId (before MFA completes) (BE-C03)
+    const rawSess = req.session as unknown as Record<string, unknown> | undefined;
+    if (rawSess?.pendingMfaUserId && !rawSess?.userId) {
+      return next(new UnauthorizedError("MFA verification required"));
+    }
+
     // Development Mode auto-authentication (opt-out via ENABLE_DEV_ADMIN_BYPASS=false)
     const devBypassEnabled =
       process.env.NODE_ENV === 'development'

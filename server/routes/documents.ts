@@ -1,4 +1,8 @@
 import { Router, Response, NextFunction } from 'express';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import multer from 'multer';
 import { z } from 'zod';
 import { storage } from '../storage';
 import { isAuthenticated, getRequiredUserId, getUserId } from '../replitAuth';
@@ -34,7 +38,109 @@ const listDocumentsQuerySchema = paginationQuerySchema.extend({
   companyProfileId: z.string().min(1).optional(),
   framework: z.string().min(1).max(100).optional(),
   includeContent: z.enum(['true', 'false']).optional(),
+  aiGenerated: z.enum(['true', 'false']).optional(),
 });
+
+const ALLOWED_UPLOAD_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.txt', '.md']);
+const MAX_UPLOAD_EXTRACT_BYTES = 10 * 1024 * 1024; // 10 MB per file
+
+const documentUploadMiddleware = multer({
+  dest: path.join(os.tmpdir(), 'cyberdocgen-doc-extract'),
+  limits: {
+    fileSize: MAX_UPLOAD_EXTRACT_BYTES,
+    files: 5,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_UPLOAD_EXTENSIONS.has(ext)) {
+      cb(new ValidationError(`Unsupported file format '${ext || '(none)'}'. Supported: .pdf, .doc, .docx, .txt, .md`));
+      return;
+    }
+    cb(null, true);
+  },
+}).fields([
+  { name: 'file', maxCount: 1 },
+  { name: 'documents', maxCount: 5 },
+]);
+
+function optionalMultipartUpload(req: MultiTenantRequest, res: Response, next: NextFunction): void {
+  const contentType = (req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.includes('multipart/form-data')) {
+    next();
+    return;
+  }
+  documentUploadMiddleware(req, res, (err) => {
+    if (err) {
+      next(err);
+      return;
+    }
+    next();
+  });
+}
+
+async function extractTextFromUploadedFile(filePath: string, originalName: string): Promise<string> {
+  const ext = path.extname(originalName).toLowerCase();
+  const buffer = await fs.readFile(filePath);
+
+  if (ext === '.txt' || ext === '.md') {
+    return buffer.toString('utf-8').trim();
+  }
+
+  if (ext === '.pdf') {
+    const pdfModule = (await import('pdf-parse')) as unknown as {
+      PDFParse?: new (opts: { data: Buffer }) => {
+        getText: () => Promise<{ text?: string }>;
+        destroy?: () => Promise<void>;
+      };
+      default?: (buf: Buffer) => Promise<{ text?: string }>;
+    };
+    if (typeof pdfModule.PDFParse === 'function') {
+      const parser = new pdfModule.PDFParse({ data: buffer });
+      try {
+        const parsed = await parser.getText();
+        return (parsed?.text || '').trim();
+      } finally {
+        await parser.destroy?.().catch(() => undefined);
+      }
+    }
+    if (typeof pdfModule.default === 'function') {
+      const parsed = await pdfModule.default(buffer);
+      return (parsed?.text || '').trim();
+    }
+    throw new ValidationError('PDF text extraction is unavailable');
+  }
+
+  if (ext === '.docx' || ext === '.doc') {
+    const mammothModule = (await import('mammoth')) as unknown as {
+      extractRawText?: (opts: { buffer: Buffer }) => Promise<{ value?: string }>;
+      default?: { extractRawText?: (opts: { buffer: Buffer }) => Promise<{ value?: string }> };
+    };
+    const extractFn = mammothModule.extractRawText ?? mammothModule.default?.extractRawText;
+    if (typeof extractFn === 'function') {
+      const result = await extractFn({ buffer });
+      return (result?.value || '').trim();
+    }
+    return buffer.toString('utf-8').replace(/\0/g, ' ').trim();
+  }
+
+  throw new ValidationError(`Unsupported file extension: ${ext}`);
+}
+
+type ExtractionDocType = 'incorporation' | 'registration' | 'profile' | 'org_chart' | 'policy';
+
+function normalizeExtractionDocumentType(raw: unknown): ExtractionDocType {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (
+    value === 'incorporation' ||
+    value === 'registration' ||
+    value === 'profile' ||
+    value === 'org_chart' ||
+    value === 'policy'
+  ) {
+    return value;
+  }
+  return 'profile';
+}
 
 const restoreVersionParamsSchema = z.object({
   id: z.string().min(1),
@@ -113,6 +219,9 @@ export async function registerDocumentsRoutes(router: Router) {
           throw new NotFoundError('Company profile not found');
         }
         documents = await storage.getDocumentsByCompanyProfile(query.companyProfileId, pagination);
+        if (omitContent) {
+          documents = documents.map((doc) => ({ ...doc, content: '' }));
+        }
       } else if (query.framework) {
         // PS-C3: Push tenant filtering & pagination into SQL (eliminates 1 + 2N N+1 storm & tenant starvation)
         documents = await storage.getDocumentsByFramework(query.framework, organizationId, pagination, {
@@ -120,6 +229,11 @@ export async function registerDocumentsRoutes(router: Router) {
         });
       } else {
         documents = await storage.getDocuments(organizationId, pagination, { omitContent });
+      }
+
+      if (query.aiGenerated !== undefined) {
+        const wantAiGenerated = query.aiGenerated === 'true';
+        documents = documents.filter((doc) => Boolean(doc.aiGenerated) === wantAiGenerated);
       }
 
       res.json({
@@ -409,13 +523,70 @@ export async function registerDocumentsRoutes(router: Router) {
   );
 
   /**
-   * POST /api/documents/upload-and-extract (API-10, CMP-L02: removed hardcoded mock TechCorp stub)
+   * POST /api/documents/upload-and-extract (FE-C12: supports BOTH multipart/form-data file uploads
+   * with auth+org BEFORE Multer and guaranteed finally unlink, AND JSON { documentContent | content })
    */
   router.post(
     '/upload-and-extract',
     isAuthenticated,
     requireOrganization,
+    optionalMultipartUpload,
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
+      const documentType = normalizeExtractionDocumentType(req.body?.documentType);
+
+      const filesRecord = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const uploadedFiles: Express.Multer.File[] = [
+        ...(filesRecord?.file ?? []),
+        ...(filesRecord?.documents ?? []),
+      ];
+
+      if (uploadedFiles.length > 0) {
+        const extractedData: Array<Record<string, unknown>> = [];
+        try {
+          for (const uploadedFile of uploadedFiles) {
+            const filename = path.basename(uploadedFile.originalname || 'uploaded-document.txt');
+            const extractedText = await extractTextFromUploadedFile(uploadedFile.path, filename);
+            if (!extractedText) {
+              throw new ValidationError(`Could not extract readable text from '${filename}'`);
+            }
+            const extracted = await companyDataExtractionService.extractFromDocument({
+              documentContent: extractedText,
+              documentType,
+              filename,
+              organizationId,
+              userId,
+            });
+            extractedData.push({
+              ...extracted,
+              filename,
+            });
+          }
+        } finally {
+          await Promise.all(
+            uploadedFiles.map((f) =>
+              fs.unlink(f.path).catch((unlinkErr) => {
+                logger.warn('Failed to unlink temporary upload file', {
+                  path: f.path,
+                  error: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
+                });
+              })
+            )
+          );
+        }
+
+        res.json({
+          success: true,
+          extractedData,
+          data: {
+            extractedData,
+            message: `Successfully extracted data from ${extractedData.length} document(s)`,
+          },
+        });
+        return;
+      }
+
       const documentContent =
         typeof req.body?.documentContent === 'string'
           ? req.body.documentContent.trim()
@@ -429,31 +600,32 @@ export async function registerDocumentsRoutes(router: Router) {
           error: {
             code: 'NOT_IMPLEMENTED',
             message:
-              'Document text extraction requires documentContent in the request body. Binary multipart upload is not enabled on this endpoint.',
+              'Document text extraction requires either multipart uploaded file(s) ("file" or "documents") or documentContent in the request body.',
           },
         });
         return;
       }
 
-      const documentType =
-        typeof req.body?.documentType === 'string' && req.body.documentType.trim()
-          ? req.body.documentType.trim()
-          : 'corporate_filing';
       const filename =
         typeof req.body?.filename === 'string' && req.body.filename.trim()
-          ? req.body.filename.trim()
+          ? path.basename(req.body.filename.trim())
           : 'uploaded-document.txt';
 
       const extracted = await companyDataExtractionService.extractFromDocument({
         documentContent,
         documentType,
         filename,
+        organizationId,
+        userId,
       });
+
+      const extractedData = [{ ...extracted, filename }];
 
       res.json({
         success: true,
+        extractedData,
         data: {
-          extractedData: [extracted],
+          extractedData,
           message: 'Document extracted successfully',
         },
       });
@@ -801,8 +973,8 @@ Regular compliance checks and gap analysis audits are conducted. Security review
 
         let validatedAssignedTo: string | null = null;
         if (assignedTo) {
-          const orgUsers = await storage.getOrganizationUsers(organizationId, { limit: 100, page: 1 });
-          const isMember = orgUsers.some((m) => m.userId === assignedTo);
+          const assigneeOrgs = await storage.getUserOrganizations(assignedTo);
+          const isMember = assigneeOrgs.some((m) => m.organizationId === organizationId);
           if (!isMember) {
             throw new ValidationError('Assigned user is not a member of this organization');
           }

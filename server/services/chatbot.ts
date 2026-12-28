@@ -9,6 +9,17 @@ import { aiUsageAccountingService } from "./aiUsageAccountingService";
 import { aiOutputClassificationService } from "./aiOutputClassificationService";
 import { aiMetadataAuditService } from "./aiMetadataAuditService";
 
+function extractAnthropicText(
+  content: ReadonlyArray<{ type?: string; text?: string }> | undefined
+): string {
+  if (!Array.isArray(content)) return "";
+  const textBlock = content.find(
+    (block): block is { type: "text"; text: string } =>
+      block?.type === "text" && typeof block.text === "string"
+  );
+  return textBlock?.text ?? "";
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -325,7 +336,10 @@ Format your response as JSON with:
         ]
       });
 
-      const responseText = (response.content[0] as any).text;
+      const responseText = extractAnthropicText(response.content);
+      if (!responseText) {
+        throw new Error("Anthropic returned an empty text response");
+      }
       
       // Try to parse JSON response
       try {
@@ -378,7 +392,7 @@ Provide a helpful, actionable response.`;
         max_tokens: 1000
       });
 
-      const content = response.choices[0].message.content || "I apologize, but I couldn't generate a response at this time.";
+      const content = response.choices?.[0]?.message?.content || "I apologize, but I couldn't generate a response at this time.";
 
       return {
         content,
@@ -465,7 +479,7 @@ Provide a helpful, actionable response.`;
         max_tokens: 20
       });
 
-      return response.choices[0].message.content?.trim() || "Compliance Discussion";
+      return response.choices?.[0]?.message?.content?.trim() || "Compliance Discussion";
     } catch {
       return "Compliance Discussion";
     }

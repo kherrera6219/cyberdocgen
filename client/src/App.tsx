@@ -265,6 +265,7 @@ function AuthenticatedRouter() {
             <BoundaryRoute path="/api-keys" component={ApiKeys} />
             <BoundaryRoute path="/cloud-integrations" component={CloudIntegrations} />
             <BoundaryRoute path="/profile/settings" component={ProfileSettings} />
+            <BoundaryRoute path="/mfa-setup" component={MfaSetup} />
             <BoundaryRoute path="/ai-assistant" component={AIAssistant} />
             <BoundaryRoute path="/mcp-tools" component={MCPTools} />
             <BoundaryRoute path="/ai-doc-generator" component={AIDocGenerator} />

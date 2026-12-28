@@ -78,18 +78,27 @@ export function RiskAssessment({ className }: RiskAssessmentProps) {
   const [selectedFrameworks, setSelectedFrameworks] = useState<string[]>(["iso27001"]);
   const { toast } = useToast();
 
-  // Get company profile
-  const { data: companyProfile } = useQuery<{ industry?: string; companySize?: string } | undefined>({
-    queryKey: ["/api/company-profile"],
+  // Get company profiles (route is plural /api/company-profiles)
+  const { data: companyProfilesRaw } = useQuery<
+    Array<{ industry?: string; companySize?: string }> | { data?: Array<{ industry?: string; companySize?: string }> }
+  >({
+    queryKey: ["/api/company-profiles"],
   });
+
+  const companyProfile = Array.isArray(companyProfilesRaw)
+    ? companyProfilesRaw[0]
+    : Array.isArray(companyProfilesRaw?.data)
+      ? companyProfilesRaw.data[0]
+      : undefined;
 
   // Risk assessment mutation
   const assessmentMutation = useMutation({
     mutationFn: async (data: { frameworks: string[]; includeDocuments?: boolean }) => {
-      return apiRequest(`/api/ai/risk-assessment`, {
+      const response = await apiRequest(`/api/ai/risk-assessment`, {
         method: "POST",
         body: data,
       });
+      return (response?.data ?? response) as RiskAssessmentResult;
     },
     onSuccess: () => {
       toast({
@@ -109,7 +118,7 @@ export function RiskAssessment({ className }: RiskAssessmentProps) {
   // Threat landscape analysis mutation
   const threatAnalysisMutation = useMutation({
     mutationFn: async () => {
-      return apiRequest(`/api/ai/threat-analysis`, {
+      const response = await apiRequest(`/api/ai/threat-analysis`, {
         method: "POST",
         body: {
           industry: companyProfile?.industry || "Technology",
@@ -117,6 +126,7 @@ export function RiskAssessment({ className }: RiskAssessmentProps) {
           frameworks: selectedFrameworks,
         },
       });
+      return response?.data ?? response;
     },
   });
 

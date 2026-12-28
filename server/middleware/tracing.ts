@@ -41,7 +41,14 @@ function isHealthPath(pathname: string): boolean {
  * Create tracing and correlation middleware.
  */
 export function tracingMiddleware() {
-  return (req: Request, res: Response, next: NextFunction) => {
+  return function tracingRequestHandler(req: Request, res: Response, next: NextFunction) {
+    // BE-H05 / OPS-H6: Prevent duplicate tracing contexts or double `request_end` logs if mounted more than once
+    const traceableReq = req as Request & { __tracingAttached?: boolean };
+    if (traceableReq.__tracingAttached) {
+      return next();
+    }
+    traceableReq.__tracingAttached = true;
+
     const incomingTraceparent = parseTraceparent(
       typeof req.headers['traceparent'] === 'string' ? req.headers['traceparent'] : undefined
     );

@@ -91,24 +91,32 @@ export default function RiskRegister() {
     return [];
   }, [docsResponse]);
 
-  // 3. Fetch Continuous Control Test results
-  const { data: testsResponse, refetch: runControlTests, isFetching: testsRunning } = useQuery<{ success: boolean; data: ControlTestResult[] }>({
+  // 3. Fetch Continuous Control Test results (getQueryFn already unwraps { success, data })
+  const { data: testsResponse, refetch: runControlTests, isFetching: testsRunning } = useQuery<
+    ControlTestResult[] | { success?: boolean; data?: ControlTestResult[] }
+  >({
     queryKey: ["/api/risks/control-tests"],
     enabled: activeTab === "controls",
   });
 
   const controlTests = useMemo(() => {
-    return testsResponse?.success ? testsResponse.data : [];
+    if (Array.isArray(testsResponse)) return testsResponse;
+    if (testsResponse && Array.isArray(testsResponse.data)) return testsResponse.data;
+    return [];
   }, [testsResponse]);
 
-  // 4. Fetch Self-Healing proposals
-  const { data: proposalsResponse, refetch: refetchProposals } = useQuery<{ success: boolean; data: PolicyProposal[] }>({
+  // 4. Fetch Self-Healing proposals (getQueryFn already unwraps { success, data })
+  const { data: proposalsResponse, refetch: refetchProposals } = useQuery<
+    PolicyProposal[] | { success?: boolean; data?: PolicyProposal[] }
+  >({
     queryKey: ["/api/risks/policy-sync/proposals"],
     enabled: activeTab === "self-healing",
   });
 
   const proposals = useMemo(() => {
-    return proposalsResponse?.success ? proposalsResponse.data : [];
+    if (Array.isArray(proposalsResponse)) return proposalsResponse;
+    if (proposalsResponse && Array.isArray(proposalsResponse.data)) return proposalsResponse.data;
+    return [];
   }, [proposalsResponse]);
 
   // Mutations

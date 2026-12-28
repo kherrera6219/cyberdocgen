@@ -9,8 +9,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import pg from 'pg';
-import type { Pool as PgPool, PoolClient, PoolConfig } from 'pg';
+import pg, { type Pool as PgPool, type PoolClient, type PoolConfig } from 'pg';
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { migrate as drizzleMigrate } from 'drizzle-orm/node-postgres/migrator';
 import * as schema from '@shared/schema';
@@ -204,14 +203,21 @@ export class PostgresDbProvider implements IDbProvider {
   async migrate(): Promise<void> {
     const { pool } = this.ensureConnected();
 
-    if (!this.migrationsPath) {
-      logger.info('[PostgresDbProvider] No migrations path configured, skipping SQL migrations');
+    if (process.env.SKIP_AUTO_MIGRATIONS === 'true') {
+      logger.info('[PostgresDbProvider] SKIP_AUTO_MIGRATIONS=true; skipping SQL migrations');
       return;
     }
 
+    if (!this.migrationsPath) {
+      throw new Error(
+        '[PostgresDbProvider] Migrations path is not configured. Set MIGRATIONS_PATH or SKIP_AUTO_MIGRATIONS=true.'
+      );
+    }
+
     if (!fs.existsSync(this.migrationsPath)) {
-      logger.warn(`[PostgresDbProvider] Migrations path not found, skipping: ${this.migrationsPath}`);
-      return;
+      throw new Error(
+        `[PostgresDbProvider] Migrations directory does not exist: ${this.migrationsPath}`
+      );
     }
 
     const journalPath = path.join(this.migrationsPath, 'meta', '_journal.json');
