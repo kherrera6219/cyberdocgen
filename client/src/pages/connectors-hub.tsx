@@ -9,6 +9,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { Loader2, Plus, RefreshCw, Share2, Database, FileText, CheckCircle2 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import { SnapshotManager } from "@/components/evidence/SnapshotManager";
 
 interface ConnectorConfig {
@@ -35,7 +38,7 @@ export default function ConnectorsHub() {
   const [newIntegrationId, setNewIntegrationId] = useState("");
 
   // Fetch Connectors
-  const { data: connectors = [], isLoading } = useQuery({
+  const { data: connectors = [], isLoading, isError, error, refetch } = useQuery({
     queryKey: ["/api/connectors"],
     queryFn: async () => {
       const response = await apiRequest("GET", "/api/connectors");
@@ -69,8 +72,8 @@ export default function ConnectorsHub() {
         setNewIntegrationId("");
         toast({ title: "Connector Created", description: "New connector ready to import." });
     },
-    onError: (err: Error) => {
-        toast({ title: "Failed", description: err.message, variant: "destructive" });
+    onError: (err: unknown) => {
+        toast({ title: "Failed", description: getUserFriendlyErrorMessage(err, "Failed to create connector."), variant: "destructive" });
     }
   });
 
@@ -84,8 +87,8 @@ export default function ConnectorsHub() {
         queryClient.invalidateQueries({ queryKey: ["/api/connectors"] });
         toast({ title: "Import Started", description: "Background job running." });
     },
-    onError: (err: Error) => {
-        toast({ title: "Import Failed", description: err.message, variant: "destructive" });
+    onError: (err: unknown) => {
+        toast({ title: "Import Failed", description: getUserFriendlyErrorMessage(err, "Failed to start import."), variant: "destructive" });
     }
   });
 
@@ -168,7 +171,15 @@ export default function ConnectorsHub() {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {isLoading ? (
+        {isError ? (
+            <div className="col-span-3">
+              <ErrorCard
+                title="Failed to load connectors"
+                message={getUserFriendlyErrorMessage(error, "Unable to fetch configured connectors.")}
+                onRetry={() => refetch()}
+              />
+            </div>
+        ) : isLoading ? (
             <div className="col-span-3 text-center py-10">Loading...</div>
         ) : connectors.map((connector) => (
             <Card key={connector.id}>
@@ -180,7 +191,7 @@ export default function ConnectorsHub() {
                 </CardHeader>
                 <CardContent>
                     <div className="text-xs text-muted-foreground mt-2">
-                        Last synced: {connector.lastSyncedAt ? new Date(connector.lastSyncedAt).toLocaleDateString() : 'Never'}
+                        Last synced: {connector.lastSyncedAt ? formatLocalDate(connector.lastSyncedAt) : 'Never'}
                     </div>
                     <div className="mt-4">
                         <Badge variant="secondary" className="capitalize">{connector.connectorType}</Badge>

@@ -1,11 +1,22 @@
 import fs from "fs";
 import path from "path";
 
+interface TableColumnDrift {
+  table: string;
+  missingInPostgres: string[];
+  missingInPglite: string[];
+}
+
 interface SchemaParityReport {
-  sqliteTables: string[];
+  pgliteTables: string[];
   postgresTables: string[];
   missingInPostgres: string[];
-  missingInSqlite: string[];
+  missingInPglite: string[];
+  pgliteIndexCount: number;
+  postgresIndexCount: number;
+  missingIndexesInPostgres: string[];
+  missingIndexesInPglite: string[];
+  columnDrift: TableColumnDrift[];
 }
 
 function readSqlFiles(directoryPath: string): string[] {
@@ -20,125 +31,189 @@ function readSqlFiles(directoryPath: string): string[] {
     .map((file) => fs.readFileSync(path.join(directoryPath, file), "utf8"));
 }
 
-function normalizeTableName(rawName: string): string {
-  return rawName
+function normalizeIdentifier(rawName: string): string {
+  const cleaned = rawName
     .replace(/["'`]/g, "")
     .trim()
     .toLowerCase();
+  // Strip optional schema prefix like public.
+  const dotIdx = cleaned.lastIndexOf(".");
+  return dotIdx >= 0 ? cleaned.slice(dotIdx + 1) : cleaned;
 }
 
-function isWhitespace(char: string): boolean {
-  return char === " " || char === "\n" || char === "\r" || char === "\t" || char === "\f";
+function stripSqlComments(sql: string): string {
+  return sql
+    .replace(/--[^\r\n]*/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
-function skipWhitespace(source: string, start: number): number {
-  let cursor = start;
-  while (cursor < source.length && isWhitespace(source.charAt(cursor))) {
-    cursor += 1;
-  }
-  return cursor;
-}
+function extractTablesAndColumns(sqlStatements: string[]): Map<string, Set<string>> {
+  const schema = new Map<string, Set<string>>();
 
-function isIdentifierChar(char: string): boolean {
-  if ((char >= "a" && char <= "z") || (char >= "A" && char <= "Z") || (char >= "0" && char <= "9")) {
-    return true;
-  }
+  for (const rawSql of sqlStatements) {
+    const sql = stripSqlComments(rawSql);
 
-  return char === "_" || char === '"' || char === "'" || char === "`" || char === "." || char === "-";
-}
-
-function extractCreateTableNames(sqlStatements: string[]): string[] {
-  const names = new Set<string>();
-
-  for (const sql of sqlStatements) {
-    const lowerSql = sql.toLowerCase();
-    let cursor = 0;
-    while (cursor < lowerSql.length) {
-      const createPos = lowerSql.indexOf("create", cursor);
-      if (createPos === -1) {
-        break;
+    // 1. Parse CREATE TABLE [IF NOT EXISTS] "table" ( ... );
+    const createTableRegex =
+      /CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+("?[\w.-]+"?)\s*\(([\s\S]*?)\)\s*;/gi;
+    let match: RegExpExecArray | null;
+    while ((match = createTableRegex.exec(sql)) !== null) {
+      const tableName = normalizeIdentifier(match[1]);
+      if (!schema.has(tableName)) {
+        schema.set(tableName, new Set<string>());
       }
+      const cols = schema.get(tableName)!;
 
-      let tokenCursor = skipWhitespace(lowerSql, createPos + "create".length);
-      if (!lowerSql.startsWith("table", tokenCursor)) {
-        cursor = createPos + "create".length;
-        continue;
-      }
-
-      tokenCursor = skipWhitespace(lowerSql, tokenCursor + "table".length);
-      if (lowerSql.startsWith("if", tokenCursor)) {
-        let optionalCursor = skipWhitespace(lowerSql, tokenCursor + "if".length);
-        if (lowerSql.startsWith("not", optionalCursor)) {
-          optionalCursor = skipWhitespace(lowerSql, optionalCursor + "not".length);
-          if (lowerSql.startsWith("exists", optionalCursor)) {
-            tokenCursor = skipWhitespace(lowerSql, optionalCursor + "exists".length);
-          }
+      const bodyLines = match[2].split(/\r?\n/);
+      for (const line of bodyLines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/^(CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b/i.test(trimmed)) {
+          continue;
+        }
+        const colMatch = trimmed.match(/^"?([a-zA-Z_][\w$]*)"?\s+[a-zA-Z]/);
+        if (colMatch) {
+          cols.add(normalizeIdentifier(colMatch[1]));
         }
       }
+    }
 
-      let endCursor = tokenCursor;
-      while (endCursor < sql.length && isIdentifierChar(sql.charAt(endCursor))) {
-        endCursor += 1;
+    // 2. Parse ALTER TABLE "table" ADD [COLUMN] [IF NOT EXISTS] "col" <type>
+    const alterAddColumnRegex =
+      /ALTER\s+TABLE(?:\s+IF\s+EXISTS)?\s+("?[\w.-]+"?)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b|PRIMARY\b|FOREIGN\b|UNIQUE\b|CHECK\b)("?[a-zA-Z_][\w$]*"?)\s+[a-zA-Z]/gi;
+    while ((match = alterAddColumnRegex.exec(sql)) !== null) {
+      const tableName = normalizeIdentifier(match[1]);
+      const colName = normalizeIdentifier(match[2]);
+      if (!schema.has(tableName)) {
+        schema.set(tableName, new Set<string>());
       }
-
-      if (endCursor > tokenCursor) {
-        names.add(normalizeTableName(sql.slice(tokenCursor, endCursor)));
-      }
-
-      cursor = endCursor > createPos ? endCursor : createPos + "create".length;
+      schema.get(tableName)!.add(colName);
     }
   }
 
-  return Array.from(names).sort();
+  return schema;
 }
 
-function buildParityReport(sqliteMigrationDir: string, postgresMigrationDir: string): SchemaParityReport {
-  const sqliteSql = readSqlFiles(sqliteMigrationDir);
+function extractIndexNames(sqlStatements: string[]): string[] {
+  const indexes = new Set<string>();
+  const createIndexRegex =
+    /CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+CONCURRENTLY)?(?:\s+IF\s+NOT\s+EXISTS)?\s+("?[\w.-]+"?)\s+ON\b/gi;
+
+  for (const rawSql of sqlStatements) {
+    const sql = stripSqlComments(rawSql);
+    let match: RegExpExecArray | null;
+    while ((match = createIndexRegex.exec(sql)) !== null) {
+      indexes.add(normalizeIdentifier(match[1]));
+    }
+  }
+
+  return Array.from(indexes).sort();
+}
+
+function buildParityReport(
+  pgliteMigrationDir: string,
+  postgresMigrationDir: string
+): SchemaParityReport {
+  const pgliteSql = readSqlFiles(pgliteMigrationDir);
   const postgresSql = readSqlFiles(postgresMigrationDir);
-  const sqliteTables = extractCreateTableNames(sqliteSql);
-  const postgresTables = extractCreateTableNames(postgresSql);
 
-  const sqliteSet = new Set(sqliteTables);
-  const postgresSet = new Set(postgresTables);
+  const pgliteSchema = extractTablesAndColumns(pgliteSql);
+  const postgresSchema = extractTablesAndColumns(postgresSql);
 
-  const missingInPostgres = sqliteTables.filter((table) => !postgresSet.has(table));
-  const missingInSqlite = postgresTables.filter((table) => !sqliteSet.has(table));
+  const pgliteTables = Array.from(pgliteSchema.keys()).sort();
+  const postgresTables = Array.from(postgresSchema.keys()).sort();
+
+  const missingInPostgres = pgliteTables.filter((table) => !postgresSchema.has(table));
+  const missingInPglite = postgresTables.filter((table) => !pgliteSchema.has(table));
+
+  const columnDrift: TableColumnDrift[] = [];
+  for (const table of pgliteTables) {
+    if (!postgresSchema.has(table)) continue;
+    const pglCols = pgliteSchema.get(table)!;
+    const pgCols = postgresSchema.get(table)!;
+
+    const colMissingInPg = Array.from(pglCols)
+      .filter((col) => !pgCols.has(col))
+      .sort();
+    const colMissingInPgl = Array.from(pgCols)
+      .filter((col) => !pglCols.has(col))
+      .sort();
+
+    if (colMissingInPg.length > 0 || colMissingInPgl.length > 0) {
+      columnDrift.push({
+        table,
+        missingInPostgres: colMissingInPg,
+        missingInPglite: colMissingInPgl,
+      });
+    }
+  }
+
+  const pgliteIndexes = extractIndexNames(pgliteSql);
+  const postgresIndexes = extractIndexNames(postgresSql);
+  const pgliteIndexSet = new Set(pgliteIndexes);
+  const postgresIndexSet = new Set(postgresIndexes);
+
+  const missingIndexesInPostgres = pgliteIndexes.filter((idx) => !postgresIndexSet.has(idx));
+  const missingIndexesInPglite = postgresIndexes.filter((idx) => !pgliteIndexSet.has(idx));
 
   return {
-    sqliteTables,
+    pgliteTables,
     postgresTables,
     missingInPostgres,
-    missingInSqlite,
+    missingInPglite,
+    pgliteIndexCount: pgliteIndexes.length,
+    postgresIndexCount: postgresIndexes.length,
+    missingIndexesInPostgres,
+    missingIndexesInPglite,
+    columnDrift,
   };
+}
+
+function hasAnyDrift(report: SchemaParityReport): boolean {
+  return (
+    report.missingInPostgres.length > 0 ||
+    report.missingInPglite.length > 0 ||
+    report.columnDrift.length > 0 ||
+    report.missingIndexesInPostgres.length > 0 ||
+    report.missingIndexesInPglite.length > 0
+  );
 }
 
 function printReport(report: SchemaParityReport): void {
   const summary = {
-    sqliteTableCount: report.sqliteTables.length,
+    pgliteTableCount: report.pgliteTables.length,
     postgresTableCount: report.postgresTables.length,
     missingInPostgres: report.missingInPostgres.length,
-    missingInSqlite: report.missingInSqlite.length,
+    missingInPglite: report.missingInPglite.length,
+    columnDriftTables: report.columnDrift.length,
+    pgliteIndexCount: report.pgliteIndexCount,
+    postgresIndexCount: report.postgresIndexCount,
+    missingIndexesInPostgres: report.missingIndexesInPostgres.length,
+    missingIndexesInPglite: report.missingIndexesInPglite.length,
+    parityOk: !hasAnyDrift(report),
   };
 
   console.log(JSON.stringify({ summary, report }, null, 2));
 }
 
 function shouldFail(report: SchemaParityReport): boolean {
-  const strictMode = process.env.SCHEMA_PARITY_STRICT === "true";
+  // Strict by default (CI gate); opt-out only when explicitly set to 'false'
+  const strictMode = process.env.SCHEMA_PARITY_STRICT !== "false";
   if (!strictMode) {
     return false;
   }
-  return report.missingInPostgres.length > 0 || report.missingInSqlite.length > 0;
+  return hasAnyDrift(report);
 }
 
 function main(): void {
-  const sqliteMigrationDir = path.resolve("server/migrations/pglite");
+  const pgliteMigrationDir = path.resolve("server/migrations/pglite");
   const postgresMigrationDir = path.resolve("server/migrations/postgres");
 
-  const report = buildParityReport(sqliteMigrationDir, postgresMigrationDir);
+  const report = buildParityReport(pgliteMigrationDir, postgresMigrationDir);
   printReport(report);
 
   if (shouldFail(report)) {
+    console.error("Schema parity check FAILED: drift detected between pglite and postgres migrations.");
     process.exitCode = 1;
   }
 }

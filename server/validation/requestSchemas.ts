@@ -4,6 +4,22 @@ export const idParamSchema = z.object({
   id: z.string().min(1, 'ID is required'),
 });
 
+/**
+ * Shared strict pagination query schema (API-06).
+ * Enforces bounded limits (1..100, default 25), non-negative offset, positive page,
+ * optional cursor, and whitelisted sort order.
+ */
+export const paginationQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1, 'limit must be >= 1').max(100, 'limit must be <= 100').default(25),
+  offset: z.coerce.number().int().min(0, 'offset must be >= 0').default(0),
+  page: z.coerce.number().int().min(1, 'page must be >= 1').optional(),
+  cursor: z.string().min(1).max(256).optional(),
+  sortBy: z.string().regex(/^[a-zA-Z0-9_.-]{1,64}$/, 'Invalid sortBy field').optional(),
+  sortOrder: z.enum(['asc', 'desc']).default('desc'),
+});
+
+export type PaginationQueryInput = z.infer<typeof paginationQuerySchema>;
+
 export const createOrganizationSchema = z.object({
   name: z.string().min(1, 'Organization name is required').max(255),
   slug: z.string().min(1).max(100).optional(),
@@ -100,8 +116,8 @@ export const auditTrailQuerySchema = z.object({
   entityType: z.string().optional(),
   entityId: z.string().optional(),
   userId: z.string().optional(),
-  limit: z.coerce.number().min(1).max(1000).optional().default(100),
-  offset: z.coerce.number().min(0).optional().default(0),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(25),
+  offset: z.coerce.number().int().min(0).optional().default(0),
 });
 
 export const documentsQuerySchema = z.object({
@@ -109,7 +125,77 @@ export const documentsQuerySchema = z.object({
   framework: z.string().optional(),
   status: z.string().optional(),
   category: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(25),
+  offset: z.coerce.number().int().min(0).optional().default(0),
 });
+
+/**
+ * Strict update schema for documents (blocks mass assignment of id/organizationId/createdBy, SEC-H17).
+ */
+export const updateDocumentSchema = z.object({
+  title: z.string().trim().min(1).max(255).optional(),
+  content: z.string().min(1).optional(),
+  framework: z.string().trim().min(1).max(100).optional(),
+  category: z.string().trim().min(1).max(100).optional(),
+  status: z.enum(['draft', 'review', 'approved', 'published', 'archived']).optional(),
+  tags: z.array(z.string().max(64)).max(50).optional(),
+  metadata: z.record(z.unknown()).optional(),
+}).strict();
+
+/**
+ * Strict schemas for risks (SEC-H17 — blocks mass assignment of id/organizationId/createdBy).
+ */
+export const createRiskSchema = z.object({
+  title: z.string().trim().min(1, 'Risk title is required').max(255),
+  description: z.string().max(5000).optional(),
+  category: z.string().trim().min(1).max(100).optional(),
+  framework: z.string().trim().max(100).optional(),
+  controlId: z.string().trim().max(100).optional(),
+  inherentLikelihood: z.coerce.number().int().min(1).max(5).optional(),
+  inherentImpact: z.coerce.number().int().min(1).max(5).optional(),
+  residualLikelihood: z.coerce.number().int().min(1).max(5).optional(),
+  residualImpact: z.coerce.number().int().min(1).max(5).optional(),
+  status: z.enum(['open', 'mitigating', 'mitigated', 'accepted', 'closed', 'transferred']).optional().default('open'),
+  treatment: z.enum(['mitigate', 'accept', 'transfer', 'avoid']).optional(),
+  mitigationPlan: z.string().max(5000).optional(),
+  owner: z.string().max(255).optional(),
+  dueDate: z.string().optional().nullable(),
+}).strict();
+
+export const updateRiskSchema = createRiskSchema.partial().strict();
+
+/**
+ * Strict schemas for vendors & vendor questionnaires (SEC-H17 — blocks mass assignment of id/organizationId/createdBy).
+ */
+export const createVendorSchema = z.object({
+  name: z.string().trim().min(1, 'Vendor name is required').max(255),
+  description: z.string().max(5000).optional(),
+  category: z.string().trim().max(100).optional(),
+  tier: z.enum(['critical', 'high', 'medium', 'low']).optional().default('medium'),
+  status: z.enum(['active', 'inactive', 'under_review', 'approved', 'rejected', 'offboarding']).optional().default('under_review'),
+  website: z.string().url().optional().nullable(),
+  contactName: z.string().max(255).optional(),
+  contactEmail: z.string().email().optional().nullable(),
+  dataProcessed: z.array(z.string().max(128)).max(50).optional(),
+  complianceCertifications: z.array(z.string().max(128)).max(50).optional(),
+  riskScore: z.coerce.number().min(0).max(100).optional(),
+  lastReviewedAt: z.string().optional().nullable(),
+  nextReviewAt: z.string().optional().nullable(),
+}).strict();
+
+export const updateVendorSchema = createVendorSchema.partial().strict();
+
+export const createVendorQuestionnaireSchema = z.object({
+  title: z.string().trim().min(1, 'Questionnaire title is required').max(255),
+  framework: z.string().trim().max(100).optional(),
+  status: z.enum(['draft', 'sent', 'in_progress', 'submitted', 'reviewed', 'approved', 'rejected']).optional().default('draft'),
+  questions: z.array(z.record(z.unknown())).optional(),
+  responses: z.record(z.unknown()).optional(),
+  score: z.coerce.number().min(0).max(100).optional(),
+  notes: z.string().max(5000).optional(),
+}).strict();
+
+export const updateVendorQuestionnaireSchema = createVendorQuestionnaireSchema.partial().strict();
 
 export const generationJobSchema = z.object({
   companyProfileId: z.string().min(1, 'Company profile ID is required'),
@@ -193,6 +279,13 @@ export type GapAnalysisInput = z.infer<typeof gapAnalysisSchema>;
 export type ExportDocumentInput = z.infer<typeof exportDocumentSchema>;
 export type AuditTrailQueryInput = z.infer<typeof auditTrailQuerySchema>;
 export type DocumentsQueryInput = z.infer<typeof documentsQuerySchema>;
+export type UpdateDocumentInput = z.infer<typeof updateDocumentSchema>;
+export type CreateRiskInput = z.infer<typeof createRiskSchema>;
+export type UpdateRiskInput = z.infer<typeof updateRiskSchema>;
+export type CreateVendorInput = z.infer<typeof createVendorSchema>;
+export type UpdateVendorInput = z.infer<typeof updateVendorSchema>;
+export type CreateVendorQuestionnaireInput = z.infer<typeof createVendorQuestionnaireSchema>;
+export type UpdateVendorQuestionnaireInput = z.infer<typeof updateVendorQuestionnaireSchema>;
 export type GenerationJobInput = z.infer<typeof generationJobSchema>;
 export type UpdateGenerationJobInput = z.infer<typeof updateGenerationJobSchema>;
 export type MfaSetupInput = z.infer<typeof mfaSetupSchema>;
@@ -354,4 +447,3 @@ export type AnalyzeImageInput = z.infer<typeof analyzeImageSchema>;
 export type AssessRisksInput = z.infer<typeof assessRisksSchema>;
 export type GenerateOptimizedInput = z.infer<typeof generateOptimizedSchema>;
 export type MultimodalChatInput = z.infer<typeof multimodalChatSchema>;
-

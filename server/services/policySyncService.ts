@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { LRUCache } from "lru-cache";
 import { storage } from "../storage";
 import { aiOrchestrator } from "./aiOrchestrator";
 import { versionService } from "./versionService";
@@ -6,6 +7,7 @@ import { logger } from "../utils/logger";
 
 export interface PolicyProposal {
   id: string;
+  organizationId: string;
   documentId: string;
   documentTitle: string;
   signalType: string;
@@ -21,8 +23,24 @@ export interface PolicyProposal {
   status: "pending" | "approved" | "rejected";
 }
 
+const MAX_PROPOSAL_ENTRIES = 500;
+const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
 export class PolicySyncService {
-  private proposals: Map<string, PolicyProposal> = new Map();
+  private proposals = new LRUCache<string, PolicyProposal>({
+    max: MAX_PROPOSAL_ENTRIES,
+    ttl: PROPOSAL_TTL_MS,
+  });
+  private memoryWarningLogged = false;
+
+  private warnMemoryFallbackOnce(): void {
+    if (!this.memoryWarningLogged) {
+      this.memoryWarningLogged = true;
+      logger.warn?.(
+        "[PolicySyncService] Operating in bounded in-memory LRU mode (max 500 proposals, 24h TTL); proposals are not persisted across restarts."
+      );
+    }
+  }
 
   /**
    * Generates a new policy update proposal based on code scanner findings
@@ -35,12 +53,17 @@ export class PolicySyncService {
     organizationId: string
   ): Promise<PolicyProposal> {
     try {
+      this.warnMemoryFallbackOnce();
       const doc = await storage.getDocument(documentId);
       if (!doc) {
         throw new Error(`Document with ID ${documentId} not found`);
       }
 
-      logger.info("Generating policy diff proposal via AI", { documentId, signalType });
+      if (doc.organizationId && doc.organizationId !== organizationId) {
+        throw new Error(`Document with ID ${documentId} does not belong to organization ${organizationId}`);
+      }
+
+      logger.info("Generating policy diff proposal via AI", { documentId, signalType, organizationId });
 
       const prompt = `You are a professional GRC compliance auditor. 
 We have detected a technical system configuration or codebase signal in the host environment:
@@ -77,6 +100,7 @@ Generate ONLY the updated policy document in Markdown. Do not include any meta-e
 
       const proposal: PolicyProposal = {
         id: proposalId,
+        organizationId,
         documentId,
         documentTitle: doc.title,
         signalType,
@@ -89,38 +113,57 @@ Generate ONLY the updated policy document in Markdown. Do not include any meta-e
       };
 
       this.proposals.set(proposalId, proposal);
-      
-      logger.info("Policy update proposal cached successfully", { proposalId, documentId });
+
+      logger.info("Policy update proposal cached successfully", { proposalId, documentId, organizationId });
       return proposal;
     } catch (error) {
-      logger.error("Failed to generate policy diff proposal", { error, documentId });
+      logger.error("Failed to generate policy diff proposal", { error, documentId, organizationId });
       throw error;
     }
   }
 
   /**
-   * Retrieve all cached pending proposals
+   * Retrieve cached pending proposals scoped by organizationId when provided.
    */
-  getPendingProposals(): PolicyProposal[] {
+  getPendingProposals(organizationId?: string): PolicyProposal[] {
+    if (!organizationId) {
+      logger.warn?.("[PolicySyncService] getPendingProposals called without organizationId; pass organizationId for tenant isolation.");
+    }
+
     return Array.from(this.proposals.values())
-      .filter(p => p.status === "pending")
+      .filter((p) => {
+        if (p.status !== "pending") return false;
+        if (organizationId && p.organizationId !== organizationId) return false;
+        return true;
+      })
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }
 
   /**
-   * Get specific proposal details
+   * Get specific proposal details, enforcing organizationId scope when provided.
    */
-  getProposal(id: string): PolicyProposal | undefined {
-    return this.proposals.get(id);
+  getProposal(id: string, organizationId?: string): PolicyProposal | undefined {
+    const proposal = this.proposals.get(id);
+    if (!proposal) {
+      return undefined;
+    }
+    if (organizationId && proposal.organizationId !== organizationId) {
+      return undefined;
+    }
+    return proposal;
   }
 
   /**
    * Approve and apply the policy proposal as a new version
    */
-  async approveProposal(proposalId: string, userId: string): Promise<any> {
+  async approveProposal(proposalId: string, userId: string, organizationId?: string): Promise<any> {
     const proposal = this.proposals.get(proposalId);
     if (!proposal) {
       throw new Error(`Proposal ${proposalId} not found`);
+    }
+
+    if (organizationId && proposal.organizationId !== organizationId) {
+      throw new Error(`Proposal ${proposalId} does not belong to organization ${organizationId}`);
     }
 
     if (proposal.status !== "pending") {
@@ -140,7 +183,11 @@ Generate ONLY the updated policy document in Markdown. Do not include any meta-e
     proposal.status = "approved";
     this.proposals.set(proposalId, proposal);
 
-    logger.info("Policy proposal successfully approved and versioned", { proposalId, version: newVersion.versionNumber });
+    logger.info("Policy proposal successfully approved and versioned", {
+      proposalId,
+      organizationId: proposal.organizationId,
+      version: newVersion.versionNumber
+    });
 
     return newVersion;
   }
@@ -148,15 +195,22 @@ Generate ONLY the updated policy document in Markdown. Do not include any meta-e
   /**
    * Reject and discard the proposed policy diff
    */
-  rejectProposal(proposalId: string): boolean {
+  rejectProposal(proposalId: string, organizationId?: string): boolean {
     const proposal = this.proposals.get(proposalId);
     if (!proposal) {
       return false;
     }
 
+    if (organizationId && proposal.organizationId !== organizationId) {
+      return false;
+    }
+
     proposal.status = "rejected";
     this.proposals.set(proposalId, proposal);
-    logger.info("Policy proposal rejected by administrator", { proposalId });
+    logger.info("Policy proposal rejected by administrator", {
+      proposalId,
+      organizationId: proposal.organizationId
+    });
     return true;
   }
 

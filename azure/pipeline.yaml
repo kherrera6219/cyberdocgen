@@ -1,33 +1,107 @@
 trigger:
-  - main
+  branches:
+    include:
+      - main
+      - refs/tags/v*
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: dockerRegistryServiceConnection
+    displayName: "ACR Docker Registry Service Connection Name"
+    type: string
+    default: "$(ACR_SERVICE_CONNECTION)"
+  - name: containerRegistry
+    displayName: "Azure Container Registry FQDN"
+    type: string
+    default: "$(ACR_LOGIN_SERVER)"
 
 resources:
-- repo: self
+  - repo: self
 
 variables:
-  dockerRegistryServiceConnection: 'azure-connection-name'
-  imageRepository: 'cyberdocgen'
-  containerRegistry: 'cyberdocgen.azurecr.io'
-  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
-  tag: '$(Build.BuildId)'
-  vmImageName: 'ubuntu-latest'
+  imageRepository: "cyberdocgen"
+  dockerfilePath: "$(Build.SourcesDirectory)/Dockerfile"
+  commitShortSha: "$[substring(variables['Build.SourceVersion'], 0, 12)]"
+  imageTag: "sha-$(commitShortSha)"
+  vmImageName: "ubuntu-latest"
 
 stages:
-- stage: Build
-  displayName: Build and push stage
-  jobs:
-  - job: Build
-    displayName: Build
-    pool:
-      vmImage: $(vmImageName)
-    steps:
-    - task: Docker@2
-      displayName: Build and push an image to container registry
-      inputs:
-        command: buildAndPush
-        repository: $(imageRepository)
-        dockerfile: $(dockerfilePath)
-        containerRegistry: $(dockerRegistryServiceConnection)
-        tags: |
-          $(tag)
-          latest
+  - stage: Validate
+    displayName: "Type Check, Lint, Parity & Test"
+    jobs:
+      - job: TestAndAudit
+        displayName: "Quality & Security Gate"
+        pool:
+          vmImage: $(vmImageName)
+        steps:
+          - task: NodeTool@0
+            displayName: "Use Node.js 22.14.0"
+            inputs:
+              versionSpec: "22.14.0"
+
+          - script: npm ci --ignore-scripts
+            displayName: "Install dependencies"
+
+          - script: |
+              npx tsc --noEmit
+              npm run lint
+              npm run test:ui-semantics
+              npm run db:validate-parity
+            displayName: "Run typecheck, lint & schema parity"
+
+          - script: npm run test:coverage -- --run
+            displayName: "Run unit & integration tests with coverage"
+            env:
+              NODE_ENV: test
+              SESSION_SECRET: azure-ci-test-session-secret-32chars
+              ENCRYPTION_KEY: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2
+              DATA_INTEGRITY_SECRET: azure-ci-test-integrity-secret-32chars
+              AUDIT_LOG_SECRET: azure-ci-test-audit-log-secret-32chars
+
+          - script: npm audit --omit=dev --audit-level=high
+            displayName: "Audit production dependencies (fail on high/critical)"
+
+  - stage: BuildScanPush
+    displayName: "Build, Scan & Push Container"
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - job: ContainerBuild
+        displayName: "Docker Build, Trivy Scan & ACR Push"
+        pool:
+          vmImage: $(vmImageName)
+        steps:
+          - script: |
+              docker build \
+                --build-arg BUILD_SHA="$(Build.SourceVersion)" \
+                --build-arg BUILD_REF="$(Build.SourceBranchName)" \
+                -t "$(imageRepository):$(imageTag)" \
+                -f "$(dockerfilePath)" .
+            displayName: "Build container image"
+
+          - script: |
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                aquasec/trivy:0.58.2 image \
+                --exit-code 1 \
+                --severity CRITICAL,HIGH \
+                --ignore-unfixed \
+                "$(imageRepository):$(imageTag)"
+            displayName: "Scan image with Trivy (fail on CRITICAL/HIGH)"
+
+          - task: Docker@2
+            displayName: "Push immutable image tag to Azure Container Registry"
+            condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+            inputs:
+              command: buildAndPush
+              repository: $(imageRepository)
+              dockerfile: $(dockerfilePath)
+              containerRegistry: ${{ parameters.dockerRegistryServiceConnection }}
+              arguments: "--build-arg BUILD_SHA=$(Build.SourceVersion) --build-arg BUILD_REF=$(Build.SourceBranchName)"
+              tags: |
+                $(imageTag)
+                build-$(Build.BuildId)

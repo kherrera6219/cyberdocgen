@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [string]$AppName = "CyberDocGen",
-  [string]$BaseUrl = "http://127.0.0.1:5000",
+  [string]$BaseUrl = "http://127.0.0.1:5231",
   [string]$Provider = "openai",
   [string]$ApiKey = "sk-smoketest-abcdefghijklmnopqrstuvwxyz1234567890",
   [int]$StartupTimeoutSec = 90,

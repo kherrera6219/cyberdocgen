@@ -1,10 +1,10 @@
 /**
  * Runtime Configuration Module
- * 
+ *
  * Centralized configuration for dual-mode deployment:
  * - CLOUD mode: Multi-tenant web app (PostgreSQL, cloud storage, SSO)
  * - LOCAL mode: Windows 11 desktop app (PGlite embedded Postgres + pgvector, local filesystem, no login)
- * 
+ *
  * This is the ONLY module that should directly read DEPLOYMENT_MODE.
  * All feature code should use the exported functions instead.
  */
@@ -52,35 +52,42 @@ export interface RuntimeConfig {
   };
 }
 
-/**
- * Get deployment mode from environment variable
- * Defaults to 'cloud' if not specified or invalid
- */
-function getDeploymentMode(): DeploymentMode {
-  const mode = process.env.DEPLOYMENT_MODE?.toLowerCase();
-  
-  if (mode === 'local' || mode === 'cloud') {
-    return mode;
+function parseValidPort(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+    return parsed;
   }
-  
-  // Default to cloud mode for safety
-  console.warn(
-    `Invalid DEPLOYMENT_MODE: "${process.env.DEPLOYMENT_MODE}". ` +
-    `Expected "cloud" or "local". Defaulting to "cloud".`
-  );
-  return 'cloud';
+  return fallback;
 }
 
 /**
- * Build runtime configuration based on deployment mode
+ * Get deployment mode from environment variable.
+ * Defaults to 'cloud' if not specified.
  */
+function getDeploymentMode(): DeploymentMode {
+  const rawMode = process.env.DEPLOYMENT_MODE?.trim();
+  const mode = rawMode?.toLowerCase();
+
+  if (mode === 'local' || mode === 'cloud') {
+    return mode;
+  }
+
+  if (rawMode !== undefined && rawMode !== '') {
+    logger.warn(
+      `Invalid DEPLOYMENT_MODE: "${rawMode}". Expected "cloud" or "local". Defaulting to "cloud".`
+    );
+  }
+  return 'cloud';
+}
+
 function buildRuntimeConfig(): RuntimeConfig {
   const mode = getDeploymentMode();
-  
+
   if (mode === 'local') {
     return buildLocalModeConfig();
   }
-  
+
   return buildCloudModeConfig();
 }
 
@@ -119,11 +126,8 @@ function resolveLocalMigrationsPath(): string | undefined {
   return fallbackMigrationCandidates.find((candidate) => fs.existsSync(candidate));
 }
 
-/**
- * Cloud mode configuration (existing behavior)
- */
 function buildCloudModeConfig(): RuntimeConfig {
-  const port = parseInt(process.env.PORT || '5000', 10);
+  const port = parseValidPort(process.env.PORT, 5000);
   const configuredBaseUrl = process.env.BASE_URL?.trim();
   const fallbackBaseUrl = process.env.NODE_ENV === 'production'
     ? ''
@@ -162,24 +166,20 @@ function buildCloudModeConfig(): RuntimeConfig {
   };
 }
 
-/**
- * Local mode configuration (Windows 11 desktop app)
- */
 function buildLocalModeConfig(): RuntimeConfig {
   const userDataPath = resolveLocalDataPath();
   const migrationsPath = resolveLocalMigrationsPath();
-  
-  // Load persistent GRC local network configurations
+
   const netSettings = networkSettingsManager.getSettings();
   const host = process.env.HOST || netSettings.host || '127.0.0.1';
-  const port = parseInt(process.env.PORT || process.env.LOCAL_PORT || String(netSettings.port) || '5231', 10);
+  const port = parseValidPort(process.env.PORT || process.env.LOCAL_PORT, netSettings.port || 5231);
 
   return {
     mode: 'local',
     server: {
       host,
       port,
-      baseUrl: `http://${host}:${port}`,
+      baseUrl: `${netSettings.sslEnabled ? 'https' : 'http'}://${host}:${port}`,
     },
     database: {
       type: 'pglite',
@@ -191,14 +191,13 @@ function buildLocalModeConfig(): RuntimeConfig {
       basePath: path.join(userDataPath, 'files'),
     },
     auth: {
-      enabled: false, // No login in local mode
+      enabled: false,
       provider: 'bypass',
     },
     secrets: {
       provider: 'windows-credential-manager',
     },
     features: {
-      // Disable enterprise features in local mode
       organizationManagement: false,
       userManagement: false,
       multiTenant: false,
@@ -208,13 +207,8 @@ function buildLocalModeConfig(): RuntimeConfig {
   };
 }
 
-// Singleton instance
 let _runtimeConfig: RuntimeConfig | null = null;
 
-/**
- * Get runtime configuration (singleton)
- * This is the primary export that all application code should use
- */
 export function getRuntimeConfig(): RuntimeConfig {
   if (!_runtimeConfig) {
     _runtimeConfig = buildRuntimeConfig();
@@ -222,31 +216,18 @@ export function getRuntimeConfig(): RuntimeConfig {
   return _runtimeConfig;
 }
 
-/**
- * Convenience: Check if running in cloud mode
- */
 export function isCloudMode(): boolean {
   return getRuntimeConfig().mode === 'cloud';
 }
 
-/**
- * Convenience: Check if running in local mode
- */
 export function isLocalMode(): boolean {
   return getRuntimeConfig().mode === 'local';
 }
 
-/**
- * Reset configuration (useful for testing)
- * @internal
- */
 export function _resetRuntimeConfig(): void {
   _runtimeConfig = null;
 }
 
-/**
- * Log runtime configuration on startup (redact sensitive values)
- */
 export function logRuntimeConfig(): void {
   const config = getRuntimeConfig();
 

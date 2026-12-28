@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 
@@ -70,10 +71,10 @@ export default function AdminSettings() {
       });
       queryClient.invalidateQueries({ queryKey: ['/api/admin/oauth-settings'] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Save Failed',
-        description: error.message || 'Failed to save OAuth settings',
+        description: getUserFriendlyErrorMessage(error, 'Failed to save OAuth settings'),
         variant: 'destructive',
       });
     },
@@ -91,10 +92,10 @@ export default function AdminSettings() {
       });
       queryClient.invalidateQueries({ queryKey: ['/api/admin/pdf-defaults'] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Save Failed',
-        description: error.message || 'Failed to save PDF defaults',
+        description: getUserFriendlyErrorMessage(error, 'Failed to save PDF defaults'),
         variant: 'destructive',
       });
     },
@@ -112,10 +113,10 @@ export default function AdminSettings() {
       });
       queryClient.invalidateQueries({ queryKey: ['/api/admin/cloud-integrations'] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Delete Failed',
-        description: error.message || 'Failed to delete integration',
+        description: getUserFriendlyErrorMessage(error, 'Failed to delete integration'),
         variant: 'destructive',
       });
     },
@@ -133,10 +134,10 @@ export default function AdminSettings() {
       });
       queryClient.invalidateQueries({ queryKey: ['/api/roles/assignments/organization', selectedOrgId] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Removal Failed',
-        description: error.message || 'Failed to remove role assignment',
+        description: getUserFriendlyErrorMessage(error, 'Failed to remove role assignment'),
         variant: 'destructive',
       });
     },

@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import { db } from '../db';
 import { users, type User } from '@shared/schema';
 import { eq, and } from 'drizzle-orm';
@@ -41,19 +42,39 @@ export interface SyncResult {
   success: boolean;
 }
 
-// In-Memory mock sync storage to act as local state for local-first mode
-const syncConfigs: Map<string, SyncConfig> = new Map();
+const MAX_SYNC_CONFIGS = 500;
+const SYNC_CONFIG_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// Bounded in-memory LRU fallback storage for directory sync configurations
+const syncConfigs = new LRUCache<string, SyncConfig>({
+  max: MAX_SYNC_CONFIGS,
+  ttl: SYNC_CONFIG_TTL_MS,
+});
 
 class DirectorySyncService {
+  readonly storageMode = 'memory-only-lru' as const;
+  private memoryWarningLogged = false;
+
+  private warnMemoryFallbackOnce(): void {
+    if (!this.memoryWarningLogged) {
+      this.memoryWarningLogged = true;
+      logger.warn?.(
+        '[DirectorySyncService] Operating in bounded in-memory LRU fallback mode (max 500 entries, 24h TTL); directory sync configs are not persisted across restarts.'
+      );
+    }
+  }
+
   /**
    * Save sync configuration
    */
   async saveConfig(config: SyncConfig): Promise<SyncConfig> {
+    this.warnMemoryFallbackOnce();
     const key = `${config.organizationId}:${config.provider}`;
     syncConfigs.set(key, config);
     logger.info(`Directory Sync Config saved for provider ${config.provider}`, {
       organizationId: config.organizationId,
       tenantUrl: config.tenantUrl,
+      storageMode: this.storageMode,
     });
     return config;
   }

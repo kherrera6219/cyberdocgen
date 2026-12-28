@@ -8,25 +8,31 @@
  * Mounted at: /api/git-pr
  */
 
-import { Router, Request, Response } from 'express';
+import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { isAuthenticated } from '../replitAuth';
+import { isAuthenticated, getRequiredUserId } from '../replitAuth';
+import { requireOrganization, type MultiTenantRequest } from '../middleware/multiTenant';
+import { idempotencyMiddleware } from '../middleware/idempotency';
 import { gitPrCreatorService } from '../services/gitPrCreatorService';
+import { NotFoundError } from '../utils/errorHandling';
 import { logger } from '../utils/logger';
 
 const router = Router();
 
-// All routes require authentication
+// All routes require authentication and tenant context
 router.use(isAuthenticated);
+router.use(requireOrganization);
 
 // ─── Validation schemas ────────────────────────────────────────────────────
 
-const generateDraftSchema = z.object({
-  findingId: z.string().uuid('Invalid finding ID'),
-  userContext: z.string().max(2000).optional(),
-  baseBranch: z.string().max(100).default('main'),
-  pushRemote: z.boolean().default(false),
-});
+const generateDraftSchema = z
+  .object({
+    findingId: z.string().uuid('Invalid finding ID'),
+    userContext: z.string().max(2000).optional(),
+    baseBranch: z.string().max(100).default('main'),
+    pushRemote: z.boolean().default(false),
+  })
+  .strict();
 
 // ─── Routes ───────────────────────────────────────────────────────────────
 
@@ -76,74 +82,53 @@ const generateDraftSchema = z.object({
  *       500:
  *         description: Generation failed
  */
-router.post('/generate', async (req: Request, res: Response) => {
-  try {
-    const body = generateDraftSchema.parse(req.body);
+router.post(
+  '/generate',
+  idempotencyMiddleware(),
+  async (req: MultiTenantRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = generateDraftSchema.parse(req.body);
+      const userId = getRequiredUserId(req);
+      const organizationId = req.organizationId!;
 
-    const user = req.user as unknown as { claims?: { sub?: string }; id?: string } | undefined;
-    const userId: string =
-      user?.claims?.sub ??
-      user?.id ??
-      (req.session as { userId?: string })?.userId ??
-      'anonymous';
+      const draft = await gitPrCreatorService.generateDraft(
+        body.findingId,
+        organizationId,
+        userId,
+        {
+          userContext: body.userContext,
+          baseBranch: body.baseBranch,
+          pushRemote: body.pushRemote,
+        }
+      );
 
-    const organizationId: string =
-      (req as Request & { organizationId?: string }).organizationId ??
-      (req.session as { organizationId?: string })?.organizationId ??
-      '';
-
-    if (!organizationId) {
-      res.status(400).json({ message: 'Organization context is required' });
-      return;
-    }
-
-    const draft = await gitPrCreatorService.generateDraft(
-      body.findingId,
-      organizationId,
-      userId,
-      {
-        userContext: body.userContext,
-        baseBranch: body.baseBranch,
-        pushRemote: body.pushRemote,
-      }
-    );
-
-    res.status(201).json({
-      message: 'PR draft generated successfully',
-      draft: {
-        draftId: draft.draftId,
-        findingId: draft.findingId,
-        branchName: draft.branchName,
-        title: draft.title,
-        body: draft.body,
-        patches: draft.patches,
-        confidence: draft.confidence,
-        aiModel: draft.aiModel,
-        status: draft.status,
-        remoteUrl: draft.remoteUrl,
-        createdAt: draft.createdAt,
-      },
-    });
-
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({
-        message: 'Validation failed',
-        errors: error.errors,
+      res.status(201).json({
+        message: 'PR draft generated successfully',
+        draft: {
+          draftId: draft.draftId,
+          findingId: draft.findingId,
+          branchName: draft.branchName,
+          title: draft.title,
+          body: draft.body,
+          patches: draft.patches,
+          confidence: draft.confidence,
+          aiModel: draft.aiModel,
+          status: draft.status,
+          remoteUrl: draft.remoteUrl,
+          createdAt: draft.createdAt,
+        },
       });
-      return;
-    }
-
-    const message = error instanceof Error ? error.message : 'An unexpected error occurred';
-    logger.error('PR generation route error', { error: message });
-
-    if (message.includes('not found')) {
-      res.status(404).json({ message });
-    } else {
-      res.status(500).json({ message: 'Failed to generate PR draft', error: message });
+    } catch (error) {
+      if (error instanceof Error && error.message.toLowerCase().includes('not found')) {
+        return next(new NotFoundError('Finding not found'));
+      }
+      logger.error('PR generation route error', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      next(error);
     }
   }
-});
+);
 
 /**
  * @openapi
@@ -157,19 +142,9 @@ router.post('/generate', async (req: Request, res: Response) => {
  *       200:
  *         description: GitHub integration status
  */
-router.get('/status', async (req: Request, res: Response) => {
+router.get('/status', async (_req: MultiTenantRequest, res: Response, next: NextFunction) => {
   try {
     const { systemConfigService } = await import('../services/systemConfigService');
-
-    const organizationId: string =
-      (req as Request & { organizationId?: string }).organizationId ??
-      (req.session as { organizationId?: string })?.organizationId ??
-      '';
-
-    if (!organizationId) {
-      res.status(400).json({ message: 'Organization context required' });
-      return;
-    }
 
     const hasToken = !!(await systemConfigService.get('github_access_token'));
     const hasRepo = !!(await systemConfigService.get('github_repo_url'));
@@ -183,11 +158,11 @@ router.get('/status', async (req: Request, res: Response) => {
         remotePush: hasToken && hasRepo,
       },
     });
-
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    logger.error('Git PR status check failed', { error: message });
-    res.status(500).json({ message: 'Failed to check integration status' });
+    logger.error('Git PR status check failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    next(error);
   }
 });
 

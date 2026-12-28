@@ -1,38 +1,18 @@
 /**
  * API Hooks for Repository Analysis
- * React Query hooks for fetching and mutating repository data
+ * React Query hooks for fetching and mutating repository data via unified apiRequest.
  */
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { getCsrfTokenFromCookie } from '@/lib/queryClient';
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
 
-const API_BASE = '/api/repository';
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-function withSecureRequestInit(init: RequestInit = {}): RequestInit {
-  const method = (init.method || 'GET').toUpperCase();
-  const headers: Record<string, string> = {
-    ...((init.headers as Record<string, string> | undefined) || {}),
-  };
-  if (MUTATING_METHODS.has(method)) {
-    const csrfToken = getCsrfTokenFromCookie();
-    if (csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
-    }
-  }
-
-  return {
-    ...init,
-    credentials: 'include',
-    headers,
-  };
-}
+const API_BASE = "/api/repository";
 
 // Types
 export interface RepositorySnapshot {
   id: string;
   name: string;
-  status: 'extracting' | 'indexed' | 'analyzing' | 'completed' | 'failed';
+  status: "extracting" | "indexed" | "analyzing" | "completed" | "failed";
   uploadedFileName: string;
   fileCount: number;
   repositorySize: number;
@@ -62,8 +42,8 @@ export interface Finding {
   id: string;
   controlId: string;
   framework: string;
-  status: 'pass' | 'partial' | 'fail' | 'not_observed' | 'needs_human';
-  confidenceLevel: 'high' | 'medium' | 'low';
+  status: "pass" | "partial" | "fail" | "not_observed" | "needs_human";
+  confidenceLevel: "high" | "medium" | "low";
   summary: string;
   signalType: string;
   evidenceReferences: Array<{
@@ -80,9 +60,9 @@ export interface Task {
   id: string;
   title: string;
   description: string;
-  category: 'code_change' | 'missing_evidence' | 'policy_needed' | 'procedure_needed';
-  priority: 'critical' | 'high' | 'medium' | 'low';
-  status: 'open' | 'in_progress' | 'completed' | 'dismissed';
+  category: "code_change" | "missing_evidence" | "policy_needed" | "procedure_needed";
+  priority: "critical" | "high" | "medium" | "low";
+  status: "open" | "in_progress" | "completed" | "dismissed";
   findingId?: string;
   createdAt: string;
 }
@@ -90,12 +70,10 @@ export interface Task {
 // Fetch all repositories
 export function useRepositories() {
   return useQuery({
-    queryKey: ['repositories'],
-    queryFn: async () => {
-      const res = await fetch(API_BASE, withSecureRequestInit());
-      if (!res.ok) throw new Error('Failed to fetch repositories');
-      const data = await res.json();
-      return data.data.snapshots as RepositorySnapshot[];
+    queryKey: ["repositories"],
+    queryFn: async ({ signal }) => {
+      const data = await apiRequest(API_BASE, { method: "GET", signal });
+      return (data?.data?.snapshots ?? []) as RepositorySnapshot[];
     },
   });
 }
@@ -103,12 +81,10 @@ export function useRepositories() {
 // Fetch single repository
 export function useRepository(id: string) {
   return useQuery({
-    queryKey: ['repository', id],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/${id}`, withSecureRequestInit());
-      if (!res.ok) throw new Error('Failed to fetch repository');
-      const data = await res.json();
-      return data.data.snapshot as RepositorySnapshot;
+    queryKey: ["repository", id],
+    queryFn: async ({ signal }) => {
+      const data = await apiRequest(`${API_BASE}/${id}`, { method: "GET", signal });
+      return data?.data?.snapshot as RepositorySnapshot;
     },
     enabled: !!id,
   });
@@ -124,33 +100,30 @@ export function useUploadRepository() {
       organizationId,
       companyProfileId,
       name,
+      signal,
     }: {
       file: File;
       organizationId: string;
       companyProfileId: string;
       name: string;
+      signal?: AbortSignal;
     }) => {
       const formData = new FormData();
-      formData.append('file', file);
-      formData.append('organizationId', organizationId);
-      formData.append('companyProfileId', companyProfileId);
-      formData.append('name', name);
+      formData.append("file", file);
+      formData.append("organizationId", organizationId);
+      formData.append("companyProfileId", companyProfileId);
+      formData.append("name", name);
 
-      const res = await fetch(`${API_BASE}/upload`, withSecureRequestInit({
-        method: 'POST',
+      const data = await apiRequest(`${API_BASE}/upload`, {
+        method: "POST",
         body: formData,
-      }));
+        signal,
+      });
 
-      if (!res.ok) {
-        const error = await res.json();
-        throw new Error(error.message || 'Upload failed');
-      }
-
-      const data = await res.json();
-      return data.data;
+      return data?.data ?? data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['repositories'] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"] });
     },
   });
 }
@@ -163,25 +136,25 @@ export function useStartAnalysis() {
     mutationFn: async ({
       snapshotId,
       frameworks,
-      depth = 'security_relevant',
+      depth = "security_relevant",
+      signal,
     }: {
       snapshotId: string;
       frameworks: string[];
       depth?: string;
+      signal?: AbortSignal;
     }) => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/analyze`, withSecureRequestInit({
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ frameworks, depth }),
-      }));
+      const data = await apiRequest(`${API_BASE}/${snapshotId}/analyze`, {
+        method: "POST",
+        body: { frameworks, depth },
+        signal,
+      });
 
-      if (!res.ok) throw new Error('Failed to start analysis');
-      const data = await res.json();
-      return data.data;
+      return data?.data ?? data;
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['repository', variables.snapshotId] });
-      queryClient.invalidateQueries({ queryKey: ['analysis', variables.snapshotId] });
+      queryClient.invalidateQueries({ queryKey: ["repository", variables.snapshotId] });
+      queryClient.invalidateQueries({ queryKey: ["analysis", variables.snapshotId] });
     },
   });
 }
@@ -189,43 +162,60 @@ export function useStartAnalysis() {
 // Get analysis status
 export function useAnalysisStatus(snapshotId: string) {
   return useQuery({
-    queryKey: ['analysis', snapshotId],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/analysis`, withSecureRequestInit());
-      if (!res.ok) throw new Error('Failed to fetch analysis status');
-      const data = await res.json();
-      return data.data as { analysisRun: AnalysisRun | null; snapshot: Partial<RepositorySnapshot> };
+    queryKey: ["analysis", snapshotId],
+    queryFn: async ({ signal }) => {
+      const data = await apiRequest(`${API_BASE}/${snapshotId}/analysis`, {
+        method: "GET",
+        signal,
+      });
+      return data?.data as {
+        analysisRun: AnalysisRun | null;
+        snapshot: Partial<RepositorySnapshot>;
+      };
     },
     enabled: !!snapshotId,
     refetchInterval: (query) => {
-      // Poll every 3 seconds if analysis is running
-      const data = query.state.data as { analysisRun: AnalysisRun | null; snapshot: Partial<RepositorySnapshot> } | undefined;
-      const isRunning = data?.analysisRun?.phaseStatus === 'running';
-      return isRunning ? 3000 : false;
+      const data = query.state.data as
+        | { analysisRun: AnalysisRun | null; snapshot: Partial<RepositorySnapshot> }
+        | undefined;
+      const status = data?.analysisRun?.phaseStatus;
+      return status === "running" || status === "pending" ? 3000 : false;
     },
   });
 }
 
 // Get findings
-export function useFindings(snapshotId: string, filters?: {
-  framework?: string;
-  status?: string;
-  confidenceLevel?: string;
-  page?: number;
-  limit?: number;
-}) {
-  const queryString = filters ? new URLSearchParams(filters as any).toString() : '';
+export function useFindings(
+  snapshotId: string,
+  filters?: {
+    framework?: string;
+    status?: string;
+    confidenceLevel?: string;
+    page?: number;
+    limit?: number;
+  }
+) {
+  const params = new URLSearchParams();
+  if (filters) {
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== "") {
+        params.set(key, String(value));
+      }
+    }
+  }
+  const queryString = params.toString();
 
   return useQuery({
-    queryKey: ['findings', snapshotId, filters],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/findings?${queryString}`, withSecureRequestInit());
-      if (!res.ok) throw new Error('Failed to fetch findings');
-      const data = await res.json();
-      return data.data as {
+    queryKey: ["findings", snapshotId, filters],
+    queryFn: async ({ signal }) => {
+      const url = queryString
+        ? `${API_BASE}/${snapshotId}/findings?${queryString}`
+        : `${API_BASE}/${snapshotId}/findings`;
+      const data = await apiRequest(url, { method: "GET", signal });
+      return data?.data as {
         findings: Finding[];
         total: number;
-        summary: any;
+        summary: unknown;
       };
     },
     enabled: !!snapshotId,
@@ -246,20 +236,17 @@ export function useReviewFinding() {
       snapshotId: string;
       findingId: string;
       status?: string;
-      humanOverride?: any;
+      humanOverride?: unknown;
     }) => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/findings/${findingId}`, withSecureRequestInit({
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, humanOverride }),
-      }));
+      const data = await apiRequest(`${API_BASE}/${snapshotId}/findings/${findingId}`, {
+        method: "PATCH",
+        body: { status, humanOverride },
+      });
 
-      if (!res.ok) throw new Error('Failed to review finding');
-      const data = await res.json();
-      return data.data.finding;
+      return data?.data?.finding;
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['findings', variables.snapshotId] });
+      queryClient.invalidateQueries({ queryKey: ["findings", variables.snapshotId] });
     },
   });
 }
@@ -267,12 +254,13 @@ export function useReviewFinding() {
 // Get tasks
 export function useTasks(snapshotId: string) {
   return useQuery({
-    queryKey: ['tasks', snapshotId],
-    queryFn: async () => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/tasks`, withSecureRequestInit());
-      if (!res.ok) throw new Error('Failed to fetch tasks');
-      const data = await res.json();
-      return data.data.tasks as Task[];
+    queryKey: ["tasks", snapshotId],
+    queryFn: async ({ signal }) => {
+      const data = await apiRequest(`${API_BASE}/${snapshotId}/tasks`, {
+        method: "GET",
+        signal,
+      });
+      return (data?.data?.tasks ?? []) as Task[];
     },
     enabled: !!snapshotId,
   });
@@ -292,18 +280,15 @@ export function useUpdateTask() {
       taskId: string;
       status: string;
     }) => {
-      const res = await fetch(`${API_BASE}/${snapshotId}/tasks/${taskId}`, withSecureRequestInit({
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      }));
+      const data = await apiRequest(`${API_BASE}/${snapshotId}/tasks/${taskId}`, {
+        method: "PATCH",
+        body: { status },
+      });
 
-      if (!res.ok) throw new Error('Failed to update task');
-      const data = await res.json();
-      return data.data.task;
+      return data?.data?.task;
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['tasks', variables.snapshotId] });
+      queryClient.invalidateQueries({ queryKey: ["tasks", variables.snapshotId] });
     },
   });
 }
@@ -314,15 +299,11 @@ export function useDeleteRepository() {
 
   return useMutation({
     mutationFn: async (snapshotId: string) => {
-      const res = await fetch(`${API_BASE}/${snapshotId}`, withSecureRequestInit({
-        method: 'DELETE',
-      }));
-
-      if (!res.ok) throw new Error('Failed to delete repository');
+      await apiRequest(`${API_BASE}/${snapshotId}`, { method: "DELETE" });
       return snapshotId;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['repositories'] });
+      queryClient.invalidateQueries({ queryKey: ["repositories"] });
     },
   });
 }

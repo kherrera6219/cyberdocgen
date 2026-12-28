@@ -1,10 +1,11 @@
 import crypto from 'crypto';
 import { logger } from './logger';
+import { safeCompareHex } from './cryptoCompare';
 
 let generatedIntegritySecret: string | null = null;
 
 function resolveIntegritySecret(): string {
-  const configuredSecret = process.env.DATA_INTEGRITY_SECRET;
+  const configuredSecret = process.env.DATA_INTEGRITY_SECRET?.trim();
   if (configuredSecret && configuredSecret.length >= 32) {
     return configuredSecret;
   }
@@ -102,17 +103,4 @@ export function verifyIntegrityEnvelope(content: string | Buffer, envelope: Inte
     hashValid,
     hmacValid,
   };
-}
-
-function safeCompareHex(expected: string, provided: string): boolean {
-  if (!expected || !provided || expected.length !== provided.length) {
-    return false;
-  }
-
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(provided, 'hex'));
-  } catch (error) {
-    logger.warn('Failed to compare integrity digests', { error });
-    return false;
-  }
 }

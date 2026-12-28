@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { CheckCircle, Circle, ArrowRight, Building, FileText, Zap } from "lucide-react";
 import { useOrganization } from "@/contexts/OrganizationContext";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 import { useLocation } from "wouter";
 
 interface ChecklistItem {

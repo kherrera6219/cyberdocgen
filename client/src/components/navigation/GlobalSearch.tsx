@@ -18,7 +18,7 @@ import {
   Clock,
   Star
 } from "lucide-react";
-import type { Document, CompanyProfile } from "@shared/schema";
+import type { Document, CompanyProfile, TimestampValue } from "@shared/types/schema";
 
 interface SearchResult {
   id: string;
@@ -28,7 +28,7 @@ interface SearchResult {
   url: string;
   icon: ReactNode;
   tags?: string[];
-  lastAccessed?: Date;
+  lastAccessed?: TimestampValue;
 }
 
 interface GlobalSearchProps {

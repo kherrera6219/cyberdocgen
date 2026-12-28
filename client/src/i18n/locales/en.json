@@ -1,0 +1,63 @@
+{
+  "app": {
+    "name": "CyberDocGen",
+    "tagline": "Enterprise Compliance Management"
+  },
+  "common": {
+    "loading": "Loading...",
+    "retry": "Try Again",
+    "reload": "Reload Page",
+    "cancel": "Cancel",
+    "close": "Close",
+    "save": "Save",
+    "delete": "Delete",
+    "clearFilters": "Clear Filters",
+    "backToHome": "Back to Home",
+    "unknown": "Unknown",
+    "noData": "No data available",
+    "emptyDescription": "There is nothing to display here yet."
+  },
+  "errors": {
+    "genericTitle": "Something went wrong",
+    "genericMessage": "An unexpected error occurred. Please try again.",
+    "actionFailed": "Action Failed",
+    "dataLoadFailed": "Data Load Failed",
+    "routeErrorTitle": "Unexpected Route Error",
+    "routeErrorDescription": "The page you are trying to view encountered an unexpected component error. Please try refreshing or navigate back to the home dashboard.",
+    "boundaryDescription": "An unexpected error occurred. Please try again or reload the page."
+  },
+  "network": {
+    "offlineBanner": "You are currently offline. Some features may be unavailable.",
+    "updateAvailable": "A new version of CyberDocGen is available.",
+    "updateAction": "Update Now"
+  },
+  "navigation": {
+    "skipToMain": "Skip to main content",
+    "expandSidebar": "Expand sidebar",
+    "collapseSidebar": "Collapse sidebar",
+    "toggleThemeDark": "Switch to dark theme",
+    "toggleThemeLight": "Switch to light theme",
+    "openUserMenu": "Open user menu"
+  },
+  "runtime": {
+    "localBadge": "Off-Grid Local",
+    "cloudBadge": "Cloud Mode",
+    "airGapTitle": "Local Air-Gap Mode",
+    "cloudTitle": "Cloud Managed Mode",
+    "databaseEngine": "Database Engine",
+    "networkEgress": "Network Egress",
+    "environment": "Environment"
+  },
+  "compliance": {
+    "overallProgress": "Overall Compliance Progress",
+    "complianceScore": "Compliance Score",
+    "implemented": "Implemented",
+    "inProgress": "In Progress",
+    "notStarted": "Not Started",
+    "notApplicable": "Not Applicable",
+    "totalControls": "Total Controls",
+    "generateAllDocuments": "Generate All Documents",
+    "noControlsFound": "No Controls Found",
+    "noControlsDescription": "No controls match your current filter criteria. Try adjusting your search or filters."
+  }
+}

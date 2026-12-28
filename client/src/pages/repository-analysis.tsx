@@ -35,6 +35,8 @@ import {
   useDeleteRepository,
 } from '@/hooks/useRepositoryAPI';
 import { useToast } from '@/hooks/use-toast';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
+import { ErrorCard } from '@/components/ui/loading-error-states';
 import { useOrganizationOptional } from '@/contexts/OrganizationContext';
 
 export function RepositoryAnalysisPage() {
@@ -49,7 +51,7 @@ export function RepositoryAnalysisPage() {
   const [analysisDialogOpen, setAnalysisDialogOpen] = useState(false);
 
   // API Hooks
-  const { data: repositories, isLoading: loadingRepos } = useRepositories();
+  const { data: repositories, isLoading: loadingRepos, isError: reposError, error: reposErrorObj, refetch: refetchRepos } = useRepositories();
   const { data: currentRepo } = useRepository(snapshotId || '');
   const { data: analysisStatus } = useAnalysisStatus(snapshotId || '');
   const { data: findingsData } = useFindings(snapshotId || '');
@@ -89,10 +91,10 @@ export function RepositoryAnalysisPage() {
       });
 
       navigate(`/repository/${result.snapshotId}`);
-    } catch (error: any) {
+    } catch (error: unknown) {
       toast({
         title: 'Upload Failed',
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, 'Repository upload failed.'),
         variant: 'destructive',
       });
       throw error;
@@ -115,10 +117,10 @@ export function RepositoryAnalysisPage() {
       });
 
       setAnalysisDialogOpen(false);
-    } catch (error: any) {
+    } catch (error: unknown) {
       toast({
         title: 'Analysis Failed',
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, 'Failed to start repository analysis.'),
         variant: 'destructive',
       });
     }
@@ -138,10 +140,10 @@ export function RepositoryAnalysisPage() {
       if (snapshotId === repoId) {
         navigate('/repository');
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       toast({
         title: 'Delete Failed',
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, 'Failed to delete repository.'),
         variant: 'destructive',
       });
     }
@@ -161,10 +163,10 @@ export function RepositoryAnalysisPage() {
         title: 'Task Updated',
         description: 'Task status has been updated',
       });
-    } catch (error: any) {
+    } catch (error: unknown) {
       toast({
         title: 'Update Failed',
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, 'Failed to update task status.'),
         variant: 'destructive',
       });
     }
@@ -217,7 +219,13 @@ export function RepositoryAnalysisPage() {
           </div>
         )}
 
-        {loadingRepos ? (
+        {reposError ? (
+          <ErrorCard
+            title="Failed to load repositories"
+            message={getUserFriendlyErrorMessage(reposErrorObj, 'Unable to load repository snapshots.')}
+            onRetry={() => refetchRepos()}
+          />
+        ) : loadingRepos ? (
           <div className="text-center py-12">Loading repositories...</div>
         ) : (
           <RepositoryList

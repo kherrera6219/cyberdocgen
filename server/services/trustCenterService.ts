@@ -1,70 +1,143 @@
 import { db } from "../db";
-import { 
-  trustCenterNdas, 
-  trustCenterDownloads, 
-  cloudFiles, 
+import {
+  cloudFiles,
+  companyProfiles,
   documents,
   type TrustCenterNda,
-  type TrustCenterDownload,
-  type InsertTrustCenterNda
 } from "@shared/schema";
-import { eq, and, desc } from "drizzle-orm";
-import { pdfSecurityService, type PDFSecurityConfig } from "./pdfSecurityService";
+import { eq, and, or, inArray, isNull } from "drizzle-orm";
 import { objectStorageService } from "./objectStorageService";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import { auditService, RiskLevel } from "./auditService";
+import { AppError } from "../utils/errorHandling";
+import { PDFDocument, StandardFonts, rgb, degrees } from "pdf-lib";
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { logger } from "../utils/logger";
 import { storage } from "../storage";
 
+const EPHEMERAL_PDF_DIR = path.join(os.tmpdir(), "cyberdocgen-trust-center");
+const EPHEMERAL_PDF_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+export interface TrustCenterDownloadResult {
+  filePath: string;
+  fileName: string;
+  buffer: Buffer;
+  cleanup: () => Promise<void>;
+}
+
 export class TrustCenterService {
-  
+  private getNdaSigningSecret(): string {
+    const configured =
+      process.env.DATA_INTEGRITY_SECRET ||
+      process.env.AUDIT_LOG_SECRET ||
+      process.env.ENCRYPTION_KEY;
+    if (configured && configured.length >= 16) {
+      return configured;
+    }
+    return "CyberDocGenTrustCenterNDASecret-DevFallback";
+  }
+
   /**
-   * List all security documents available in the trust center
+   * Best-effort cleanup of expired per-request watermarked PDF temp files (CRM-04).
+   */
+  private async pruneStaleTempPdfs(): Promise<void> {
+    try {
+      const entries = await fs.promises.readdir(EPHEMERAL_PDF_DIR);
+      const cutoff = Date.now() - EPHEMERAL_PDF_TTL_MS;
+      await Promise.allSettled(
+        entries.map(async (entry) => {
+          const fullPath = path.join(EPHEMERAL_PDF_DIR, entry);
+          const stat = await fs.promises.stat(fullPath);
+          if (stat.mtimeMs < cutoff) {
+            await fs.promises.unlink(fullPath);
+          }
+        })
+      );
+    } catch {
+      // Directory may not exist yet; safe to ignore
+    }
+  }
+
+  /**
+   * Apply buyer-specific NDA watermark directly in memory without mutating
+   * shared `cloud_files` / `pdf_security_settings` records or shared disk paths (CRM-04, DM-H6).
+   */
+  private async watermarkPdfBuffer(sourceBuffer: Buffer, watermarkText: string): Promise<Buffer> {
+    const pdfDoc = await PDFDocument.load(sourceBuffer, { ignoreEncryption: true });
+    const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+    const pages = pdfDoc.getPages();
+
+    for (const page of pages) {
+      const { width, height } = page.getSize();
+      const fontSize = Math.max(10, Math.min(18, Math.floor(width / 42)));
+      const textWidth = font.widthOfTextAtSize(watermarkText, fontSize);
+
+      page.drawText(watermarkText, {
+        x: Math.max(24, (width - textWidth * 0.7) / 2),
+        y: height / 2,
+        size: fontSize,
+        font,
+        color: rgb(0.55, 0.55, 0.55),
+        opacity: 0.25,
+        rotate: degrees(35),
+      });
+    }
+
+    const watermarkedBytes = await pdfDoc.save({ useObjectStreams: false });
+    return Buffer.from(watermarkedBytes);
+  }
+
+  /**
+   * List all security documents available in the trust center (DM-C4 fix).
    */
   async getTrustCenterDocuments(organizationId: string) {
-    // Return all files in cloud_files that are categorized as 'Company Profile' or 'Security Program' 
-    // AND all completed policies/documents from the documents table.
-    const files = await db.select()
+    const files = await db
+      .select()
       .from(cloudFiles)
-      .where(
-        and(
-          eq(cloudFiles.organizationId, organizationId),
-          eq(cloudFiles.fileType, "pdf")
-        )
-      );
+      .where(and(eq(cloudFiles.organizationId, organizationId), eq(cloudFiles.fileType, "pdf")));
 
-    const policies = await db.select()
+    // DM-C4: Query companyProfiles by `companyProfiles.organizationId` (was erroneously `cloudFiles.organizationId`)
+    const orgProfiles = await db
+      .select({ id: companyProfiles.id })
+      .from(companyProfiles)
+      .where(eq(companyProfiles.organizationId, organizationId));
+
+    const profileIds = orgProfiles.map((p) => p.id);
+
+    const orgScopeCondition =
+      profileIds.length > 0
+        ? or(
+            eq(documents.organizationId, organizationId),
+            inArray(documents.companyProfileId, profileIds)
+          )
+        : eq(documents.organizationId, organizationId);
+
+    const policies = await db
+      .select()
       .from(documents)
       .where(
-        and(
-          eq(documents.companyProfileId, (
-            await db.query.companyProfiles.findFirst({
-              where: eq(cloudFiles.organizationId, organizationId)
-            })
-          )?.id || ""),
-          eq(documents.status, "approved")
-        )
+        and(orgScopeCondition, eq(documents.status, "approved"), isNull(documents.deletedAt))
       );
 
     return {
-      files: files.map(f => ({
+      files: files.map((f) => ({
         id: f.id,
         name: f.fileName,
         type: "file",
         size: f.fileSize,
         category: f.category,
-        updatedAt: f.updatedAt
+        updatedAt: f.updatedAt,
       })),
-      policies: policies.map(p => ({
+      policies: policies.map((p) => ({
         id: p.id,
         name: p.title,
         type: "policy",
         size: p.content.length,
         category: p.category,
-        updatedAt: p.updatedAt
-      }))
+        updatedAt: p.updatedAt,
+      })),
     };
   }
 
@@ -78,11 +151,10 @@ export class TrustCenterService {
     companyName: string;
   }): Promise<TrustCenterNda> {
     const { organizationId, fullName, email, companyName } = data;
-    
-    // Generate a secure SHA-256 HMAC-like signature hash
-    const signaturePayload = `${email}|${companyName}|${Date.now()}`;
+
+    const signaturePayload = `${organizationId}|${email.toLowerCase().trim()}|${companyName}|${Date.now()}`;
     const signatureHash = crypto
-      .createHmac("sha256", "CyberDocGenTrustCenterNDASecret")
+      .createHmac("sha256", this.getNdaSigningSecret())
       .update(signaturePayload)
       .digest("hex");
 
@@ -92,23 +164,31 @@ export class TrustCenterService {
       email,
       companyName,
       signatureHash,
-      status: "active"
+      status: "active",
     });
 
-    logger.info(`[TrustCenterService] NDA signed successfully for ${email} (${companyName})`);
+    logger.info("[TrustCenterService] NDA signed successfully", {
+      organizationId,
+      ndaId: nda.id,
+      companyName,
+    });
     return nda;
   }
 
   /**
    * Verify whether a buyer has an active, signed NDA
    */
-  async checkNdaStatus(organizationId: string, email: string): Promise<TrustCenterNda | undefined> {
+  async checkNdaStatus(
+    organizationId: string,
+    email: string
+  ): Promise<TrustCenterNda | undefined> {
     return await storage.getTrustCenterNdaByEmail(organizationId, email);
   }
 
   /**
-   * Retrieves a file, applies a custom watermarking stamp and password lock, 
-   * and logs the download transaction for continuous GRC audit trails.
+   * Retrieve a file or policy, apply buyer-specific watermarking into an ephemeral
+   * Buffer & per-request UUID temp file (CRM-04), without mutating unrelated DB rows (DM-H6),
+   * and without leaking internal file paths in error messages (EHR-06).
    */
   async secureAndDownloadFile(params: {
     organizationId: string;
@@ -116,94 +196,126 @@ export class TrustCenterService {
     targetId: string;
     targetType: "file" | "policy";
     ipAddress?: string;
-  }): Promise<{ filePath: string; fileName: string }> {
+  }): Promise<TrustCenterDownloadResult> {
     const { organizationId, ndaId, targetId, targetType, ipAddress } = params;
 
-    const nda = await storage.getTrustCenterNda(ndaId);
+    const nda = await storage.getTrustCenterNda(ndaId, organizationId);
     if (!nda || nda.organizationId !== organizationId || nda.status !== "active") {
-      throw new Error("Active NDA is required to download secure documents");
+      throw new AppError("Active NDA is required to download secure documents", 403, "NDA_REQUIRED");
     }
 
-    let fileBuffer: Buffer;
+    let sourceBuffer: Buffer;
     let fileName: string;
-    let fileIdForConfig = targetId;
+    let verifiedCloudFileId: string | null = null;
 
     if (targetType === "file") {
       const fileRecord = await db.query.cloudFiles.findFirst({
         where: and(
           eq(cloudFiles.id, targetId),
           eq(cloudFiles.organizationId, organizationId)
-        )
+        ),
       });
       if (!fileRecord) {
-        throw new Error("File not found in database catalog");
+        throw new AppError("Requested document file was not found", 404, "FILE_NOT_FOUND");
       }
-      
-      fileName = fileRecord.fileName;
 
-      // Attempt to load the buffer
+      fileName = fileRecord.fileName;
+      verifiedCloudFileId = fileRecord.id;
+
       const storageRes = await objectStorageService.downloadFileAsBytes(fileRecord.filePath);
       if (storageRes.success && storageRes.data) {
-        fileBuffer = Buffer.isBuffer(storageRes.data) ? storageRes.data : Buffer.from(storageRes.data);
+        sourceBuffer = Buffer.isBuffer(storageRes.data)
+          ? storageRes.data
+          : Buffer.from(storageRes.data);
       } else {
-        const localPath = path.resolve(process.cwd(), fileRecord.filePath);
-        if (fs.existsSync(localPath)) {
-          fileBuffer = await fs.promises.readFile(localPath);
-        } else {
-          // Check standard uploads folders
-          const uploadsPath = path.resolve(process.cwd(), "uploads", path.basename(fileRecord.filePath));
-          if (fs.existsSync(uploadsPath)) {
-            fileBuffer = await fs.promises.readFile(uploadsPath);
-          } else {
-            throw new Error(`Source PDF file not found locally or in cloud storage at ${fileRecord.filePath}`);
+        // Confine fallback read strictly to the uploads directory (never arbitrary cwd paths)
+        const uploadsRoot = path.resolve(process.cwd(), "uploads");
+        const safeCandidate = path.resolve(uploadsRoot, path.basename(fileRecord.filePath));
+        const rel = path.relative(uploadsRoot, safeCandidate);
+        const isInsideUploads =
+          !rel.startsWith("..") && !path.isAbsolute(rel);
+
+        if (isInsideUploads) {
+          try {
+            sourceBuffer = await fs.promises.readFile(safeCandidate);
+          } catch {
+            // EHR-06: Never leak `fileRecord.filePath` in client-facing error messages
+            logger.error("[TrustCenterService] Source file missing in storage and uploads", {
+              organizationId,
+              fileId: fileRecord.id,
+            });
+            throw new AppError(
+              "Requested security document is temporarily unavailable",
+              404,
+              "FILE_UNAVAILABLE"
+            );
           }
+        } else {
+          logger.error("[TrustCenterService] Source file unavailable in storage", {
+            organizationId,
+            fileId: fileRecord.id,
+          });
+          throw new AppError(
+            "Requested security document is temporarily unavailable",
+            404,
+            "FILE_UNAVAILABLE"
+          );
         }
       }
     } else {
       const policyRecord = await db.query.documents.findFirst({
-        where: eq(documents.id, targetId)
+        where: eq(documents.id, targetId),
       });
       if (!policyRecord) {
-        throw new Error("Policy document not found");
+        throw new AppError("Policy document not found", 404, "DOCUMENT_NOT_FOUND");
       }
 
-      fileName = `${policyRecord.title.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.pdf`;
+      // Verify tenant ownership for policy download
+      let policyOrgId = policyRecord.organizationId ?? null;
+      if (!policyOrgId && policyRecord.companyProfileId) {
+        const profile = await db.query.companyProfiles.findFirst({
+          where: eq(companyProfiles.id, policyRecord.companyProfileId),
+        });
+        policyOrgId = profile?.organizationId ?? null;
+      }
+      if (policyOrgId && policyOrgId !== organizationId) {
+        throw new AppError("Policy document not found", 404, "DOCUMENT_NOT_FOUND");
+      }
 
-      // Dynamically generate a clean PDF from the policy document
+      const safeTitle = policyRecord.title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+      fileName = `${safeTitle || "policy"}.pdf`;
+
       const pdfDoc = await PDFDocument.create();
       let page = pdfDoc.addPage();
       const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
       const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-      
+
       const { width, height } = page.getSize();
-      
-      // Draw Title
+
       page.drawText(policyRecord.title, {
         x: 50,
         y: height - 50,
         size: 20,
-        font: boldFont
+        font: boldFont,
       });
 
       page.drawText(`Framework: ${policyRecord.framework} | Category: ${policyRecord.category}`, {
         x: 50,
         y: height - 75,
         size: 10,
-        font
+        font,
       });
 
-      // Split policy body into simple readable lines
-      const textLines = policyRecord.content.split("\n").flatMap(line => {
-        // Simple word wrap
+      const textLines = policyRecord.content.split("\n").flatMap((line) => {
         const words = line.split(" ");
         const linesArr: string[] = [];
         let curLine = "";
         for (const w of words) {
-          if (font.widthOfTextAtSize(curLine + " " + w, 10) > width - 100) {
+          if (font.widthOfTextAtSize(`${curLine} ${w}`, 10) > width - 100) {
             linesArr.push(curLine.trim());
             curLine = w;
           } else {
-            curLine += " " + w;
+            curLine += curLine ? ` ${w}` : w;
           }
         }
         if (curLine) linesArr.push(curLine.trim());
@@ -220,56 +332,65 @@ export class TrustCenterService {
           x: 50,
           y: currentY,
           size: 10,
-          font
+          font,
         });
         currentY -= 15;
       }
 
-      fileBuffer = Buffer.from(await pdfDoc.save());
+      sourceBuffer = Buffer.from(await pdfDoc.save());
+    }
 
-      // Create a dummy/temp file record to satisfy pdfSecurityService if needed
-      // Or we can query an existing placeholder file or pass targetId
-      const existingFile = await db.query.cloudFiles.findFirst({
-        where: eq(cloudFiles.organizationId, organizationId)
+    // Stamp buyer-specific watermark into an isolated ephemeral buffer (CRM-04)
+    const watermarkText = `RESTRICTED - FOR ${nda.companyName.toUpperCase()} ONLY - ${nda.fullName.toUpperCase()} (${nda.email})`;
+    const watermarkedBuffer = await this.watermarkPdfBuffer(sourceBuffer, watermarkText);
+
+    // Write to per-request UUID temp file for safe concurrent streaming (no shared filename overwrite)
+    await fs.promises.mkdir(EPHEMERAL_PDF_DIR, { recursive: true });
+    const ephemeralPath = path.join(EPHEMERAL_PDF_DIR, `${crypto.randomUUID()}.pdf`);
+    await fs.promises.writeFile(ephemeralPath, watermarkedBuffer);
+
+    // Best-effort prune old ephemeral files in background
+    this.pruneStaleTempPdfs().catch(() => {});
+
+    // Record download transaction cleanly without mutating or borrowing unrelated `cloud_files` rows (DM-H6)
+    if (verifiedCloudFileId) {
+      await storage.createTrustCenterDownload({
+        ndaId: nda.id,
+        fileId: verifiedCloudFileId,
+        ipAddress: ipAddress || "unknown",
       });
-      fileIdForConfig = existingFile?.id || targetId;
+    } else {
+      await auditService.logAuditEvent({
+        organizationId,
+        action: "download",
+        resourceType: "trust_center_policy",
+        resourceId: targetId,
+        ipAddress: ipAddress || "unknown",
+        riskLevel: RiskLevel.LOW,
+        additionalContext: {
+          ndaId: nda.id,
+          companyName: nda.companyName,
+          fileName,
+        },
+      });
     }
 
-    // Apply watermarking security rules dynamically
-    const secureConfig: PDFSecurityConfig = {
-      fileId: fileIdForConfig,
+    logger.info("[TrustCenterService] Watermarked PDF prepared for download", {
       organizationId,
-      createdBy: nda.fullName,
-      userPassword: "CyberDocGenSecurePassword2026", // Protect with standard user password
-      encryptionLevel: "AES256",
-      keyLength: 256,
-      allowPrinting: true,
-      allowCopying: false,
-      allowModifying: false,
-      watermark: {
-        enabled: true,
-        text: `RESTRICTED - FOR ${nda.companyName.toUpperCase()} ONLY - DOWNLOADED BY ${nda.fullName.toUpperCase()} (${nda.email})`,
-        opacity: 0.25,
-        position: "center"
-      }
-    };
-
-    const secureResult = await pdfSecurityService.securePDF(fileBuffer, secureConfig);
-    if (!secureResult.success || !secureResult.securedFileUrl) {
-      throw new Error("Failed to apply watermarking and encryption safeguards to PDF");
-    }
-
-    // Log download transaction
-    await storage.createTrustCenterDownload({
       ndaId: nda.id,
-      fileId: fileIdForConfig,
-      ipAddress: ipAddress || "unknown"
+      targetType,
+      targetId,
     });
 
-    logger.info(`[TrustCenterService] Secured PDF downloaded successfully for NDA=${nda.id}`);
+    const cleanup = async () => {
+      await fs.promises.unlink(ephemeralPath).catch(() => {});
+    };
+
     return {
-      filePath: secureResult.securedFileUrl,
-      fileName
+      filePath: ephemeralPath,
+      fileName,
+      buffer: watermarkedBuffer,
+      cleanup,
     };
   }
 }

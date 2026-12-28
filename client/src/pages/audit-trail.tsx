@@ -6,18 +6,20 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-
-import { 
-  Eye, 
-  Download, 
-  Edit3, 
-  Trash2, 
-  Plus, 
-  Search, 
+import { ErrorCard } from "@/components/ui/loading-error-states";
+import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import {
+  Eye,
+  Download,
+  Edit3,
+  Trash2,
+  Plus,
+  Search,
   Filter,
   History,
   User,
-
   Activity,
   AlertCircle,
   CheckCircle,
@@ -25,11 +27,9 @@ import {
   Building,
   Settings,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
 } from "lucide-react";
-import type { AuditTrail as AuditTrailType } from "@shared/schema";
-
-
+import type { AuditTrail as AuditTrailType } from "@shared/types/schema";
 
 interface AuditResponse {
   data: AuditTrailType[];
@@ -64,15 +64,27 @@ export default function AuditTrail() {
   if (selectedAction !== 'all') queryParams.append('action', selectedAction);
   if (searchQuery) queryParams.append('search', searchQuery);
 
-  const { data: auditResponse, isLoading } = useQuery({
+  const {
+    data: auditResponse,
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery<AuditResponse>({
     queryKey: ["/api/audit-trail", currentPage, selectedEntityType, selectedAction, searchQuery],
-    queryFn: () => fetch(`/api/audit-trail?${queryParams}`).then(res => res.json()).then(json => (json.success && json.data) ? json.data : json) as Promise<AuditResponse>,
+    queryFn: async () => {
+      const json = await apiRequest(`/api/audit-trail?${queryParams.toString()}`, "GET");
+      return (json?.success && json?.data) ? json.data : json;
+    },
   });
 
   // Fetch audit statistics
   const { data: auditStats } = useQuery<AuditStats>({
     queryKey: ["/api/audit-trail/stats"],
-    queryFn: () => fetch('/api/audit-trail/stats').then(res => res.json()).then(json => (json.success && json.data) ? json.data : json),
+    queryFn: async () => {
+      const json = await apiRequest('/api/audit-trail/stats', "GET");
+      return (json?.success && json?.data) ? json.data : json;
+    },
   });
 
   const auditTrail = auditResponse?.data || [];
@@ -81,36 +93,36 @@ export default function AuditTrail() {
   const getActionIcon = (action: string) => {
     switch (action) {
       case "create":
-        return <Plus className="h-4 w-4 text-green-600" />;
+        return <Plus className="h-4 w-4 text-green-600" aria-hidden="true" />;
       case "update":
-        return <Edit3 className="h-4 w-4 text-blue-600" />;
+        return <Edit3 className="h-4 w-4 text-blue-600" aria-hidden="true" />;
       case "delete":
-        return <Trash2 className="h-4 w-4 text-red-600" />;
+        return <Trash2 className="h-4 w-4 text-red-600" aria-hidden="true" />;
       case "view":
-        return <Eye className="h-4 w-4 text-gray-600" />;
+        return <Eye className="h-4 w-4 text-gray-600" aria-hidden="true" />;
       case "download":
-        return <Download className="h-4 w-4 text-purple-600" />;
+        return <Download className="h-4 w-4 text-purple-600" aria-hidden="true" />;
       case "approve":
-        return <CheckCircle className="h-4 w-4 text-green-600" />;
+        return <CheckCircle className="h-4 w-4 text-green-600" aria-hidden="true" />;
       case "reject":
-        return <AlertCircle className="h-4 w-4 text-red-600" />;
+        return <AlertCircle className="h-4 w-4 text-red-600" aria-hidden="true" />;
       default:
-        return <Activity className="h-4 w-4 text-gray-600" />;
+        return <Activity className="h-4 w-4 text-gray-600" aria-hidden="true" />;
     }
   };
 
   const getEntityIcon = (entityType: string) => {
     switch (entityType) {
       case "document":
-        return <FileText className="h-4 w-4 text-blue-600" />;
+        return <FileText className="h-4 w-4 text-blue-600" aria-hidden="true" />;
       case "company_profile":
-        return <Building className="h-4 w-4 text-purple-600" />;
+        return <Building className="h-4 w-4 text-purple-600" aria-hidden="true" />;
       case "user":
-        return <User className="h-4 w-4 text-green-600" />;
+        return <User className="h-4 w-4 text-green-600" aria-hidden="true" />;
       case "organization":
-        return <Settings className="h-4 w-4 text-orange-600" />;
+        return <Settings className="h-4 w-4 text-orange-600" aria-hidden="true" />;
       default:
-        return <Activity className="h-4 w-4 text-gray-600" />;
+        return <Activity className="h-4 w-4 text-gray-600" aria-hidden="true" />;
     }
   };
 
@@ -127,22 +139,37 @@ export default function AuditTrail() {
     }
   };
 
-  const formatTimestamp = (timestamp: string | Date) => {
-    const date = new Date(timestamp);
-    return date.toLocaleDateString() + " " + date.toLocaleTimeString();
+  const formatTimestamp = (timestamp: string | Date | null | undefined) => {
+    return formatLocalDateTime(timestamp, { fallback: "N/A" });
   };
 
   if (isLoading) {
     return (
-      <div className="p-6">
+      <div className="p-6" role="status" aria-live="polite" aria-busy="true">
         <div className="flex items-center gap-3 mb-6">
-          <History className="h-6 w-6" />
+          <History className="h-6 w-6" aria-hidden="true" />
           <h1 className="text-2xl font-bold">Audit Trail</h1>
         </div>
         <div className="text-center py-12">
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
-          <p className="text-gray-600 mt-4">Loading audit trail...</p>
+          <p className="text-gray-600 dark:text-gray-400 mt-4">Loading audit trail...</p>
         </div>
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="p-6 space-y-6">
+        <div className="flex items-center gap-3">
+          <History className="h-6 w-6" aria-hidden="true" />
+          <h1 className="text-2xl font-bold">Audit Trail</h1>
+        </div>
+        <ErrorCard
+          title="Failed to load audit trail"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch audit trail entries.")}
+          onRetry={() => refetch()}
+        />
       </div>
     );
   }
@@ -151,7 +178,7 @@ export default function AuditTrail() {
     <div className="p-3 sm:p-6 space-y-4 sm:space-y-6">
       {/* Header */}
       <div className="flex items-center gap-3">
-        <History className="h-5 w-5 sm:h-6 sm:w-6 flex-shrink-0" />
+        <History className="h-5 w-5 sm:h-6 sm:w-6 flex-shrink-0" aria-hidden="true" />
         <div>
           <h1 className="text-xl sm:text-2xl font-bold">Audit Trail</h1>
           <p className="text-sm sm:text-base text-gray-600 dark:text-gray-400">Track all system activities and user actions</p>
@@ -205,22 +232,23 @@ export default function AuditTrail() {
       <Card>
         <CardHeader>
           <CardTitle className="text-lg flex items-center gap-2">
-            <Filter className="h-5 w-5" />
+            <Filter className="h-5 w-5" aria-hidden="true" />
             Filters & Search
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4 p-4 sm:p-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <div className="relative sm:col-span-2 lg:col-span-1">
-              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
+              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" aria-hidden="true" />
               <Input
                 placeholder="Search actions, users..."
+                aria-label="Search audit trail"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="pl-9"
               />
             </div>
-            
+
             <Select value={selectedEntityType} onValueChange={setSelectedEntityType}>
               <SelectTrigger>
                 <SelectValue placeholder="Entity Type" />
@@ -270,7 +298,7 @@ export default function AuditTrail() {
         <CardHeader>
           <CardTitle className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Activity className="h-5 w-5" />
+              <Activity className="h-5 w-5" aria-hidden="true" />
               Audit Trail
             </div>
             {pagination && (
@@ -284,15 +312,15 @@ export default function AuditTrail() {
           <div className="space-y-4">
             {auditTrail.length === 0 ? (
               <div className="text-center py-12">
-                <History className="mx-auto h-12 w-12 text-gray-400" />
-                <h3 className="mt-2 text-sm font-medium text-gray-900">No audit entries found</h3>
+                <History className="mx-auto h-12 w-12 text-gray-400" aria-hidden="true" />
+                <h3 className="mt-2 text-sm font-medium text-gray-900 dark:text-gray-100">No audit entries found</h3>
                 <p className="mt-1 text-sm text-gray-500">
                   No audit trail entries match your current filters.
                 </p>
               </div>
             ) : (
               auditTrail.map((entry) => (
-                <div key={entry.id} className="border rounded-lg p-4 hover:bg-gray-50 transition-colors">
+                <div key={entry.id} className="border rounded-lg p-4 hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors">
                   <div className="flex items-start justify-between">
                     <div className="flex items-start space-x-3">
                       <div className="flex-shrink-0 pt-1">
@@ -308,28 +336,28 @@ export default function AuditTrail() {
                             {entry.entityType}
                           </Badge>
                           <span className="text-sm text-gray-500">
-                            {formatTimestamp(entry.timestamp!)}
+                            {formatTimestamp(entry.timestamp)}
                           </span>
                         </div>
-                        
+
                         <div className="space-y-1">
-                          <p className="text-sm font-medium text-gray-900">
-                            <User className="h-4 w-4 inline mr-1" />
+                          <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                            <User className="h-4 w-4 inline mr-1" aria-hidden="true" />
                             {entry.userName || entry.userEmail}
                           </p>
-                          
+
                           {entry.metadata && typeof entry.metadata === 'object' && Object.keys(entry.metadata as Record<string, unknown>).length > 0 ? (
-                            <div className="text-sm text-gray-600">
+                            <div className="text-sm text-gray-600 dark:text-gray-400">
                               <strong>Details:</strong> {JSON.stringify(entry.metadata)}
                             </div>
                           ) : null}
-                          
+
                           {(entry.oldValues || entry.newValues) ? (
                             <details className="text-sm">
                               <summary className="cursor-pointer text-blue-600 hover:text-blue-800">
                                 View Changes
                               </summary>
-                              <div className="mt-2 p-2 bg-gray-100 rounded text-xs">
+                              <div className="mt-2 p-2 bg-gray-100 dark:bg-gray-800 rounded text-xs">
                                 {entry.oldValues ? (
                                   <div className="mb-2">
                                     <strong>Before:</strong>
@@ -348,7 +376,7 @@ export default function AuditTrail() {
                         </div>
                       </div>
                     </div>
-                    
+
                     <div className="text-right text-xs text-gray-500">
                       <div>IP: {entry.ipAddress}</div>
                       {entry.sessionId && (
@@ -370,14 +398,14 @@ export default function AuditTrail() {
                 onClick={() => setCurrentPage(Math.max(1, currentPage - 1))}
                 disabled={currentPage <= 1}
               >
-                <ChevronLeft className="h-4 w-4" />
+                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                 Previous
               </Button>
-              
+
               <span className="text-sm text-gray-600">
                 Page {currentPage} of {pagination.pages}
               </span>
-              
+
               <Button
                 variant="outline"
                 size="sm"
@@ -385,7 +413,7 @@ export default function AuditTrail() {
                 disabled={currentPage >= pagination.pages}
               >
                 Next
-                <ChevronRight className="h-4 w-4" />
+                <ChevronRight className="h-4 w-4" aria-hidden="true" />
               </Button>
             </div>
           )}

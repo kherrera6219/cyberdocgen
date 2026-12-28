@@ -1,39 +1,19 @@
 /**
- * Key Rotation Service - Phase 4
- * Implements automated key rotation with comprehensive audit logging
+ * Key Rotation Service
+ * Implements persisted cryptographic key rotation lifecycle & history tracking
+ * backed by the canonical `key_rotation_history` table in `@shared/schema`,
+ * with an explicit KMS integration hook for external HSM/KMS key material storage.
  */
 
+import crypto from "crypto";
+import { and, desc, eq } from "drizzle-orm";
+import { keyRotationHistory, type KeyRotationHistory } from "@shared/schema";
 import { db } from "../db";
 import { logger } from "../utils/logger";
 import { auditService, AuditAction, RiskLevel } from "./auditService";
-import crypto from "crypto";
-import { pgTable, varchar, timestamp, text, jsonb, index } from "drizzle-orm/pg-core";
-import { sql } from "drizzle-orm";
 
-// Key Rotation History Table (would be added to schema.ts)
-export const keyRotationHistory = pgTable("key_rotation_history", {
-  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  keyName: varchar("key_name").notNull(),
-  keyType: varchar("key_type").notNull(), // encryption, signing, api, session
-  previousKeyId: varchar("previous_key_id"),
-  newKeyId: varchar("new_key_id").notNull(),
-  rotationReason: varchar("rotation_reason").notNull(), // scheduled, compromised, manual, policy
-  rotatedBy: varchar("rotated_by"), // User ID if manual
-  keyMetadata: jsonb("key_metadata").$type<{
-    algorithm?: string;
-    keySize?: number;
-    expiresAt?: string;
-    purpose?: string;
-  }>(),
-  status: varchar("status", { enum: ["pending", "active", "revoked", "expired"] }).notNull().default("pending"),
-  rotatedAt: timestamp("rotated_at").defaultNow().notNull(),
-  activatedAt: timestamp("activated_at"),
-  revokedAt: timestamp("revoked_at"),
-}, (table) => [
-  index("idx_key_rotation_name").on(table.keyName),
-  index("idx_key_rotation_status").on(table.status),
-  index("idx_key_rotation_date").on(table.rotatedAt),
-]);
+// Re-export canonical schema table for backward compatibility
+export { keyRotationHistory };
 
 export interface KeyRotationPolicy {
   keyName: string;
@@ -59,10 +39,24 @@ export interface RotationResult {
   previousKeyId?: string;
   rotatedAt: Date;
   reason: string;
+  kmsBacked?: boolean;
   error?: string;
 }
 
+/**
+ * Extension point for enterprise Key Management Services
+ * (AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault).
+ */
+export interface IKmsKeyStore {
+  readonly providerName: string;
+  storeSymmetricKey(keyId: string, keyMaterialHex: string, keyType: string): Promise<void>;
+  storeAsymmetricKeyPair(keyId: string, publicKeyPem: string, privateKeyPem: string, keyType: string): Promise<void>;
+  revokeKey(keyId: string, reason: string): Promise<void>;
+}
+
 export class KeyRotationService {
+  private kmsProvider: IKmsKeyStore | null = null;
+
   private readonly DEFAULT_ROTATION_POLICIES: Record<string, KeyRotationPolicy> = {
     encryption_key: {
       keyName: "encryption_key",
@@ -95,7 +89,25 @@ export class KeyRotationService {
   };
 
   /**
-   * Rotate encryption key
+   * Registers an external KMS/HSM provider for key material custody.
+   */
+  registerKmsProvider(provider: IKmsKeyStore): void {
+    this.kmsProvider = provider;
+    logger.info("Registered KMS key store provider for key rotation", {
+      provider: provider.providerName,
+    });
+  }
+
+  private hasDbSupport(): boolean {
+    return (
+      typeof (db as any)?.insert === "function" &&
+      typeof (db as any)?.select === "function" &&
+      typeof (db as any)?.update === "function"
+    );
+  }
+
+  /**
+   * Rotate encryption key (AES-256-GCM)
    */
   async rotateEncryptionKey(
     reason: "scheduled" | "compromised" | "manual" | "policy",
@@ -104,29 +116,13 @@ export class KeyRotationService {
     try {
       logger.info("Starting encryption key rotation", { reason, rotatedBy });
 
-      const previousKeyId = this.getCurrentEncryptionKeyId();
+      const lastRecord = await this.getLastRotation("encryption_key");
+      const previousKeyId = lastRecord?.newKeyId || this.getCurrentEncryptionKeyId();
       const newKey = this.generateEncryptionKey();
       const newKeyId = this.generateKeyId();
 
-      // Store new key securely (in production, use KMS)
-      await this.storeKey(newKeyId, newKey, "encryption");
+      const kmsBacked = await this.storeKey(newKeyId, newKey, "encryption");
 
-      // Log rotation in audit trail
-      await auditService.logAuditEvent({
-        action: AuditAction.UPDATE,
-        resourceType: "encryption_key",
-        resourceId: newKeyId,
-        ipAddress: "system",
-        riskLevel: RiskLevel.HIGH,
-        additionalContext: {
-          previousKeyId,
-          newKeyId,
-          reason,
-          rotatedBy: rotatedBy || "system",
-        },
-      });
-
-      // Record rotation in history
       await this.recordRotation({
         keyName: "encryption_key",
         keyType: "encryption",
@@ -134,16 +130,37 @@ export class KeyRotationService {
         newKeyId,
         rotationReason: reason,
         rotatedBy,
+        status: kmsBacked ? "active" : "pending",
         keyMetadata: {
-          algorithm: "AES-256-CBC",
+          algorithm: "AES-256-GCM",
           keySize: 256,
           expiresAt: this.calculateExpiryDate(90).toISOString(),
+          purpose: kmsBacked
+            ? `kms:${this.kmsProvider!.providerName}`
+            : "manual_kms_activation_required",
         },
       });
 
-      logger.info("Encryption key rotated successfully", {
+      await auditService.logAuditEvent({
+        userId: rotatedBy ?? undefined,
+        action: AuditAction.UPDATE,
+        resourceType: "encryption_key",
+        resourceId: newKeyId,
+        ipAddress: "127.0.0.1",
+        riskLevel: RiskLevel.HIGH,
+        additionalContext: {
+          previousKeyId,
+          newKeyId,
+          reason,
+          rotatedBy: rotatedBy || "system",
+          kmsBacked,
+        },
+      });
+
+      logger.info("Encryption key rotation recorded", {
         newKeyId,
         previousKeyId,
+        kmsBacked,
       });
 
       return {
@@ -152,6 +169,7 @@ export class KeyRotationService {
         previousKeyId,
         rotatedAt: new Date(),
         reason,
+        kmsBacked,
       };
     } catch (error: any) {
       logger.error("Failed to rotate encryption key", {
@@ -170,7 +188,7 @@ export class KeyRotationService {
   }
 
   /**
-   * Rotate signing key for JWT tokens
+   * Rotate signing key (ECDSA P-256 / RS256)
    */
   async rotateSigningKey(
     reason: "scheduled" | "compromised" | "manual" | "policy",
@@ -179,29 +197,13 @@ export class KeyRotationService {
     try {
       logger.info("Starting signing key rotation", { reason, rotatedBy });
 
-      const previousKeyId = this.getCurrentSigningKeyId();
+      const lastRecord = await this.getLastRotation("signing_key");
+      const previousKeyId = lastRecord?.newKeyId || this.getCurrentSigningKeyId();
       const { publicKey, privateKey } = this.generateSigningKeyPair();
       const newKeyId = this.generateKeyId();
 
-      // Store new key pair securely
-      await this.storeKeyPair(newKeyId, publicKey, privateKey, "signing");
+      const kmsBacked = await this.storeKeyPair(newKeyId, publicKey, privateKey, "signing");
 
-      // Log rotation
-      await auditService.logAuditEvent({
-        action: AuditAction.UPDATE,
-        resourceType: "signing_key",
-        resourceId: newKeyId,
-        ipAddress: "system",
-        riskLevel: RiskLevel.HIGH,
-        additionalContext: {
-          previousKeyId,
-          newKeyId,
-          reason,
-          rotatedBy: rotatedBy || "system",
-        },
-      });
-
-      // Record rotation
       await this.recordRotation({
         keyName: "signing_key",
         keyType: "signing",
@@ -209,14 +211,34 @@ export class KeyRotationService {
         newKeyId,
         rotationReason: reason,
         rotatedBy,
+        status: kmsBacked ? "active" : "pending",
         keyMetadata: {
           algorithm: "RS256",
           keySize: 2048,
           expiresAt: this.calculateExpiryDate(180).toISOString(),
+          purpose: kmsBacked
+            ? `kms:${this.kmsProvider!.providerName}`
+            : "manual_kms_activation_required",
         },
       });
 
-      logger.info("Signing key rotated successfully", { newKeyId, previousKeyId });
+      await auditService.logAuditEvent({
+        userId: rotatedBy ?? undefined,
+        action: AuditAction.UPDATE,
+        resourceType: "signing_key",
+        resourceId: newKeyId,
+        ipAddress: "127.0.0.1",
+        riskLevel: RiskLevel.HIGH,
+        additionalContext: {
+          previousKeyId,
+          newKeyId,
+          reason,
+          rotatedBy: rotatedBy || "system",
+          kmsBacked,
+        },
+      });
+
+      logger.info("Signing key rotation recorded", { newKeyId, previousKeyId, kmsBacked });
 
       return {
         success: true,
@@ -224,6 +246,7 @@ export class KeyRotationService {
         previousKeyId,
         rotatedAt: new Date(),
         reason,
+        kmsBacked,
       };
     } catch (error: any) {
       logger.error("Failed to rotate signing key", {
@@ -261,7 +284,7 @@ export class KeyRotationService {
         return { isDue: true, daysUntilExpiry: 0, shouldNotify: true };
       }
 
-      const daysSinceRotation = this.calculateDaysSince(lastRotation.rotatedAt);
+      const daysSinceRotation = this.calculateDaysSince(new Date(lastRotation.rotatedAt));
       const daysUntilExpiry = policy.rotationIntervalDays - daysSinceRotation;
 
       const isDue = daysUntilExpiry <= 0;
@@ -291,14 +314,20 @@ export class KeyRotationService {
     daysUntilRotation: number;
     status: "current" | "due_soon" | "overdue";
   }>> {
-    const schedule: Array<any> = [];
+    const schedule: Array<{
+      keyName: string;
+      lastRotation?: Date;
+      nextRotation: Date;
+      daysUntilRotation: number;
+      status: "current" | "due_soon" | "overdue";
+    }> = [];
 
     for (const [keyName, policy] of Object.entries(this.DEFAULT_ROTATION_POLICIES)) {
       const rotationCheck = await this.checkRotationDue(keyName);
       const lastRotation = await this.getLastRotation(keyName);
 
       const nextRotation = lastRotation
-        ? this.calculateNextRotation(lastRotation.rotatedAt, policy.rotationIntervalDays)
+        ? this.calculateNextRotation(new Date(lastRotation.rotatedAt), policy.rotationIntervalDays)
         : new Date();
 
       let status: "current" | "due_soon" | "overdue" = "current";
@@ -310,7 +339,7 @@ export class KeyRotationService {
 
       schedule.push({
         keyName,
-        lastRotation: lastRotation?.rotatedAt,
+        lastRotation: lastRotation ? new Date(lastRotation.rotatedAt) : undefined,
         nextRotation,
         daysUntilRotation: rotationCheck.daysUntilExpiry,
         status,
@@ -382,14 +411,20 @@ export class KeyRotationService {
   }
 
   /**
-   * Get rotation history for a key
+   * Get persisted rotation history for a key from `key_rotation_history`.
    */
-  async getRotationHistory(keyName: string, limit: number = 10): Promise<any[]> {
+  async getRotationHistory(keyName: string, limit: number = 10): Promise<KeyRotationHistory[]> {
     try {
-      // In production, query the keyRotationHistory table
-      // Mock implementation
-      logger.info("Fetching rotation history", { keyName, limit });
-      return [];
+      if (!this.hasDbSupport()) {
+        return [];
+      }
+      const boundedLimit = Math.max(1, Math.min(limit, 100));
+      return await db
+        .select()
+        .from(keyRotationHistory)
+        .where(eq(keyRotationHistory.keyName, keyName))
+        .orderBy(desc(keyRotationHistory.rotatedAt))
+        .limit(boundedLimit);
     } catch (error: any) {
       logger.error("Failed to fetch rotation history", {
         error: error.message,
@@ -400,24 +435,37 @@ export class KeyRotationService {
   }
 
   /**
-   * Revoke a specific key
+   * Revoke a specific key in KMS (when registered) and persist revocation status in `key_rotation_history`.
    */
   async revokeKey(keyId: string, reason: string, revokedBy: string): Promise<boolean> {
     try {
       logger.info("Revoking key", { keyId, reason, revokedBy });
 
-      // Mark key as revoked in storage
-      // Update key rotation history
+      if (this.kmsProvider) {
+        await this.kmsProvider.revokeKey(keyId, reason);
+      }
+
+      if (this.hasDbSupport()) {
+        await db
+          .update(keyRotationHistory)
+          .set({
+            status: "revoked",
+            revokedAt: new Date(),
+          })
+          .where(eq(keyRotationHistory.newKeyId, keyId));
+      }
 
       await auditService.logAuditEvent({
+        userId: revokedBy || undefined,
         action: AuditAction.DELETE,
         resourceType: "key",
         resourceId: keyId,
-        ipAddress: "system",
+        ipAddress: "127.0.0.1",
         riskLevel: RiskLevel.CRITICAL,
         additionalContext: {
           reason,
           revokedBy,
+          kmsBacked: Boolean(this.kmsProvider),
         },
       });
 
@@ -453,19 +501,38 @@ export class KeyRotationService {
   }
 
   private getCurrentEncryptionKeyId(): string {
-    // In production, fetch from secure storage
     return process.env.ENCRYPTION_KEY_ID || "default_encryption_key";
   }
 
   private getCurrentSigningKeyId(): string {
-    // In production, fetch from secure storage
     return process.env.SIGNING_KEY_ID || "default_signing_key";
   }
 
-  private async storeKey(keyId: string, key: string, keyType: string): Promise<void> {
-    // In production, store in KMS (AWS KMS, Azure Key Vault, HashiCorp Vault)
-    logger.info("Storing key securely", { keyId, keyType });
-    // Mock implementation - DO NOT do this in production
+  /**
+   * Delegates key material storage to the registered KMS provider.
+   * When no KMS is attached, refuses to claim the key is active — records status as `pending`
+   * and logs a clear warning instead of silently discarding key material.
+   */
+  private async storeKey(keyId: string, key: string, keyType: string): Promise<boolean> {
+    if (this.kmsProvider) {
+      await this.kmsProvider.storeSymmetricKey(keyId, key, keyType);
+      logger.info("Stored rotated key material in KMS", {
+        keyId,
+        keyType,
+        provider: this.kmsProvider.providerName,
+      });
+      return true;
+    }
+
+    if (process.env.REQUIRE_KMS_FOR_KEY_ROTATION === "true") {
+      throw new Error("KMS provider is required for key rotation (REQUIRE_KMS_FOR_KEY_ROTATION=true)");
+    }
+
+    logger.warn(
+      "No KMS provider registered; key rotation recorded as 'pending' metadata only. Register an IKmsKeyStore (AWS KMS / GCP KMS / Azure Key Vault / Vault) for automated key custody.",
+      { keyId, keyType }
+    );
+    return false;
   }
 
   private async storeKeyPair(
@@ -473,10 +540,26 @@ export class KeyRotationService {
     publicKey: string,
     privateKey: string,
     keyType: string
-  ): Promise<void> {
-    // In production, store in KMS
-    logger.info("Storing key pair securely", { keyId, keyType });
-    // Mock implementation
+  ): Promise<boolean> {
+    if (this.kmsProvider) {
+      await this.kmsProvider.storeAsymmetricKeyPair(keyId, publicKey, privateKey, keyType);
+      logger.info("Stored rotated signing key pair in KMS", {
+        keyId,
+        keyType,
+        provider: this.kmsProvider.providerName,
+      });
+      return true;
+    }
+
+    if (process.env.REQUIRE_KMS_FOR_KEY_ROTATION === "true") {
+      throw new Error("KMS provider is required for key rotation (REQUIRE_KMS_FOR_KEY_ROTATION=true)");
+    }
+
+    logger.warn(
+      "No KMS provider registered; signing key rotation recorded as 'pending' metadata only. Register an IKmsKeyStore for automated key custody.",
+      { keyId, keyType }
+    );
+    return false;
   }
 
   private async recordRotation(data: {
@@ -486,19 +569,63 @@ export class KeyRotationService {
     newKeyId: string;
     rotationReason: string;
     rotatedBy?: string;
-    keyMetadata?: any;
+    status: "pending" | "active";
+    keyMetadata?: {
+      algorithm?: string;
+      keySize?: number;
+      expiresAt?: string;
+      purpose?: string;
+    };
   }): Promise<void> {
-    // In production, insert into keyRotationHistory table
-    logger.info("Recording key rotation", {
+    if (!this.hasDbSupport()) {
+      logger.info("Recorded key rotation (DB persistence unavailable in current runtime)", {
+        keyName: data.keyName,
+        newKeyId: data.newKeyId,
+        status: data.status,
+      });
+      return;
+    }
+
+    const now = new Date();
+
+    // Mark previously active key for this keyName as expired when activating a new key
+    if (data.status === "active") {
+      await db
+        .update(keyRotationHistory)
+        .set({ status: "expired" })
+        .where(
+          and(
+            eq(keyRotationHistory.keyName, data.keyName),
+            eq(keyRotationHistory.status, "active")
+          )
+        );
+    }
+
+    await db.insert(keyRotationHistory).values({
       keyName: data.keyName,
+      keyType: data.keyType,
+      previousKeyId: data.previousKeyId ?? null,
       newKeyId: data.newKeyId,
+      rotationReason: data.rotationReason,
+      rotatedBy: data.rotatedBy ?? null,
+      keyMetadata: data.keyMetadata,
+      status: data.status,
+      rotatedAt: now,
+      activatedAt: data.status === "active" ? now : null,
     });
   }
 
-  private async getLastRotation(keyName: string): Promise<any | null> {
-    // In production, query keyRotationHistory table
-    // Mock implementation
-    return null;
+  private async getLastRotation(keyName: string): Promise<KeyRotationHistory | null> {
+    if (!this.hasDbSupport()) {
+      return null;
+    }
+    const [latest] = await db
+      .select()
+      .from(keyRotationHistory)
+      .where(eq(keyRotationHistory.keyName, keyName))
+      .orderBy(desc(keyRotationHistory.rotatedAt))
+      .limit(1);
+    return latest ?? null;
   }
 
   private calculateDaysSince(date: Date): number {

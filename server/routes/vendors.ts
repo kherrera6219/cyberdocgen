@@ -1,204 +1,307 @@
-import { Router, Request, Response } from "express";
-import { storage } from "../storage";
-import { isAuthenticated } from "../replitAuth";
-import { auditService, AuditAction } from "../services/auditService";
-import { logger } from "../utils/logger";
+import { Router, Response, NextFunction } from "express";
 import { z } from "zod";
+import { storage } from "../storage";
+import { isAuthenticated, getRequiredUserId } from "../replitAuth";
+import { auditService, AuditAction, RiskLevel } from "../services/auditService";
+import { requireOrganization, type MultiTenantRequest } from "../middleware/multiTenant";
+import { idempotencyMiddleware } from "../middleware/idempotency";
+import {
+  secureHandler,
+  validateInput,
+  validateQuery,
+  NotFoundError,
+  getClientIp,
+} from "../utils/errorHandling";
+import { paginationQuerySchema, type PaginationQueryInput } from "../validation/requestSchemas";
 
 const router = Router();
 
-// ─── Validation Schemas ───────────────────────────────────────────────────────
-const createVendorSchema = z.object({
-  name: z.string().min(1).max(200),
-  serviceDescription: z.string().max(2000).optional().nullable(),
-  dataClassification: z.enum(["public", "standard", "confidential", "restricted"]).optional().default("standard"),
-  securityStatus: z.enum(["pending", "approved", "requires_review", "rejected"]).optional().default("pending"),
-  soc2Status: z.enum(["reviewed", "not_provided", "na"]).optional().default("not_provided"),
-  iso27001Status: z.enum(["reviewed", "not_provided", "na"]).optional().default("not_provided"),
-  lastAssessmentDate: z.string().datetime().optional().nullable(),
-});
+// All vendor routes require authentication and tenant context (SEC-C06)
+router.use(isAuthenticated);
+router.use(requireOrganization);
 
-const updateVendorSchema = createVendorSchema.partial();
+// ─── Strict Validation Schemas (SEC-H17 — block id/organizationId/createdBy mass assignment) ─
+const createVendorSchema = z
+  .object({
+    name: z.string().trim().min(1, "Vendor name is required").max(200),
+    serviceDescription: z.string().max(2000).optional().nullable(),
+    dataClassification: z
+      .enum(["public", "standard", "confidential", "restricted"])
+      .optional()
+      .default("standard"),
+    securityStatus: z
+      .enum(["pending", "approved", "requires_review", "rejected"])
+      .optional()
+      .default("pending"),
+    soc2Status: z.enum(["reviewed", "not_provided", "na"]).optional().default("not_provided"),
+    iso27001Status: z.enum(["reviewed", "not_provided", "na"]).optional().default("not_provided"),
+    lastAssessmentDate: z.string().datetime().optional().nullable(),
+  })
+  .strict();
 
-// ─── Helper: extract org id ───────────────────────────────────────────────────
-function getOrgId(req: Request): string | null {
-  return (req as any).organizationId || req.session?.organizationId || null;
-}
+const updateVendorSchema = createVendorSchema.partial().strict();
+
+const createVendorQuestionnaireSchema = z
+  .object({
+    status: z.enum(["draft", "dispatched", "submitted", "reviewed"]).optional().default("draft"),
+    score: z.coerce.number().int().min(0).max(100).optional().nullable(),
+    questionsJson: z.array(z.record(z.unknown())).optional().default([]),
+    sentAt: z.string().datetime().optional().nullable(),
+    receivedAt: z.string().datetime().optional().nullable(),
+    reviewedAt: z.string().datetime().optional().nullable(),
+  })
+  .strict();
+
+const updateVendorQuestionnaireSchema = createVendorQuestionnaireSchema.partial().strict();
 
 // ─── GET /api/vendors ─────────────────────────────────────────────────────────
-router.get("/", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const organizationId = getOrgId(req);
-    if (!organizationId) {
-      res.status(400).json({ message: "Organization context required" });
-      return;
-    }
-    const vendors = await storage.getVendors(organizationId);
+router.get(
+  "/",
+  validateQuery(paginationQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+    const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
+
+    const vendors = await storage.getVendors(organizationId, { limit: query.limit, page });
     res.json(vendors);
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to list vendors:", error);
-    res.status(500).json({ message: "Failed to retrieve vendors" });
-  }
-});
+  })
+);
 
 // ─── GET /api/vendors/:id ─────────────────────────────────────────────────────
-router.get("/:id", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const vendor = await storage.getVendor(req.params.id);
+router.get(
+  "/:id",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const vendor = await storage.getVendor(req.params.id, organizationId);
     if (!vendor) {
-      res.status(404).json({ message: "Vendor not found" });
-      return;
+      throw new NotFoundError("Vendor not found");
     }
     res.json(vendor);
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to get vendor:", error);
-    res.status(500).json({ message: "Failed to retrieve vendor" });
-  }
-});
+  })
+);
 
 // ─── POST /api/vendors ────────────────────────────────────────────────────────
-router.post("/", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const organizationId = getOrgId(req);
-    if (!organizationId) {
-      res.status(400).json({ message: "Organization context required" });
-      return;
-    }
+router.post(
+  "/",
+  idempotencyMiddleware(),
+  validateInput(createVendorSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const userId = getRequiredUserId(req);
+    const validated = req.body as z.infer<typeof createVendorSchema>;
 
-    const validated = createVendorSchema.parse(req.body);
-    const payload: any = { ...validated, organizationId };
-    if (validated.lastAssessmentDate) {
-      payload.lastAssessmentDate = new Date(validated.lastAssessmentDate);
-    }
+    const vendor = await storage.createVendor({
+      name: validated.name,
+      serviceDescription: validated.serviceDescription ?? null,
+      dataClassification: validated.dataClassification,
+      securityStatus: validated.securityStatus,
+      soc2Status: validated.soc2Status,
+      iso27001Status: validated.iso27001Status,
+      lastAssessmentDate: validated.lastAssessmentDate ? new Date(validated.lastAssessmentDate) : null,
+      organizationId,
+      createdBy: userId,
+    });
 
-    const vendor = await storage.createVendor(payload);
-    await auditService.auditFromRequest(req, AuditAction.CREATE, "vendor", vendor.id);
+    await auditService.logAction({
+      action: AuditAction.CREATE,
+      resourceType: "vendor",
+      resourceId: vendor.id,
+      userId,
+      organizationId,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("User-Agent"),
+      sessionId: req.sessionID,
+      riskLevel: RiskLevel.LOW,
+      newValues: {
+        name: vendor.name,
+        dataClassification: vendor.dataClassification,
+        securityStatus: vendor.securityStatus,
+      },
+    });
+
     res.status(201).json(vendor);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({ message: "Validation failed", errors: error.errors });
-      return;
-    }
-    logger.error("[VendorRoutes] Failed to create vendor:", error);
-    res.status(500).json({ message: "Failed to create vendor" });
-  }
-});
+  })
+);
 
 // ─── PATCH /api/vendors/:id ───────────────────────────────────────────────────
-router.patch("/:id", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const validated = updateVendorSchema.parse(req.body);
-    const payload: any = { ...validated };
-    if (validated.lastAssessmentDate) {
-      payload.lastAssessmentDate = new Date(validated.lastAssessmentDate);
+router.patch(
+  "/:id",
+  validateInput(updateVendorSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const userId = getRequiredUserId(req);
+    const existingVendor = await storage.getVendor(req.params.id, organizationId);
+    if (!existingVendor) {
+      throw new NotFoundError("Vendor not found");
     }
 
-    const vendor = await storage.updateVendor(req.params.id, payload);
+    const validated = req.body as z.infer<typeof updateVendorSchema>;
+    const updates: Record<string, unknown> = { ...validated };
+    if (validated.lastAssessmentDate !== undefined) {
+      updates.lastAssessmentDate = validated.lastAssessmentDate
+        ? new Date(validated.lastAssessmentDate)
+        : null;
+    }
+
+    const vendor = await storage.updateVendor(req.params.id, updates, organizationId);
     if (!vendor) {
-      res.status(404).json({ message: "Vendor not found" });
-      return;
+      throw new NotFoundError("Vendor not found");
     }
 
-    await auditService.auditFromRequest(req, AuditAction.UPDATE, "vendor", vendor.id);
+    await auditService.logAction({
+      action: AuditAction.UPDATE,
+      resourceType: "vendor",
+      resourceId: vendor.id,
+      userId,
+      organizationId,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("User-Agent"),
+      sessionId: req.sessionID,
+      riskLevel: RiskLevel.MEDIUM,
+      oldValues: {
+        name: existingVendor.name,
+        securityStatus: existingVendor.securityStatus,
+        dataClassification: existingVendor.dataClassification,
+      },
+      newValues: {
+        name: vendor.name,
+        securityStatus: vendor.securityStatus,
+        dataClassification: vendor.dataClassification,
+      },
+    });
+
     res.json(vendor);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({ message: "Validation failed", errors: error.errors });
-      return;
-    }
-    logger.error("[VendorRoutes] Failed to update vendor:", error);
-    res.status(500).json({ message: "Failed to update vendor" });
-  }
-});
+  })
+);
 
 // ─── DELETE /api/vendors/:id ──────────────────────────────────────────────────
-router.delete("/:id", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const deleted = await storage.deleteVendor(req.params.id);
-    if (!deleted) {
-      res.status(404).json({ message: "Vendor not found" });
-      return;
+router.delete(
+  "/:id",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const userId = getRequiredUserId(req);
+    const existingVendor = await storage.getVendor(req.params.id, organizationId);
+    if (!existingVendor) {
+      throw new NotFoundError("Vendor not found");
     }
-    await auditService.auditFromRequest(req, AuditAction.DELETE, "vendor", req.params.id);
+
+    const deleted = await storage.deleteVendor(req.params.id, organizationId);
+    if (!deleted) {
+      throw new NotFoundError("Vendor not found");
+    }
+
+    await auditService.logAction({
+      action: AuditAction.DELETE,
+      resourceType: "vendor",
+      resourceId: req.params.id,
+      userId,
+      organizationId,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("User-Agent"),
+      sessionId: req.sessionID,
+      riskLevel: RiskLevel.HIGH,
+      oldValues: {
+        name: existingVendor.name,
+        securityStatus: existingVendor.securityStatus,
+      },
+    });
+
     res.json({ success: true });
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to delete vendor:", error);
-    res.status(500).json({ message: "Failed to delete vendor" });
-  }
-});
+  })
+);
 
 // ─── GET /api/vendors/:id/questionnaires ──────────────────────────────────────
-router.get("/:id/questionnaires", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const questionnaires = await storage.getVendorQuestionnaires(req.params.id);
+router.get(
+  "/:id/questionnaires",
+  validateQuery(paginationQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const vendor = await storage.getVendor(req.params.id, organizationId);
+    if (!vendor) {
+      throw new NotFoundError("Vendor not found");
+    }
+
+    const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+    const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
+
+    const questionnaires = await storage.getVendorQuestionnaires(vendor.id, {
+      limit: query.limit,
+      page,
+    });
     res.json(questionnaires);
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to list questionnaires:", error);
-    res.status(500).json({ message: "Failed to retrieve vendor questionnaires" });
-  }
-});
+  })
+);
 
 // ─── POST /api/vendors/:id/questionnaires ─────────────────────────────────────
-const createQuestionnaireSchema = z.object({
-  sentAt: z.string().datetime().optional().nullable(),
-  dueAt: z.string().datetime().optional().nullable(),
-  notes: z.string().max(2000).optional().nullable(),
-  organizationId: z.string().optional(),
-});
+router.post(
+  "/:id/questionnaires",
+  idempotencyMiddleware(),
+  validateInput(createVendorQuestionnaireSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const vendor = await storage.getVendor(req.params.id, organizationId);
+    if (!vendor) {
+      throw new NotFoundError("Vendor not found");
+    }
 
-router.post("/:id/questionnaires", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const organizationId = getOrgId(req) || req.body.organizationId;
-    if (!organizationId) {
-      res.status(400).json({ message: "Organization context required" });
-      return;
-    }
-    const validated = createQuestionnaireSchema.parse(req.body);
+    const validated = req.body as z.infer<typeof createVendorQuestionnaireSchema>;
     const questionnaire = await storage.createVendorQuestionnaire({
-      vendorId: req.params.id,
+      vendorId: vendor.id,
       organizationId,
+      status: validated.status,
+      score: validated.score ?? null,
+      questionsJson: validated.questionsJson,
       sentAt: validated.sentAt ? new Date(validated.sentAt) : null,
-      dueAt: validated.dueAt ? new Date(validated.dueAt) : null,
+      receivedAt: validated.receivedAt ? new Date(validated.receivedAt) : null,
+      reviewedAt: validated.reviewedAt ? new Date(validated.reviewedAt) : null,
     });
+
     res.status(201).json(questionnaire);
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({ message: "Validation failed", errors: error.errors });
-      return;
-    }
-    logger.error("[VendorRoutes] Failed to create questionnaire:", error);
-    res.status(500).json({ message: "Failed to create vendor questionnaire" });
-  }
-});
+  })
+);
 
 // ─── PATCH /api/vendors/questionnaires/:qId ───────────────────────────────────
-router.patch("/questionnaires/:qId", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const questionnaire = await storage.updateVendorQuestionnaire(req.params.qId, req.body);
+router.patch(
+  "/questionnaires/:qId",
+  validateInput(updateVendorQuestionnaireSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const validated = req.body as z.infer<typeof updateVendorQuestionnaireSchema>;
+    const updates: Record<string, unknown> = { ...validated };
+    if (validated.sentAt !== undefined) {
+      updates.sentAt = validated.sentAt ? new Date(validated.sentAt) : null;
+    }
+    if (validated.receivedAt !== undefined) {
+      updates.receivedAt = validated.receivedAt ? new Date(validated.receivedAt) : null;
+    }
+    if (validated.reviewedAt !== undefined) {
+      updates.reviewedAt = validated.reviewedAt ? new Date(validated.reviewedAt) : null;
+    }
+
+    const questionnaire = await storage.updateVendorQuestionnaire(
+      req.params.qId,
+      updates,
+      organizationId
+    );
     if (!questionnaire) {
-      res.status(404).json({ message: "Questionnaire not found" });
-      return;
+      throw new NotFoundError("Questionnaire not found");
     }
     res.json(questionnaire);
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to update questionnaire:", error);
-    res.status(500).json({ message: "Failed to update vendor questionnaire" });
-  }
-});
+  })
+);
 
 // ─── DELETE /api/vendors/questionnaires/:qId ──────────────────────────────────
-router.delete("/questionnaires/:qId", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const deleted = await storage.deleteVendorQuestionnaire(req.params.qId);
+router.delete(
+  "/questionnaires/:qId",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const deleted = await storage.deleteVendorQuestionnaire(req.params.qId, organizationId);
     if (!deleted) {
-      res.status(404).json({ message: "Questionnaire not found" });
-      return;
+      throw new NotFoundError("Questionnaire not found");
     }
     res.json({ success: true });
-  } catch (error) {
-    logger.error("[VendorRoutes] Failed to delete questionnaire:", error);
-    res.status(500).json({ message: "Failed to delete vendor questionnaire" });
-  }
-});
+  })
+);
 
 export default router;

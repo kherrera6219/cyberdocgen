@@ -1,21 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { normalizeRuntimeConfig, resolveApiUrl, type RuntimeConfigResponse } from "@/lib/runtimeConfig";
+import {
+  fetchRuntimeConfig,
+  normalizeRuntimeConfig,
+  type RuntimeConfigResponse,
+} from "@/lib/runtimeConfig";
 
 export function useRuntimeConfig() {
   const query = useQuery<RuntimeConfigResponse>({
     queryKey: ["/api/config"],
-    queryFn: async () => {
-      const res = await fetch(resolveApiUrl("/api/config"), {
-        credentials: "include",
-      });
-
-      if (!res.ok) {
-        throw new Error("Failed to load runtime configuration");
-      }
-
-      const payload = await res.json();
-      return normalizeRuntimeConfig(payload);
-    },
+    queryFn: () => fetchRuntimeConfig(),
     staleTime: Infinity,
     retry: false,
   });

@@ -1,5 +1,12 @@
+import { db } from "../db";
 import { storage } from "../storage";
-import { type InsertDocumentVersion, type DocumentVersion } from "@shared/schema";
+import {
+  documents,
+  documentVersions,
+  type InsertDocumentVersion,
+  type DocumentVersion,
+} from "@shared/schema";
+import { eq, sql } from "drizzle-orm";
 import { logger } from "../utils/logger";
 import * as crypto from "crypto";
 
@@ -22,6 +29,14 @@ export interface VersionComparison {
   };
 }
 
+function canUseDbTransaction(): boolean {
+  try {
+    return typeof (db as any).transaction === "function";
+  } catch {
+    return false;
+  }
+}
+
 class VersionService {
   private calculateChecksum(content: string): string {
     return crypto.createHash("sha256").update(content, "utf8").digest("hex");
@@ -31,39 +46,106 @@ class VersionService {
     return Buffer.byteLength(content, "utf8");
   }
 
-  async createVersion(data: CreateVersionData): Promise<any> {
+  /**
+   * DM-C2: Atomically compute `MAX(version_number) + 1`, insert `document_versions`,
+   * and update `documents` inside a single database transaction with a row-level lock
+   * on the parent document (`FOR UPDATE`) so concurrent version creations never collide.
+   */
+  async createVersion(data: CreateVersionData): Promise<DocumentVersion> {
     try {
-      // Get current document to determine next version number
-      const document = await storage.getDocument(data.documentId);
+      const fileSize = this.calculateFileSize(data.content);
+      const checksum = this.calculateChecksum(data.content);
+      const changeType = data.changeType || "minor";
 
+      if (canUseDbTransaction()) {
+        const version = await db.transaction(async (tx) => {
+          // Lock the parent document row to serialize concurrent version number allocation
+          const lockedRows = await tx
+            .select()
+            .from(documents)
+            .where(eq(documents.id, data.documentId))
+            .for("update");
+
+          const doc = lockedRows[0];
+          if (!doc) {
+            throw new Error("Document not found");
+          }
+
+          const [maxRow] = await tx
+            .select({
+              maxVersion: sql<number>`COALESCE(MAX(${documentVersions.versionNumber}), 0)::int`,
+            })
+            .from(documentVersions)
+            .where(eq(documentVersions.documentId, data.documentId));
+
+          const nextVersionNumber = Number(maxRow?.maxVersion ?? 0) + 1;
+
+          const [inserted] = await tx
+            .insert(documentVersions)
+            .values({
+              documentId: data.documentId,
+              organizationId: doc.organizationId ?? null,
+              versionNumber: nextVersionNumber,
+              title: data.title,
+              content: data.content,
+              changes: data.changes,
+              changeType,
+              createdBy: data.createdBy,
+              fileSize,
+              checksum,
+              status: "draft",
+            })
+            .returning();
+
+          await tx
+            .update(documents)
+            .set({
+              version: nextVersionNumber,
+              content: data.content,
+              title: data.title,
+              updatedAt: new Date(),
+            })
+            .where(eq(documents.id, data.documentId));
+
+          return inserted;
+        });
+
+        logger.info("Document version created", {
+          documentId: data.documentId,
+          versionNumber: version.versionNumber,
+          createdBy: data.createdBy,
+        });
+
+        return version;
+      }
+
+      // Fallback path strictly for isolated unit tests that mock `storage` without initializing `db`.
+      const document = await storage.getDocument(data.documentId);
       if (!document) {
         throw new Error("Document not found");
       }
 
-      // Get latest version number
       const latestVersions = await storage.getDocumentVersions(data.documentId);
-
-      const nextVersionNumber = latestVersions.length > 0 
-        ? latestVersions[0].versionNumber + 1 
-        : 1;
+      const nextVersionNumber =
+        latestVersions.length > 0 ? latestVersions[0].versionNumber + 1 : 1;
 
       const versionData: InsertDocumentVersion = {
         documentId: data.documentId,
+        organizationId: document.organizationId ?? null,
         versionNumber: nextVersionNumber,
         title: data.title,
         content: data.content,
         changes: data.changes,
-        changeType: data.changeType || "minor",
+        changeType,
         createdBy: data.createdBy,
-        fileSize: this.calculateFileSize(data.content),
-        checksum: this.calculateChecksum(data.content),
+        fileSize,
+        checksum,
         status: "draft",
       };
 
       const version = await storage.createDocumentVersion(versionData);
 
-      // Update document's current version
-      await storage.updateDocument(data.documentId, { 
+      await storage.updateDocument(data.documentId, {
         version: nextVersionNumber,
         content: data.content,
         title: data.title,
@@ -85,7 +167,7 @@ class VersionService {
     }
   }
 
-  async getVersionHistory(documentId: string): Promise<any[]> {
+  async getVersionHistory(documentId: string): Promise<DocumentVersion[]> {
     try {
       return await storage.getDocumentVersions(documentId);
     } catch (error: any) {
@@ -97,7 +179,7 @@ class VersionService {
     }
   }
 
-  async getVersion(documentId: string, versionNumber: number): Promise<any | null> {
+  async getVersion(documentId: string, versionNumber: number): Promise<DocumentVersion | null> {
     try {
       const version = await storage.getDocumentVersion(documentId, versionNumber);
       return version || null;
@@ -111,15 +193,17 @@ class VersionService {
     }
   }
 
-  async restoreVersion(documentId: string, versionNumber: number, userId: string): Promise<DocumentVersion> {
+  async restoreVersion(
+    documentId: string,
+    versionNumber: number,
+    userId: string
+  ): Promise<DocumentVersion> {
     try {
-      // Get the version to restore
       const versionToRestore = await this.getVersion(documentId, versionNumber);
       if (!versionToRestore) {
         throw new Error("Version not found");
       }
 
-      // Create a new version from the restored content
       const restoredVersion = await this.createVersion({
         documentId,
         title: versionToRestore.title,
@@ -147,8 +231,8 @@ class VersionService {
   }
 
   async compareVersions(
-    documentId: string, 
-    version1: number, 
+    documentId: string,
+    version1: number,
     version2: number
   ): Promise<VersionComparison> {
     try {
@@ -161,7 +245,6 @@ class VersionService {
         throw new Error("One or both versions not found");
       }
 
-      // Simple diff implementation - in production, use a proper diff library
       const diff = this.calculateDiff(v1.content, v2.content);
 
       return {
@@ -180,20 +263,21 @@ class VersionService {
     }
   }
 
-  private calculateDiff(content1: string, content2: string): {
+  private calculateDiff(
+    content1: string,
+    content2: string
+  ): {
     added: string[];
     removed: string[];
     modified: string[];
   } {
-    // Simple line-by-line diff
-    const lines1 = content1.split('\n');
-    const lines2 = content2.split('\n');
+    const lines1 = content1.split("\n");
+    const lines2 = content2.split("\n");
 
     const added: string[] = [];
     const removed: string[] = [];
     const modified: string[] = [];
 
-    // Basic diff algorithm - in production, use a proper diff library
     const iterator1 = lines1[Symbol.iterator]();
     const iterator2 = lines2[Symbol.iterator]();
 
@@ -228,8 +312,7 @@ class VersionService {
       const calculatedChecksum = this.calculateChecksum(version.content);
       const calculatedFileSize = this.calculateFileSize(version.content);
 
-      return version.checksum === calculatedChecksum && 
-             version.fileSize === calculatedFileSize;
+      return version.checksum === calculatedChecksum && version.fileSize === calculatedFileSize;
     } catch (error: any) {
       logger.error("Failed to verify version integrity", {
         error: error.message,
@@ -242,7 +325,6 @@ class VersionService {
 
   async deleteVersion(documentId: string, versionNumber: number): Promise<void> {
     try {
-      // Don't allow deleting the current version
       const document = await storage.getDocument(documentId);
 
       if (document && document.version === versionNumber) {

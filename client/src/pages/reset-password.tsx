@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -10,13 +10,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { CheckCircle, AlertCircle, Lock, ArrowLeft } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 
 const resetPasswordSchema = z.object({
   newPassword: z.string()
     .min(12, 'Password must be at least 12 characters')
-    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/, 
+    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/,
            'Password must contain uppercase, lowercase, number, and special character'),
   confirmPassword: z.string(),
 }).refine((data) => data.newPassword === data.confirmPassword, {
@@ -57,17 +58,18 @@ export default function ResetPassword() {
         description: "Your password has been updated. You can now log in.",
       });
     },
-    onError: (error: any) => {
-      if (error.message.includes('Invalid or expired')) {
-        form.setError('root', { 
-          message: 'Invalid or expired reset token. Please request a new password reset.' 
+    onError: (error: unknown) => {
+      const friendlyMessage = getUserFriendlyErrorMessage(error, 'Password reset failed. Please try again.');
+      if (friendlyMessage.toLowerCase().includes('invalid or expired')) {
+        form.setError('root', {
+          message: 'Invalid or expired reset token. Please request a new password reset.',
         });
       } else {
-        form.setError('root', { message: error.message || 'Password reset failed' });
+        form.setError('root', { message: friendlyMessage });
       }
       toast({
         title: "Reset Failed",
-        description: error.message || 'Password reset failed',
+        description: friendlyMessage,
         variant: "destructive",
       });
     },
@@ -78,6 +80,7 @@ export default function ResetPassword() {
       form.setError('root', { message: 'Invalid reset token' });
       return;
     }
+    form.clearErrors('root');
     resetPasswordMutation.mutate(data);
   };
 
@@ -88,7 +91,7 @@ export default function ResetPassword() {
           <CardHeader className="text-center">
             <h1 className="sr-only">Password Reset Complete</h1>
             <div className="mx-auto w-16 h-16 bg-green-100 dark:bg-green-900/30 rounded-full flex items-center justify-center mb-4">
-              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" />
+              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" aria-hidden="true" />
             </div>
             <CardTitle className="text-2xl">Password Reset Complete!</CardTitle>
             <CardDescription>
@@ -98,7 +101,7 @@ export default function ResetPassword() {
           <CardContent className="space-y-6">
             <div className="bg-green-50 dark:bg-green-900/30 p-4 rounded-lg">
               <div className="flex items-center gap-2 mb-2">
-                <Lock className="h-5 w-5 text-green-600 dark:text-green-400" />
+                <Lock className="h-5 w-5 text-green-600 dark:text-green-400" aria-hidden="true" />
                 <span className="font-semibold">Password Updated</span>
               </div>
               <p className="text-sm text-gray-600 dark:text-gray-300">
@@ -113,7 +116,7 @@ export default function ResetPassword() {
               >
                 Continue to Login
               </Button>
-              
+
               <Button asChild variant="outline" className="w-full">
                 <Link href="/signup">
                   Create New Account
@@ -133,7 +136,7 @@ export default function ResetPassword() {
           <CardHeader className="text-center">
             <h1 className="sr-only">Invalid Password Reset Link</h1>
             <div className="mx-auto w-16 h-16 bg-red-100 dark:bg-red-900/30 rounded-full flex items-center justify-center mb-4">
-              <AlertCircle className="h-8 w-8 text-red-600 dark:text-red-400" />
+              <AlertCircle className="h-8 w-8 text-red-600 dark:text-red-400" aria-hidden="true" />
             </div>
             <CardTitle className="text-2xl">Invalid Reset Link</CardTitle>
             <CardDescription>
@@ -146,10 +149,10 @@ export default function ResetPassword() {
                 Request New Reset Link
               </Link>
             </Button>
-            
+
             <Button asChild variant="outline" className="w-full">
               <Link href="/login">
-                <ArrowLeft className="h-4 w-4 mr-2" />
+                <ArrowLeft className="h-4 w-4 mr-2" aria-hidden="true" />
                 Back to Login
               </Link>
             </Button>
@@ -165,7 +168,7 @@ export default function ResetPassword() {
         <CardHeader className="text-center">
           <h1 className="sr-only">Reset Your Password</h1>
           <div className="mx-auto w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
-            <Lock className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+            <Lock className="h-8 w-8 text-blue-600 dark:text-blue-400" aria-hidden="true" />
           </div>
           <CardTitle className="text-2xl">Reset Your Password</CardTitle>
           <CardDescription>
@@ -173,17 +176,21 @@ export default function ResetPassword() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4" noValidate>
             <div className="space-y-2">
               <Label htmlFor="newPassword">New Password</Label>
               <Input
                 id="newPassword"
                 type="password"
+                aria-invalid={Boolean(form.formState.errors.newPassword)}
+                aria-describedby={form.formState.errors.newPassword ? 'newPassword-error' : undefined}
                 {...form.register('newPassword')}
                 className={form.formState.errors.newPassword ? 'border-red-500' : ''}
               />
               {form.formState.errors.newPassword && (
-                <p className="text-sm text-red-600">{form.formState.errors.newPassword.message}</p>
+                <p id="newPassword-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.newPassword.message}
+                </p>
               )}
             </div>
 
@@ -192,17 +199,21 @@ export default function ResetPassword() {
               <Input
                 id="confirmPassword"
                 type="password"
+                aria-invalid={Boolean(form.formState.errors.confirmPassword)}
+                aria-describedby={form.formState.errors.confirmPassword ? 'confirmPassword-error' : undefined}
                 {...form.register('confirmPassword')}
                 className={form.formState.errors.confirmPassword ? 'border-red-500' : ''}
               />
               {form.formState.errors.confirmPassword && (
-                <p className="text-sm text-red-600">{form.formState.errors.confirmPassword.message}</p>
+                <p id="confirmPassword-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.confirmPassword.message}
+                </p>
               )}
             </div>
 
             <div className="bg-amber-50 dark:bg-amber-900/30 p-3 rounded-lg">
               <div className="flex items-start gap-2">
-                <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400 mt-0.5" />
+                <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400 mt-0.5" aria-hidden="true" />
                 <div className="text-sm">
                   <p className="font-semibold text-amber-800 dark:text-amber-300">Password Requirements:</p>
                   <ul className="text-amber-700 dark:text-amber-400 mt-1 space-y-1">
@@ -215,8 +226,8 @@ export default function ResetPassword() {
             </div>
 
             {form.formState.errors.root && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
+              <Alert variant="destructive" role="alert">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
                 <AlertDescription>{form.formState.errors.root.message}</AlertDescription>
               </Alert>
             )}
@@ -231,7 +242,7 @@ export default function ResetPassword() {
 
             <div className="text-center">
               <Link href="/login" className="text-sm text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1">
-                <ArrowLeft className="h-3 w-3" />
+                <ArrowLeft className="h-3 w-3" aria-hidden="true" />
                 Back to Login
               </Link>
             </div>

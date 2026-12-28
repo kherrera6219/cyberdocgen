@@ -1,19 +1,24 @@
-import { Router, Request, Response } from "express";
-import { isAuthenticated, getRequiredUserId } from "../replitAuth";
+import { Router, Response } from "express";
+import fs from "fs";
+import { pipeline } from "stream/promises";
+import { isAuthenticated } from "../replitAuth";
 import { trustCenterService } from "../services/trustCenterService";
-import { 
-  secureHandler, 
-  ValidationError, 
-  NotFoundError 
+import {
+  secureHandler,
+  ValidationError,
+  NotFoundError,
 } from "../utils/errorHandling";
-import { 
-  type MultiTenantRequest, 
-  requireOrganization 
+import {
+  type MultiTenantRequest,
+  requireOrganization,
 } from "../middleware/multiTenant";
 import { storage } from "../storage";
-import { logger } from "../utils/logger";
-import path from "path";
-import fs from "fs";
+
+function sanitizeDownloadFilename(rawName: string): string {
+  const base = rawName.split("/").pop()?.split("\\").pop() || "document.pdf";
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+  return cleaned.slice(0, 180) || "document.pdf";
+}
 
 export function registerTrustCenterRoutes(app: Router) {
   const router = Router();
@@ -22,104 +27,144 @@ export function registerTrustCenterRoutes(app: Router) {
    * GET /api/trust-center/documents
    * List all downloadable security documents
    */
-  router.get("/documents", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-    const organizationId = req.organizationId!;
-    const result = await trustCenterService.getTrustCenterDocuments(organizationId);
-    res.json({ success: true, data: result });
-  }));
+  router.get(
+    "/documents",
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response) => {
+      const organizationId = req.organizationId!;
+      const result = await trustCenterService.getTrustCenterDocuments(organizationId);
+      res.json({ success: true, data: result });
+    })
+  );
 
   /**
    * POST /api/trust-center/sign
    * Sign Gated NDA agreement for security document access
    */
-  router.post("/sign", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-    const organizationId = req.organizationId!;
-    const { fullName, email, companyName } = req.body;
+  router.post(
+    "/sign",
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response) => {
+      const organizationId = req.organizationId!;
+      const { fullName, email, companyName } = req.body;
 
-    if (!fullName || !email || !companyName) {
-      throw new ValidationError("Missing required field parameters: fullName, email, companyName");
-    }
+      if (!fullName || !email || !companyName) {
+        throw new ValidationError("Missing required field parameters: fullName, email, companyName");
+      }
 
-    const nda = await trustCenterService.signNda({
-      organizationId,
-      fullName,
-      email,
-      companyName
-    });
+      const nda = await trustCenterService.signNda({
+        organizationId,
+        fullName,
+        email,
+        companyName,
+      });
 
-    res.status(201).json({ success: true, data: nda });
-  }));
+      res.status(201).json({ success: true, data: nda });
+    })
+  );
 
   /**
    * POST /api/trust-center/check-nda
    * Verify if a buyer has a signed NDA
    */
-  router.post("/check-nda", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-    const organizationId = req.organizationId!;
-    const { email } = req.body;
+  router.post(
+    "/check-nda",
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response) => {
+      const organizationId = req.organizationId!;
+      const { email } = req.body;
 
-    if (!email) {
-      throw new ValidationError("Email parameter is required");
-    }
+      if (!email) {
+        throw new ValidationError("Email parameter is required");
+      }
 
-    const nda = await trustCenterService.checkNdaStatus(organizationId, email);
-    res.json({ 
-      success: true, 
-      signed: !!nda, 
-      nda: nda || null 
-    });
-  }));
+      const nda = await trustCenterService.checkNdaStatus(organizationId, email);
+      const signed = Boolean(nda);
+      res.json({
+        success: true,
+        data: {
+          signed,
+          nda: nda || null,
+        },
+        signed,
+        nda: nda || null,
+      });
+    })
+  );
 
   /**
    * GET /api/trust-center/download/:id
-   * Secure, watermark, and download security document
+   * Secure, watermark, and stream security document with deterministic cleanup (CRM-04, SEC-H09, API-04, EHR-06).
+   * Lets NotFoundError / AppError propagate cleanly into secureHandler so 404/403 status codes are preserved.
    */
-  router.get("/download/:id", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-    const organizationId = req.organizationId!;
-    const { id } = req.params;
-    const { ndaId, type = "file" } = req.query;
+  router.get(
+    "/download/:id",
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response) => {
+      const organizationId = req.organizationId!;
+      const { id } = req.params;
+      const { ndaId, type = "file" } = req.query;
 
-    if (!ndaId || typeof ndaId !== "string") {
-      throw new ValidationError("Valid signed NDA ID (ndaId) parameter is required to access restricted files");
-    }
+      if (!ndaId || typeof ndaId !== "string") {
+        throw new ValidationError(
+          "Valid signed NDA ID (ndaId) parameter is required to access restricted files"
+        );
+      }
 
-    if (type !== "file" && type !== "policy") {
-      throw new ValidationError("Invalid download document type. Allowed: 'file', 'policy'");
-    }
+      if (type !== "file" && type !== "policy") {
+        throw new ValidationError("Invalid download document type. Allowed: 'file', 'policy'");
+      }
 
-    try {
       const result = await trustCenterService.secureAndDownloadFile({
         organizationId,
         ndaId,
         targetId: id,
         targetType: type,
-        ipAddress: req.ip || "unknown"
+        ipAddress: req.ip || "unknown",
       });
 
-      if (!fs.existsSync(result.filePath)) {
-        throw new NotFoundError("Secured PDF file could not be mapped on disk");
-      }
+      try {
+        const safeFileName = sanitizeDownloadFilename(result.fileName);
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFileName}"`);
+        res.setHeader("X-Content-Type-Options", "nosniff");
 
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="${result.fileName}"`);
-      
-      const fileStream = fs.createReadStream(result.filePath);
-      fileStream.pipe(res);
-    } catch (error: any) {
-      logger.error("[TrustCenterRoutes] Secure download failed:", error);
-      res.status(500).json({ success: false, message: error.message || "Failed to download secured document" });
-    }
-  }));
+        if (result.buffer && Buffer.isBuffer(result.buffer)) {
+          res.send(result.buffer);
+          return;
+        }
+
+        if (!result.filePath || !fs.existsSync(result.filePath)) {
+          throw new NotFoundError("Secured PDF file could not be mapped on disk");
+        }
+
+        await pipeline(fs.createReadStream(result.filePath), res);
+      } finally {
+        if (typeof result.cleanup === "function") {
+          await result.cleanup().catch(() => {});
+        }
+      }
+    })
+  );
 
   /**
    * GET /api/trust-center/downloads-audit
    * Retrieve continuous downloads transaction logs for admin audits
    */
-  router.get("/downloads-audit", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-    const organizationId = req.organizationId!;
-    const auditLogs = await storage.getTrustCenterDownloadsByOrg(organizationId);
-    res.json({ success: true, data: auditLogs });
-  }));
+  router.get(
+    "/downloads-audit",
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response) => {
+      const organizationId = req.organizationId!;
+      const auditLogs = await storage.getTrustCenterDownloadsByOrg(organizationId);
+      res.json({ success: true, data: auditLogs });
+    })
+  );
 
   app.use("/api/trust-center", router);
 }

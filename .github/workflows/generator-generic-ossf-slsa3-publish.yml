@@ -18,15 +18,14 @@ jobs:
       digests: ${{ steps.hash.outputs.digests }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
-          node-version: "22"
+          node-version: "22.14.0"
           cache: "npm"
 
-      # System deps needed to compile better-sqlite3 / keytar
       - name: Install system build dependencies
         run: |
           sudo apt-get update -qq
@@ -46,15 +45,12 @@ jobs:
           tar -czvf cyberdocgen-release.tar.gz dist/
           echo "Release archive size: $(du -sh cyberdocgen-release.tar.gz)"
 
-      - name: Generate CycloneDX SBOM
+      - name: Generate CycloneDX SBOM (pinned version)
         run: |
-          npx --yes @cyclonedx/cyclonedx-npm \
+          npx --yes @cyclonedx/cyclonedx-npm@1.19.3 \
             --output-format JSON \
             --output-file sbom.cdx.json \
-            --package-lock-only 2>/dev/null || \
-          npx --yes @cyclonedx/cyclonedx-npm \
-            --output-format JSON \
-            --output-file sbom.cdx.json
+            --package-lock-only
 
       - name: Generate subject hashes for provenance
         id: hash
@@ -63,7 +59,7 @@ jobs:
           echo "digests=$(sha256sum cyberdocgen-release.tar.gz sbom.cdx.json | base64 -w0)" >> "${GITHUB_OUTPUT}"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: release-artifacts-${{ github.ref_name }}
           path: |
@@ -77,7 +73,7 @@ jobs:
       actions: read
       id-token: write
       contents: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0 # dependabot-managed
     with:
       base64-subjects: "${{ needs.build.outputs.digests }}"
       upload-assets: true

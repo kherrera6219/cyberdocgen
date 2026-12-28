@@ -1,3 +1,6 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { PDFDocument, rgb, StandardFonts, degrees } from 'pdf-lib';
 import { eq } from 'drizzle-orm';
 import { db } from '../db';
@@ -5,18 +8,16 @@ import { pdfSecuritySettings, cloudFiles } from '@shared/schema';
 import { encryptionService, DataClassification } from './encryption';
 import { auditService, AuditAction, RiskLevel } from './auditService';
 import { logger } from '../utils/logger';
-import fs from 'fs';
-import path from 'path';
 
 export interface PDFSecurityConfig {
   fileId: string;
   organizationId: string;
   createdBy: string;
-  
-  // Password protection
+
+  // Password protection (note: pdf-lib does not apply PDF stream encryption)
   userPassword?: string;
   ownerPassword?: string;
-  
+
   // Permissions
   allowPrinting?: boolean;
   allowCopying?: boolean;
@@ -25,11 +26,11 @@ export interface PDFSecurityConfig {
   allowFormFilling?: boolean;
   allowAssembly?: boolean;
   allowDegradedPrinting?: boolean;
-  
+
   // Encryption
-  encryptionLevel?: 'RC4_40' | 'RC4_128' | 'AES128' | 'AES256';
-  keyLength?: 40 | 128 | 256;
-  
+  encryptionLevel?: 'NONE_WATERMARK_ONLY' | 'RC4_40' | 'RC4_128' | 'AES128' | 'AES256';
+  keyLength?: 0 | 40 | 128 | 256;
+
   // Watermark
   watermark?: {
     enabled: boolean;
@@ -42,6 +43,7 @@ export interface PDFSecurityConfig {
 export interface PDFProcessingResult {
   success: boolean;
   securedFileUrl?: string;
+  securedBuffer?: Buffer;
   originalFileSize: number;
   securedFileSize: number;
   securityFeatures: {
@@ -52,15 +54,28 @@ export interface PDFProcessingResult {
   };
 }
 
+const EPHEMERAL_PDF_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+function sanitizeFileIdSegment(fileId: string): string {
+  return fileId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
 export class PDFSecurityService {
   private readonly UPLOAD_DIR = './uploads/secured-pdfs';
 
   constructor() {
-    this.ensureUploadDirectory();
+    this.ensureUploadDirectorySync();
   }
 
   /**
-   * Apply comprehensive security to PDF file
+   * Apply PDF watermarking and generate a per-request isolated PDF output.
+   *
+   * Security note (SEC-H12 / CMP-H07): `pdf-lib` does NOT support native PDF AES-256
+   * password encryption. This service honestly reports `encryptionLevel: 'NONE_WATERMARK_ONLY'`
+   * and `passwordProtected: false` rather than falsely claiming AES-256 encryption.
+   *
+   * Concurrency note (CRM-04): Writes to a unique per-request UUID filename (never a static
+   * `${fileId}-secured.pdf`) and returns `securedBuffer` so concurrent buyers never overwrite each other.
    */
   async securePDF(
     fileBuffer: Buffer,
@@ -76,29 +91,49 @@ export class PDFSecurityService {
       }
 
       const pdfDoc = await PDFDocument.load(fileBuffer);
+      const watermarkApplied = Boolean(config.watermark?.enabled);
 
       if (config.watermark?.enabled) {
         await this.addWatermark(pdfDoc, config.watermark);
       }
 
-      // Apply basic document metadata to reflect security posture
-      pdfDoc.setSubject('Secured by CyberDocGen');
-      pdfDoc.setKeywords(['secured', 'watermarked', 'restricted']);
+      if (config.userPassword || config.ownerPassword) {
+        logger.warn(
+          'PDF password/AES encryption requested, but pdf-lib only supports watermarking; outputting unencrypted watermarked PDF with encryptionLevel=NONE_WATERMARK_ONLY',
+          { fileId: config.fileId }
+        );
+      }
+
+      pdfDoc.setSubject(watermarkApplied ? 'Watermarked by CyberDocGen' : 'Processed by CyberDocGen');
+      pdfDoc.setKeywords(watermarkApplied ? ['watermarked', 'cyberdocgen'] : ['cyberdocgen']);
 
       const securedBytes = await pdfDoc.save({ useObjectStreams: false });
-      const securedFilePath = path.join(this.UPLOAD_DIR, `${config.fileId}-secured.pdf`);
+      const securedBuffer = Buffer.from(securedBytes);
 
-      await fs.promises.writeFile(securedFilePath, securedBytes);
+      // Unique per-request output filename prevents concurrent buyers from overwriting one another (CRM-04)
+      await this.ensureUploadDirectoryAsync();
+      const safeFileId = sanitizeFileIdSegment(config.fileId);
+      const securedFilePath = path.join(
+        this.UPLOAD_DIR,
+        `${safeFileId}-${crypto.randomUUID()}-secured.pdf`
+      );
+
+      await fs.promises.writeFile(securedFilePath, securedBuffer);
+
+      // Opportunistically purge stale ephemeral secured PDFs older than 1 hour
+      void this.cleanupStaleEphemeralFiles();
+
+      const effectiveEncryptionLevel = 'NONE_WATERMARK_ONLY';
 
       await db.update(cloudFiles)
         .set({
-          isSecurityLocked: true,
-          securityLevel: config.encryptionLevel || 'AES256',
+          isSecurityLocked: watermarkApplied,
+          securityLevel: effectiveEncryptionLevel,
           updatedAt: new Date(),
         })
         .where(eq(cloudFiles.id, config.fileId));
 
-      await this.savePDFSecuritySettings(config, securedFilePath);
+      await this.savePDFSecuritySettings(config, securedFilePath, effectiveEncryptionLevel);
 
       await auditService.logAuditEvent({
         userId: config.createdBy,
@@ -107,29 +142,32 @@ export class PDFSecurityService {
         resourceType: 'pdf_security',
         resourceId: config.fileId,
         ipAddress: '127.0.0.1',
-        riskLevel: this.hasRestrictedPermissions(config) ? RiskLevel.MEDIUM : RiskLevel.LOW,
+        riskLevel: watermarkApplied ? RiskLevel.LOW : RiskLevel.MEDIUM,
         additionalContext: {
-          encryptionLevel: config.encryptionLevel || 'AES256',
-          watermark: config.watermark?.enabled ?? false,
+          encryptionLevel: effectiveEncryptionLevel,
+          passwordProtected: false,
+          watermark: watermarkApplied,
         },
       });
 
-      logger.info('PDF security applied', {
+      logger.info('PDF watermark processing completed', {
         fileId: config.fileId,
         originalSize: fileBuffer.length,
-        securedSize: securedBytes.length,
+        securedSize: securedBuffer.length,
+        encryptionLevel: effectiveEncryptionLevel,
       });
 
       return {
         success: true,
         securedFileUrl: securedFilePath,
+        securedBuffer,
         originalFileSize: fileBuffer.length,
-        securedFileSize: securedBytes.length,
+        securedFileSize: securedBuffer.length,
         securityFeatures: {
-          passwordProtected: Boolean(config.userPassword || config.ownerPassword),
-          permissionsRestricted: this.hasRestrictedPermissions(config),
-          watermarkApplied: !!config.watermark?.enabled,
-          encryptionLevel: config.encryptionLevel || 'AES256',
+          passwordProtected: false,
+          permissionsRestricted: false,
+          watermarkApplied,
+          encryptionLevel: effectiveEncryptionLevel,
         },
       };
     } catch (error: any) {
@@ -151,8 +189,8 @@ export class PDFSecurityService {
     try {
       const pages = pdfDoc.getPages();
       const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-      
-      const watermarkColor = rgb(0.7, 0.7, 0.7); // Light gray
+
+      const watermarkColor = rgb(0.7, 0.7, 0.7);
       const fontSize = 24;
       const opacity = watermarkConfig.opacity;
 
@@ -161,7 +199,8 @@ export class PDFSecurityService {
         const textWidth = font.widthOfTextAtSize(watermarkConfig.text, fontSize);
         const textHeight = font.heightAtSize(fontSize);
 
-        let x: number, y: number;
+        let x: number;
+        let y: number;
 
         switch (watermarkConfig.position) {
           case 'top-left':
@@ -187,7 +226,6 @@ export class PDFSecurityService {
             break;
         }
 
-        // Add watermark text
         page.drawText(watermarkConfig.text, {
           x,
           y,
@@ -197,7 +235,6 @@ export class PDFSecurityService {
           opacity,
         });
 
-        // Add diagonal watermark across page for center position
         if (watermarkConfig.position === 'center') {
           page.drawText(watermarkConfig.text, {
             x: width / 2 - textWidth / 2,
@@ -213,68 +250,24 @@ export class PDFSecurityService {
 
       logger.info('Watermark applied to PDF', {
         pages: pages.length,
-        text: watermarkConfig.text,
         position: watermarkConfig.position,
         opacity: watermarkConfig.opacity,
       });
     } catch (error: any) {
       logger.error('Failed to add watermark to PDF', {
         error: error.message,
-        watermarkConfig,
       });
       throw error;
     }
   }
 
   /**
-   * Build permissions object for PDF encryption
-   */
-  private buildPermissions(config: PDFSecurityConfig) {
-    return {
-      printing: config.allowPrinting ? 'highQuality' : 'disabled',
-      copying: config.allowCopying !== false,
-      modifying: config.allowModifying !== false,
-      annotating: config.allowAnnotations !== false,
-      fillingForms: config.allowFormFilling !== false,
-      documentAssembly: config.allowAssembly !== false,
-    };
-  }
-
-  /**
-   * Get encryption algorithm based on level
-   */
-  private getEncryptionAlgorithm(level: string): string {
-    switch (level) {
-      case 'AES256':
-        return 'aes-256';
-      case 'AES128':
-        return 'aes-128';
-      case 'RC4_128':
-        return 'rc4-128';
-      case 'RC4_40':
-      default:
-        return 'rc4-40';
-    }
-  }
-
-  /**
-   * Check if permissions are restrictive
-   */
-  private hasRestrictedPermissions(config: PDFSecurityConfig): boolean {
-    return !(
-      config.allowPrinting !== false &&
-      config.allowCopying !== false &&
-      config.allowModifying !== false &&
-      config.allowAnnotations !== false
-    );
-  }
-
-  /**
-   * Save PDF security settings to database
+   * Save PDF security settings to database (honestly reflecting watermark-only posture)
    */
   private async savePDFSecuritySettings(
     config: PDFSecurityConfig,
-    securedFilePath: string
+    securedFilePath: string,
+    effectiveEncryptionLevel: string
   ): Promise<void> {
     try {
       const userPasswordEncrypted = config.userPassword
@@ -289,8 +282,8 @@ export class PDFSecurityService {
         fileId: config.fileId,
         organizationId: config.organizationId,
         createdBy: config.createdBy,
-        hasUserPassword: !!config.userPassword,
-        hasOwnerPassword: !!config.ownerPassword,
+        hasUserPassword: false,
+        hasOwnerPassword: false,
         userPasswordEncrypted,
         ownerPasswordEncrypted,
         allowPrinting: config.allowPrinting || false,
@@ -300,8 +293,8 @@ export class PDFSecurityService {
         allowFormFilling: config.allowFormFilling || false,
         allowAssembly: config.allowAssembly || false,
         allowDegradedPrinting: config.allowDegradedPrinting || false,
-        encryptionLevel: config.encryptionLevel || 'AES256',
-        keyLength: config.keyLength || 256,
+        encryptionLevel: effectiveEncryptionLevel,
+        keyLength: 0,
         hasWatermark: !!config.watermark?.enabled,
         watermarkText: config.watermark?.text,
         watermarkOpacity: config.watermark?.opacity?.toString(),
@@ -309,8 +302,8 @@ export class PDFSecurityService {
       }).onConflictDoUpdate({
         target: [pdfSecuritySettings.fileId],
         set: {
-          hasUserPassword: !!config.userPassword,
-          hasOwnerPassword: !!config.ownerPassword,
+          hasUserPassword: false,
+          hasOwnerPassword: false,
           userPasswordEncrypted,
           ownerPasswordEncrypted,
           allowPrinting: config.allowPrinting || false,
@@ -320,8 +313,8 @@ export class PDFSecurityService {
           allowFormFilling: config.allowFormFilling || false,
           allowAssembly: config.allowAssembly || false,
           allowDegradedPrinting: config.allowDegradedPrinting || false,
-          encryptionLevel: config.encryptionLevel || 'AES256',
-          keyLength: config.keyLength || 256,
+          encryptionLevel: effectiveEncryptionLevel,
+          keyLength: 0,
           hasWatermark: !!config.watermark?.enabled,
           watermarkText: config.watermark?.text,
           watermarkOpacity: config.watermark?.opacity?.toString(),
@@ -333,6 +326,7 @@ export class PDFSecurityService {
       logger.info('PDF security settings saved', {
         fileId: config.fileId,
         securedFilePath,
+        encryptionLevel: effectiveEncryptionLevel,
       });
     } catch (error: any) {
       logger.error('Failed to save PDF security settings', {
@@ -353,7 +347,7 @@ export class PDFSecurityService {
   }
 
   /**
-   * Remove PDF security settings
+   * Remove PDF security settings, delete generated disk artifacts, and reset cloudFiles.isSecurityLocked (DM-H5).
    */
   async removePDFSecurity(fileId: string, userId: string): Promise<boolean> {
     try {
@@ -362,10 +356,24 @@ export class PDFSecurityService {
         return false;
       }
 
+      // Delete any generated secured PDF files on disk for this fileId
+      await this.deleteSecuredFilesOnDisk(fileId);
+
+      // Delete settings row
       await db.delete(pdfSecuritySettings)
         .where(eq(pdfSecuritySettings.fileId, fileId));
 
-      // Audit log
+      // Reset security lock flag on cloudFiles
+      if (typeof db.update === 'function') {
+        await db.update(cloudFiles)
+          .set({
+            isSecurityLocked: false,
+            securityLevel: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(cloudFiles.id, fileId));
+      }
+
       await auditService.logAuditEvent({
         userId,
         action: AuditAction.DELETE,
@@ -379,7 +387,7 @@ export class PDFSecurityService {
         },
       });
 
-      logger.info('PDF security settings removed', { fileId, userId });
+      logger.info('PDF security settings and artifacts removed', { fileId, userId });
       return true;
     } catch (error: any) {
       logger.error('Failed to remove PDF security settings', {
@@ -391,13 +399,84 @@ export class PDFSecurityService {
     }
   }
 
-  /**
-   * Ensure upload directory exists
-   */
-  private ensureUploadDirectory(): void {
-    if (!fs.existsSync(this.UPLOAD_DIR)) {
-      fs.mkdirSync(this.UPLOAD_DIR, { recursive: true });
-      logger.info('Created secured PDF upload directory', { path: this.UPLOAD_DIR });
+  private async deleteSecuredFilesOnDisk(fileId: string): Promise<void> {
+    try {
+      if (typeof fs.promises?.readdir !== 'function' || typeof fs.promises?.unlink !== 'function') {
+        return;
+      }
+      const safeFileId = sanitizeFileIdSegment(fileId);
+      const entries = await fs.promises.readdir(this.UPLOAD_DIR);
+      const matches = entries.filter(
+        (name) =>
+          name === `${safeFileId}-secured.pdf` ||
+          (name.startsWith(`${safeFileId}-`) && name.endsWith('-secured.pdf'))
+      );
+
+      await Promise.all(
+        matches.map(async (name) => {
+          try {
+            await fs.promises.unlink(path.join(this.UPLOAD_DIR, name));
+          } catch {
+            // Ignore already-deleted files
+          }
+        })
+      );
+    } catch {
+      // Directory may not exist or fs may be mocked in unit tests
+    }
+  }
+
+  async cleanupStaleEphemeralFiles(maxAgeMs: number = EPHEMERAL_PDF_TTL_MS): Promise<number> {
+    let deleted = 0;
+    try {
+      if (
+        typeof fs.promises?.readdir !== 'function' ||
+        typeof fs.promises?.stat !== 'function' ||
+        typeof fs.promises?.unlink !== 'function'
+      ) {
+        return 0;
+      }
+      const entries = await fs.promises.readdir(this.UPLOAD_DIR);
+      const cutoff = Date.now() - maxAgeMs;
+      for (const entry of entries) {
+        if (!entry.endsWith('-secured.pdf')) continue;
+        const fullPath = path.join(this.UPLOAD_DIR, entry);
+        try {
+          const st = await fs.promises.stat(fullPath);
+          if (st.mtimeMs < cutoff) {
+            await fs.promises.unlink(fullPath);
+            deleted++;
+          }
+        } catch {
+          // Ignore races with concurrent cleanup
+        }
+      }
+    } catch {
+      // Ignore missing directory
+    }
+    return deleted;
+  }
+
+  private ensureUploadDirectorySync(): void {
+    try {
+      if (!fs.existsSync(this.UPLOAD_DIR)) {
+        fs.mkdirSync(this.UPLOAD_DIR, { recursive: true });
+        logger.info('Created secured PDF upload directory', { path: this.UPLOAD_DIR });
+      }
+    } catch {
+      // Best-effort at constructor time; retried asynchronously on save
+    }
+  }
+
+  private async ensureUploadDirectoryAsync(): Promise<void> {
+    try {
+      if (typeof fs.promises?.mkdir === 'function') {
+        await fs.promises.mkdir(this.UPLOAD_DIR, { recursive: true });
+      } else if (!fs.existsSync(this.UPLOAD_DIR)) {
+        fs.mkdirSync(this.UPLOAD_DIR, { recursive: true });
+      }
+    } catch {
+      // Ignore if directory already exists or mocked
     }
   }
 }

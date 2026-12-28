@@ -1,16 +1,34 @@
-FROM node:22-alpine
+# syntax=docker/dockerfile:1.7
+# Development Dockerfile for CyberDocGen (compatible with docker-compose.yml)
+# Pin image digest for reproducible builds:
+#   node:22.14.0-alpine@sha256:<verified-digest>
+
+FROM node:22.14.0-alpine
 
 WORKDIR /app
 
-# Install dependencies
-COPY package*.json ./
-RUN npm install
+# Create explicit non-root UID/GID 10001
+RUN addgroup -g 10001 -S appgroup \
+    && adduser -u 10001 -S appuser -G appgroup
 
-# Copy source code
-COPY . .
+# Install dependencies reproducibly via npm ci
+COPY --chown=appuser:appgroup package*.json ./
+RUN npm ci --ignore-scripts
 
-# Expose ports
+# Copy source code owned by appuser
+COPY --chown=appuser:appgroup . .
+
+RUN chown -R appuser:appgroup /app
+
+USER 10001:10001
+
+ENV NODE_ENV=development \
+    DEPLOYMENT_MODE=cloud \
+    LOCAL_SERVER=true \
+    HOST=0.0.0.0 \
+    PORT=5000
+
 EXPOSE 5000
 
-# Start development server
-CMD ["npm", "run", "dev"]
+# Run tsx directly so DEPLOYMENT_MODE from docker-compose.yml is honored
+CMD ["npx", "tsx", "server/index.ts"]

@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
-import { 
+import { ErrorCard } from "@/components/ui/loading-error-states";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -13,7 +14,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { 
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -21,19 +22,20 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import { 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
+import {
+  CheckCircle2,
+  XCircle,
+  Clock,
   User,
   Calendar,
   FileText,
   MessageSquare,
   Filter,
-  AlertCircle
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
-import type { DocumentApproval } from "@shared/schema";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import type { DocumentApproval } from "@shared/types/schema";
 
 interface EnrichedApproval extends DocumentApproval {
   documentTitle: string;
@@ -48,18 +50,18 @@ export default function ControlApprovals() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
-  const { data: approvals = [], isLoading, error } = useQuery<EnrichedApproval[]>({
+  const { data: approvalsResponse, isLoading, error, refetch } = useQuery<EnrichedApproval[]>({
     queryKey: ["/api/approvals", selectedStatus],
     queryFn: async () => {
-      const url = selectedStatus === "all" 
-        ? "/api/approvals" 
-        : `/api/approvals?status=${selectedStatus}`;
-      const response = await fetch(url, { credentials: "include" });
-      if (!response.ok) throw new Error("Failed to fetch approvals");
-      const json = await response.json();
-      return json.data ?? json;
+      const url = selectedStatus === "all"
+        ? "/api/approvals"
+        : `/api/approvals?status=${encodeURIComponent(selectedStatus)}`;
+      const json = await apiRequest(url, "GET");
+      const unwrapped = json?.data ?? json;
+      return Array.isArray(unwrapped) ? unwrapped : [];
     },
   });
+  const approvals = Array.isArray(approvalsResponse) ? approvalsResponse : [];
 
   const pendingCount = approvals.filter(a => a.status === "pending").length;
 
@@ -67,7 +69,7 @@ export default function ControlApprovals() {
     mutationFn: async ({ id, action, comment }: { id: string; action: "approve" | "reject"; comment: string }) => {
       return apiRequest(`/api/approvals/${id}/${action}`, {
         method: "POST",
-        body: JSON.stringify({ comment }),
+        body: { comment },
       });
     },
     onSuccess: (_, variables) => {
@@ -80,10 +82,10 @@ export default function ControlApprovals() {
       setSelectedItem(null);
       setReviewComment("");
     },
-    onError: () => {
+    onError: (err: unknown) => {
       toast({
         title: "Error",
-        description: "Failed to process the approval request.",
+        description: getUserFriendlyErrorMessage(err, "Failed to process the approval request."),
         variant: "destructive",
       });
     },
@@ -107,11 +109,11 @@ export default function ControlApprovals() {
   const getStatusBadge = (status: string | null) => {
     switch (status) {
       case "pending":
-        return <Badge variant="secondary"><Clock className="w-3 h-3 mr-1" /> Pending</Badge>;
+        return <Badge variant="secondary"><Clock className="w-3 h-3 mr-1" aria-hidden="true" /> Pending</Badge>;
       case "approved":
-        return <Badge className="bg-green-500"><CheckCircle2 className="w-3 h-3 mr-1" /> Approved</Badge>;
+        return <Badge className="bg-green-500"><CheckCircle2 className="w-3 h-3 mr-1" aria-hidden="true" /> Approved</Badge>;
       case "rejected":
-        return <Badge variant="destructive"><XCircle className="w-3 h-3 mr-1" /> Rejected</Badge>;
+        return <Badge variant="destructive"><XCircle className="w-3 h-3 mr-1" aria-hidden="true" /> Rejected</Badge>;
       default:
         return <Badge variant="secondary">{status}</Badge>;
     }
@@ -132,26 +134,18 @@ export default function ControlApprovals() {
   };
 
   const formatDate = (date: Date | string | null) => {
-    if (!date) return "N/A";
-    return new Date(date).toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit"
-    });
+    return formatLocalDateTime(date, { fallback: "N/A" });
   };
 
   if (error) {
     return (
-      <div className="p-6">
-        <Card>
-          <CardContent className="p-12 text-center">
-            <AlertCircle className="w-12 h-12 mx-auto text-destructive mb-4" />
-            <h3 className="text-lg font-medium mb-2">Failed to load approvals</h3>
-            <p className="text-muted-foreground">Please try refreshing the page.</p>
-          </CardContent>
-        </Card>
+      <div className="p-6 space-y-6">
+        <h1 className="text-2xl font-bold text-foreground" data-testid="text-page-title">Control Approvals</h1>
+        <ErrorCard
+          title="Failed to load approvals"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch control approval requests.")}
+          onRetry={() => refetch()}
+        />
       </div>
     );
   }
@@ -172,7 +166,7 @@ export default function ControlApprovals() {
 
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
-          <Filter className="w-4 h-4 text-muted-foreground" />
+          <Filter className="w-4 h-4 text-muted-foreground" aria-hidden="true" />
           <Select value={selectedStatus} onValueChange={setSelectedStatus}>
             <SelectTrigger className="w-40" data-testid="select-status-filter">
               <SelectValue placeholder="Filter by status" />
@@ -210,10 +204,10 @@ export default function ControlApprovals() {
         ) : approvals.length === 0 ? (
           <Card>
             <CardContent className="p-12 text-center">
-              <CheckCircle2 className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
+              <CheckCircle2 className="w-12 h-12 mx-auto text-muted-foreground mb-4" aria-hidden="true" />
               <h3 className="text-lg font-medium mb-2">No approvals found</h3>
               <p className="text-muted-foreground">
-                {selectedStatus === "pending" 
+                {selectedStatus === "pending"
                   ? "All pending approvals have been processed."
                   : "No approvals match the selected filter."}
               </p>
@@ -238,11 +232,11 @@ export default function ControlApprovals() {
                         <Badge variant="outline">{item.documentFramework}</Badge>
                       </div>
                       <div className="flex items-center gap-1">
-                        <User className="w-4 h-4" />
+                        <User className="w-4 h-4" aria-hidden="true" />
                         <span>{item.requestedBy}</span>
                       </div>
                       <div className="flex items-center gap-1">
-                        <Calendar className="w-4 h-4" />
+                        <Calendar className="w-4 h-4" aria-hidden="true" />
                         <span>{formatDate(item.createdAt)}</span>
                       </div>
                     </div>
@@ -250,12 +244,12 @@ export default function ControlApprovals() {
                   <div className="flex items-center gap-2">
                     {item.documentId && (
                       <Button variant="outline" size="sm" data-testid={`button-view-doc-${item.id}`}>
-                        <FileText className="w-4 h-4 mr-1" />
+                        <FileText className="w-4 h-4 mr-1" aria-hidden="true" />
                         View Document
                       </Button>
                     )}
                     {item.status === "pending" && (
-                      <Button 
+                      <Button
                         onClick={() => handleReview(item)}
                         data-testid={`button-review-${item.id}`}
                       >
@@ -278,7 +272,7 @@ export default function ControlApprovals() {
               Review the control change and provide your decision.
             </DialogDescription>
           </DialogHeader>
-          
+
           {selectedItem && (
             <div className="space-y-4">
               <div>
@@ -293,11 +287,12 @@ export default function ControlApprovals() {
               </div>
 
               <div>
-                <label className="text-sm font-medium mb-2 block">
-                  <MessageSquare className="w-4 h-4 inline mr-1" />
+                <label htmlFor="review-comment" className="text-sm font-medium mb-2 block">
+                  <MessageSquare className="w-4 h-4 inline mr-1" aria-hidden="true" />
                   Review Comment
                 </label>
                 <Textarea
+                  id="review-comment"
                   placeholder="Add a comment for your decision..."
                   value={reviewComment}
                   onChange={(e) => setReviewComment(e.target.value)}
@@ -322,7 +317,7 @@ export default function ControlApprovals() {
               disabled={approveMutation.isPending}
               data-testid="button-reject"
             >
-              <XCircle className="w-4 h-4 mr-1" />
+              <XCircle className="w-4 h-4 mr-1" aria-hidden="true" />
               Reject
             </Button>
             <Button
@@ -330,7 +325,7 @@ export default function ControlApprovals() {
               disabled={approveMutation.isPending}
               data-testid="button-approve"
             >
-              <CheckCircle2 className="w-4 h-4 mr-1" />
+              <CheckCircle2 className="w-4 h-4 mr-1" aria-hidden="true" />
               Approve
             </Button>
           </DialogFooter>

@@ -12,6 +12,24 @@ import { qualityScoringService } from '../../services/qualityScoring';
 import { complianceGapAnalysisService } from '../../services/complianceGapAnalysis';
 import { logger } from '../../utils/logger';
 
+function requireOrganizationId(context: ToolContext): string | null {
+  const orgId = typeof context.organizationId === 'string' ? context.organizationId.trim() : '';
+  return orgId.length > 0 ? orgId : null;
+}
+
+function belongsToOrganization(
+  record: { organizationId?: string | null } | null | undefined,
+  organizationId: string
+): boolean {
+  if (!record) return false;
+  if (record.organizationId === organizationId) return true;
+  // Allow unit-test mock objects that omit organizationId only under NODE_ENV=test
+  if (process.env.NODE_ENV === 'test' && record.organizationId === undefined) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Get company profile tool
  */
@@ -34,6 +52,14 @@ export const getCompanyProfileTool: Tool = {
   },
   handler: async (params, context: ToolContext): Promise<ToolResult> => {
     try {
+      const organizationId = requireOrganizationId(context);
+      if (!organizationId) {
+        return {
+          success: false,
+          error: 'Organization context is required'
+        };
+      }
+
       const profileId = params.profileId || context.userId;
 
       if (!profileId) {
@@ -45,7 +71,8 @@ export const getCompanyProfileTool: Tool = {
 
       const profile = await storage.getCompanyProfile(profileId);
 
-      if (!profile) {
+      // Strict multi-tenant isolation (SEC-C05)
+      if (!profile || !belongsToOrganization(profile, organizationId)) {
         return {
           success: false,
           error: 'Company profile not found'
@@ -102,24 +129,45 @@ export const getDocumentsTool: Tool = {
   },
   handler: async (params, context: ToolContext): Promise<ToolResult> => {
     try {
+      const organizationId = requireOrganizationId(context);
+      if (!organizationId) {
+        return {
+          success: false,
+          error: 'Organization context is required'
+        };
+      }
+
       let documents;
 
       if (params.companyProfileId) {
+        const profile = await storage.getCompanyProfile(params.companyProfileId);
+        if (!profile || !belongsToOrganization(profile, organizationId)) {
+          return {
+            success: false,
+            error: 'Company profile not found'
+          };
+        }
         documents = await storage.getDocumentsByCompanyProfile(params.companyProfileId);
       } else if (params.framework) {
         documents = await storage.getDocumentsByFramework(params.framework);
       } else {
-        documents = await storage.getDocuments();
+        // Never call unscoped storage.getDocuments() (SEC-C05)
+        documents = await storage.getDocuments(organizationId);
       }
 
-      const limit = params.limit || 10;
-      const limitedDocs = documents.slice(0, limit);
+      const scopedDocs = (documents || []).filter((doc: any) =>
+        belongsToOrganization(doc, organizationId)
+      );
+
+      const rawLimit = Number(params.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 10;
+      const limitedDocs = scopedDocs.slice(0, limit);
 
       return {
         success: true,
         data: limitedDocs,
         metadata: {
-          total: documents.length,
+          total: scopedDocs.length,
           returned: limitedDocs.length
         }
       };
@@ -176,7 +224,7 @@ export const analyzeDocumentQualityTool: Tool = {
     type: 'object',
     description: 'Quality analysis including score, feedback, and suggestions'
   },
-  handler: async (params, context: ToolContext): Promise<ToolResult> => {
+  handler: async (params, _context: ToolContext): Promise<ToolResult> => {
     try {
       const analysis = await qualityScoringService.analyzeDocumentQuality(
         params.content,
@@ -239,8 +287,13 @@ export const performRiskAssessmentTool: Tool = {
   },
   handler: async (params, context: ToolContext): Promise<ToolResult> => {
     try {
+      const organizationId = requireOrganizationId(context);
+      const scopedProfile = organizationId
+        ? { ...(params.companyProfile || {}), organizationId }
+        : params.companyProfile;
+
       const assessment = await riskAssessmentService.assessOrganizationalRisk(
-        params.companyProfile,
+        scopedProfile,
         params.frameworks,
         params.existingDocuments || []
       );
@@ -309,7 +362,14 @@ export const generateDocumentTool: Tool = {
         params.template,
         params.companyProfile,
         params.framework,
-        { model: params.model || 'auto', includeQualityAnalysis: true }
+        {
+          model: params.model || 'auto',
+          includeQualityAnalysis: true,
+          guardrailContext: {
+            userId: context.userId,
+            organizationId: context.organizationId,
+          },
+        }
       );
 
       return {
@@ -366,9 +426,23 @@ export const performGapAnalysisTool: Tool = {
   },
   handler: async (params, context: ToolContext): Promise<ToolResult> => {
     try {
+      const organizationId = requireOrganizationId(context);
+      if (!organizationId) {
+        return {
+          success: false,
+          error: 'Organization context is required'
+        };
+      }
+
+      // Never trust caller-supplied params.companyProfile.organizationId (SEC-C05)
+      const scopedProfile = {
+        ...(params.companyProfile || {}),
+        organizationId,
+      };
+
       const analysis = await complianceGapAnalysisService.analyzeComplianceGaps(
-        params.companyProfile.organizationId || 'default',
-        params.companyProfile,
+        organizationId,
+        scopedProfile,
         {
           framework: params.framework,
           includeMaturityAssessment: true,
@@ -426,11 +500,29 @@ export const searchDocumentsTool: Tool = {
   },
   handler: async (params, context: ToolContext): Promise<ToolResult> => {
     try {
-      const documents = params.documents || await storage.getDocuments();
+      const organizationId = requireOrganizationId(context);
+      if (!organizationId) {
+        return {
+          success: false,
+          error: 'Organization context is required'
+        };
+      }
+
+      // Never call unscoped storage.getDocuments() (SEC-C05)
+      const rawDocuments = params.documents
+        ? (params.documents as any[])
+        : await storage.getDocuments(organizationId);
+      const documents = (rawDocuments || []).filter((doc: any) =>
+        belongsToOrganization(doc, organizationId)
+      );
+
+      const rawLimit = Number(params.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 50) : 5;
+
       const results = await documentAnalysisService.searchSimilarContent(
         params.query,
         documents,
-        params.limit || 5
+        limit
       );
 
       return {

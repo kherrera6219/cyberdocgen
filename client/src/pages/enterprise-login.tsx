@@ -8,8 +8,9 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { AlertCircle, Lock, Mail, Shield, KeyRound } from 'lucide-react';
-import { apiRequest, queryClient } from '@/lib/queryClient';
+import { AlertCircle, Lock, Mail, Shield, KeyRound, Loader2 } from 'lucide-react';
+import { apiRequest, ApiError, queryClient } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/useAuth';
@@ -20,12 +21,19 @@ const loginSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
+const mfaVerificationSchema = z.object({
+  code: z.string().min(1, 'Verification code is required'),
+});
+
 type LoginForm = z.infer<typeof loginSchema>;
+type MfaVerificationForm = z.infer<typeof mfaVerificationSchema>;
 
 export default function EnterpriseLogin() {
   const [, setLocation] = useLocation();
   const [requiresMFA, setRequiresMFA] = useState(false);
-  const [userData, setUserData] = useState<any>(null);
+  const [mfaMode, setMfaMode] = useState<'totp' | 'backup'>('totp');
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [userData, setUserData] = useState<{ id?: string; email?: string } | null>(null);
   const { isAuthenticated } = useAuth();
   const { toast } = useToast();
 
@@ -43,6 +51,25 @@ export default function EnterpriseLogin() {
     },
   });
 
+  const mfaForm = useForm<MfaVerificationForm>({
+    resolver: zodResolver(mfaVerificationSchema),
+    defaultValues: {
+      code: '',
+    },
+  });
+
+  const completeLoginRedirect = async () => {
+    toast({
+      title: "Login Successful",
+      description: "Welcome back! Redirecting to your dashboard.",
+    });
+    await queryClient.refetchQueries({ queryKey: ['/api/auth/user'] });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    startTransition(() => {
+      setLocation('/dashboard');
+    });
+  };
+
   const loginMutation = useMutation({
     mutationFn: async (data: LoginForm) => {
       return await apiRequest('/api/auth/enterprise/login', 'POST', {
@@ -50,41 +77,34 @@ export default function EnterpriseLogin() {
         password: data.password,
       });
     },
-    onSuccess: async (data) => {
-      if (data.requiresMFA) {
-        setUserData(data.user);
+    onSuccess: async (rawResponse) => {
+      const payload = rawResponse?.data ?? rawResponse;
+      if (payload?.requiresMFA) {
+        setUserData(payload.user ?? null);
+        setMfaChallengeToken(payload.mfaChallengeToken ?? payload.challengeToken ?? null);
         setRequiresMFA(true);
+        mfaForm.reset({ code: '' });
         toast({
           title: "Verification Required",
           description: "Please enter your two-factor authentication code.",
         });
       } else {
-        toast({
-          title: "Login Successful",
-          description: "Welcome back! Redirecting to your dashboard.",
-        });
-        // Refetch auth data and wait for it to complete before redirecting
-        await queryClient.refetchQueries({ queryKey: ['/api/auth/user'] });
-        // Small delay to ensure React state updates are processed
-        await new Promise(resolve => setTimeout(resolve, 50));
-        // Redirect to dashboard on successful login (wrapped in startTransition to prevent Suspense errors)
-        startTransition(() => {
-          setLocation('/dashboard');
-        });
+        await completeLoginRedirect();
       }
     },
-    onError: (error: any) => {
-      const errorMessage = error.message || 'Login failed';
+    onError: (error: unknown) => {
+      const errorMessage = getUserFriendlyErrorMessage(error, 'Login failed. Please try again.');
+      const lower = errorMessage.toLowerCase();
 
-      if (errorMessage.includes('locked')) {
+      if (lower.includes('locked')) {
         form.setError('root', {
           message: 'Account is locked due to too many failed login attempts. Please try again later or reset your password.'
         });
-      } else if (errorMessage.includes('not active') || errorMessage.includes('verify your email')) {
+      } else if (lower.includes('not active') || lower.includes('verify your email')) {
         form.setError('root', {
           message: 'Please verify your email address before logging in. Check your inbox for the verification link.'
         });
-      } else if (errorMessage.includes('Invalid credentials')) {
+      } else if (lower.includes('invalid credentials')) {
         form.setError('root', {
           message: 'Invalid email/username or password. Please try again.'
         });
@@ -94,8 +114,59 @@ export default function EnterpriseLogin() {
     },
   });
 
+  const mfaVerifyMutation = useMutation({
+    mutationFn: async (data: MfaVerificationForm) => {
+      const cleanCode = sanitizeSingleLineInput(data.code).trim();
+      if (mfaMode === 'totp' && !/^\d{6}$/.test(cleanCode)) {
+        throw new Error('Please enter a valid 6-digit authenticator code.');
+      }
+
+      const enterprisePayload: Record<string, string> =
+        mfaMode === 'backup'
+          ? { backupCode: cleanCode }
+          : { token: cleanCode };
+
+      if (mfaChallengeToken) {
+        enterprisePayload.challengeToken = mfaChallengeToken;
+      }
+
+      try {
+        return await apiRequest('/api/auth/enterprise/verify-mfa-login', 'POST', enterprisePayload);
+      } catch (err: unknown) {
+        // Fallback to standard MFA TOTP verification route if enterprise MFA endpoint is not mounted
+        if (err instanceof ApiError && err.status === 404) {
+          return await apiRequest('/api/auth/mfa/verify/totp', 'POST', {
+            token: mfaMode === 'totp' ? cleanCode : '000000',
+            ...(mfaMode === 'backup' ? { backupCode: cleanCode } : {}),
+          });
+        }
+        throw err;
+      }
+    },
+    onSuccess: async () => {
+      setRequiresMFA(false);
+      setMfaChallengeToken(null);
+      await completeLoginRedirect();
+    },
+    onError: (error: unknown) => {
+      const message = getUserFriendlyErrorMessage(
+        error,
+        mfaMode === 'backup'
+          ? 'Invalid backup code. Please check the code and try again.'
+          : 'Invalid authentication code. Please try again.'
+      );
+      mfaForm.setError('root', { message });
+    },
+  });
+
   const onSubmit = (data: LoginForm) => {
+    form.clearErrors('root');
     loginMutation.mutate(data);
+  };
+
+  const onMfaSubmit = (data: MfaVerificationForm) => {
+    mfaForm.clearErrors('root');
+    mfaVerifyMutation.mutate(data);
   };
 
   if (requiresMFA) {
@@ -107,44 +178,116 @@ export default function EnterpriseLogin() {
           <CardHeader className="text-center">
             <h1 className="sr-only">Two-Factor Authentication Verification</h1>
             <div className="mx-auto w-16 h-16 bg-amber-100 dark:bg-amber-900/30 rounded-full flex items-center justify-center mb-4">
-              <KeyRound className="h-8 w-8 text-amber-600 dark:text-amber-400" />
+              <KeyRound className="h-8 w-8 text-amber-600 dark:text-amber-400" aria-hidden="true" />
             </div>
             <CardTitle className="text-2xl">Two-Factor Authentication Required</CardTitle>
             <CardDescription>
-              Please enter your authentication code to complete the login
+              {userData?.email
+                ? `Enter the verification code for ${userData.email} to complete sign in`
+                : 'Enter your authentication code to complete sign in'}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="bg-blue-50 dark:bg-blue-900/30 p-4 rounded-lg">
-              <div className="flex items-center gap-2 mb-2">
-                <Shield className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+              <div className="flex items-center gap-2 mb-1">
+                <Shield className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span className="font-semibold">Enhanced Security</span>
               </div>
               <p className="text-sm text-gray-600 dark:text-gray-300">
-                Your account is protected with two-factor authentication
+                {mfaMode === 'totp'
+                  ? 'Open your authenticator app (Google Authenticator, Microsoft Authenticator, or Authy) and enter the 6-digit code.'
+                  : 'Enter one of your single-use recovery backup codes.'}
               </p>
             </div>
 
-            <Alert>
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>
-                MFA verification component needs to be integrated here.
-                This will redirect to the MFA verification page.
-              </AlertDescription>
-            </Alert>
+            <form onSubmit={mfaForm.handleSubmit(onMfaSubmit)} className="space-y-4" noValidate>
+              <div className="space-y-2">
+                <Label htmlFor="mfa-code">
+                  {mfaMode === 'totp' ? '6-Digit Verification Code' : 'Recovery Backup Code'}
+                </Label>
+                <Input
+                  id="mfa-code"
+                  type="text"
+                  inputMode={mfaMode === 'totp' ? 'numeric' : 'text'}
+                  autoComplete="one-time-code"
+                  placeholder={mfaMode === 'totp' ? '000000' : 'XXXX-XXXX'}
+                  maxLength={mfaMode === 'totp' ? 6 : 32}
+                  aria-invalid={Boolean(mfaForm.formState.errors.code || mfaForm.formState.errors.root)}
+                  aria-describedby={
+                    mfaForm.formState.errors.code
+                      ? 'mfa-code-error'
+                      : mfaForm.formState.errors.root
+                        ? 'mfa-root-error'
+                        : undefined
+                  }
+                  data-testid="input-mfa-code"
+                  {...mfaForm.register('code', {
+                    onChange: (e) => {
+                      if (mfaMode === 'totp') {
+                        const digits = String(e.target.value).replace(/\D/g, '').slice(0, 6);
+                        mfaForm.setValue('code', digits, { shouldValidate: false });
+                      }
+                    },
+                  })}
+                  className={`text-center tracking-widest text-lg font-mono ${
+                    mfaForm.formState.errors.code ? 'border-red-500' : ''
+                  }`}
+                />
+                {mfaForm.formState.errors.code && (
+                  <p id="mfa-code-error" role="alert" className="text-sm text-red-600">
+                    {mfaForm.formState.errors.code.message}
+                  </p>
+                )}
+              </div>
 
-            <Button
-              onClick={() => setLocation('/mfa-setup')}
-              className="w-full"
-            >
-              Continue to MFA Verification
-            </Button>
+              {mfaForm.formState.errors.root && (
+                <Alert variant="destructive" role="alert" id="mfa-root-error">
+                  <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                  <AlertDescription>{mfaForm.formState.errors.root.message}</AlertDescription>
+                </Alert>
+              )}
 
-            <div className="text-center">
               <Button
+                type="submit"
+                className="w-full"
+                disabled={mfaVerifyMutation.isPending}
+                data-testid="button-verify-mfa"
+              >
+                {mfaVerifyMutation.isPending ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+                    Verifying...
+                  </>
+                ) : (
+                  'Verify & Sign In'
+                )}
+              </Button>
+            </form>
+
+            <div className="flex flex-col gap-2 text-center">
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                data-testid="button-toggle-mfa-mode"
+                onClick={() => {
+                  setMfaMode((prev) => (prev === 'totp' ? 'backup' : 'totp'));
+                  mfaForm.reset({ code: '' });
+                  mfaForm.clearErrors();
+                }}
+              >
+                {mfaMode === 'totp'
+                  ? 'Use a recovery backup code instead'
+                  : 'Use authenticator app 6-digit code'}
+              </Button>
+              <Button
+                type="button"
                 variant="outline"
                 onClick={() => {
                   setRequiresMFA(false);
+                  setMfaChallengeToken(null);
+                  setMfaMode('totp');
+                  mfaForm.reset();
                   form.reset();
                 }}
               >
@@ -165,7 +308,7 @@ export default function EnterpriseLogin() {
         <CardHeader className="text-center">
           <h1 className="sr-only">Sign In to CyberDocGen</h1>
           <div className="mx-auto w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
-            <Lock className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+            <Lock className="h-8 w-8 text-blue-600 dark:text-blue-400" aria-hidden="true" />
           </div>
           <CardTitle className="text-2xl">Sign In to CyberDocGen</CardTitle>
           <CardDescription>
@@ -173,22 +316,26 @@ export default function EnterpriseLogin() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4" noValidate>
             <div className="space-y-2">
               <Label htmlFor="identifier">Email or Username</Label>
               <div className="relative">
-                <Mail className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
+                <Mail className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" aria-hidden="true" />
                 <Input
                   id="identifier"
                   type="text"
                   placeholder="your.email@company.com or username"
+                  aria-invalid={Boolean(form.formState.errors.identifier)}
+                  aria-describedby={form.formState.errors.identifier ? 'identifier-error' : undefined}
                   {...form.register('identifier')}
                   className={`pl-10 ${form.formState.errors.identifier ? 'border-red-500' : ''}`}
                   autoComplete="username"
                 />
               </div>
               {form.formState.errors.identifier && (
-                <p className="text-sm text-red-600">{form.formState.errors.identifier.message}</p>
+                <p id="identifier-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.identifier.message}
+                </p>
               )}
             </div>
 
@@ -200,24 +347,28 @@ export default function EnterpriseLogin() {
                 </Link>
               </div>
               <div className="relative">
-                <Lock className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
+                <Lock className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" aria-hidden="true" />
                 <Input
                   id="password"
                   type="password"
                   placeholder="Enter your password"
+                  aria-invalid={Boolean(form.formState.errors.password)}
+                  aria-describedby={form.formState.errors.password ? 'password-error' : undefined}
                   {...form.register('password')}
                   className={`pl-10 ${form.formState.errors.password ? 'border-red-500' : ''}`}
                   autoComplete="current-password"
                 />
               </div>
               {form.formState.errors.password && (
-                <p className="text-sm text-red-600">{form.formState.errors.password.message}</p>
+                <p id="password-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.password.message}
+                </p>
               )}
             </div>
 
             {form.formState.errors.root && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
+              <Alert variant="destructive" role="alert">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
                 <AlertDescription>{form.formState.errors.root.message}</AlertDescription>
               </Alert>
             )}
@@ -248,7 +399,7 @@ export default function EnterpriseLogin() {
               onClick={() => window.location.href = '/api/login'}
               data-testid="button-replit-login"
             >
-              <Shield className="mr-2 h-4 w-4" />
+              <Shield className="mr-2 h-4 w-4" aria-hidden="true" />
               Sign in with Replit
             </Button>
 
@@ -259,7 +410,7 @@ export default function EnterpriseLogin() {
               onClick={() => window.location.href = '/api/auth/microsoft/login'}
               data-testid="button-microsoft-login"
             >
-              <svg className="mr-2 h-4 w-4" viewBox="0 0 23 23">
+              <svg className="mr-2 h-4 w-4" viewBox="0 0 23 23" aria-hidden="true">
                 <path fill="#f3f3f3" d="M0 0h23v23H0z" />
                 <path fill="#f25022" d="M1 1h10v10H1z" />
                 <path fill="#7fba00" d="M12 1h10v10H12z" />
@@ -271,11 +422,11 @@ export default function EnterpriseLogin() {
 
             <div className="grid grid-cols-2 gap-2 text-sm">
               <div className="flex items-center gap-2 text-gray-600 dark:text-gray-400">
-                <Shield className="h-4 w-4" />
+                <Shield className="h-4 w-4" aria-hidden="true" />
                 <span>MFA Support</span>
               </div>
               <div className="flex items-center gap-2 text-gray-600 dark:text-gray-400">
-                <KeyRound className="h-4 w-4" />
+                <KeyRound className="h-4 w-4" aria-hidden="true" />
                 <span>Passkeys</span>
               </div>
             </div>

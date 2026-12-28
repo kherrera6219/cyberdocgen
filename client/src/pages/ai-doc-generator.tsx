@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { z } from "zod";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
 import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -13,6 +14,13 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Form,
   FormControl,
@@ -43,6 +51,7 @@ import {
   AlertCircle,
   Eye,
   Download,
+  XCircle,
 } from "lucide-react";
 import { logger } from '@/utils/logger';
 
@@ -124,7 +133,7 @@ const STEPS = [
 
 interface GenerationJob {
   id: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "completed" | "failed" | "cancelled";
   progress: number;
   documentsGenerated: number;
   totalDocuments: number;
@@ -148,6 +157,13 @@ export default function AIDocGenerator() {
   const [currentStep, setCurrentStep] = useState(1);
   const [jobId, setJobId] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<GeneratedDocument | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const form = useForm<FormData>({
     resolver: zodResolver(formSchema),
@@ -172,9 +188,11 @@ export default function AIDocGenerator() {
     enabled: !!jobId && currentStep === 5,
     refetchInterval: (query) => {
       if (!query.state.data) return 2000;
-      return query.state.data.status === "running" ? 2000 : false;
+      const status = query.state.data.status;
+      return status === "pending" || status === "running" ? 2000 : false;
     },
   });
+
   const { data: generatedDocs = [] } = useQuery<GeneratedDocument[]>({
     queryKey: ["/api/documents", "ai-generated", jobId],
     enabled: !!jobId && jobStatus?.status === "completed",
@@ -187,6 +205,9 @@ export default function AIDocGenerator() {
 
   const generateMutation = useMutation({
     mutationFn: async (data: FormData) => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = new AbortController();
+
       return apiRequest("/api/ai/generate-compliance-docs", "POST", {
         companyInfo: {
           companyName: data.companyName,
@@ -199,29 +220,87 @@ export default function AIDocGenerator() {
         },
         frameworks: data.frameworks,
         soc2Options: data.soc2TrustPrinciples?.length ? {
-          trustPrinciples: data.soc2TrustPrinciples
+          trustPrinciples: data.soc2TrustPrinciples,
         } : undefined,
         fedrampOptions: data.fedRampLevel ? {
-          impactLevel: data.fedRampLevel
-        } : undefined
+          impactLevel: data.fedRampLevel,
+        } : undefined,
       });
     },
     onSuccess: (response) => {
-      setJobId(response.jobId);
+      const resolvedJobId = response?.data?.jobId ?? response?.jobId;
+      setJobId(resolvedJobId);
       setCurrentStep(5);
       toast({
         title: "Generation Started",
         description: "Your compliance documents are being generated.",
       });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") {
+        return;
+      }
       toast({
         title: "Generation Failed",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Failed to start document generation. Please try again."),
         variant: "destructive",
       });
     },
   });
+
+  const cancelMutation = useMutation({
+    mutationFn: async (activeId: string) => {
+      abortControllerRef.current?.abort();
+      return apiRequest(`/api/generation-jobs/${activeId}/cancel`, {
+        method: "POST",
+      });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/ai/generation-jobs", jobId] });
+      toast({
+        title: "Generation Cancelled",
+        description: "Document generation has been stopped.",
+      });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Cancellation Failed",
+        description: getUserFriendlyErrorMessage(error, "Could not cancel the generation job."),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const handleDownloadDocument = (doc: GeneratedDocument) => {
+    try {
+      const safeName = (doc.title || "compliance-document")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      const header = `# ${doc.title}\n\nFramework: ${doc.framework}\nStatus: ${doc.status}\n\n`;
+      const content = doc.content ? `${header}${doc.content}` : header;
+      const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${safeName || "document"}.md`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast({
+        title: "Download Started",
+        description: `Downloading ${doc.title}.`,
+      });
+    } catch (error) {
+      logger.error("Failed to download generated document", error);
+      toast({
+        title: "Download Failed",
+        description: getUserFriendlyErrorMessage(error, "Unable to export the document."),
+        variant: "destructive",
+      });
+    }
+  };
 
   const nextStep = async () => {
     let fieldsToValidate: (keyof FormData)[] = [];
@@ -269,7 +348,7 @@ export default function AIDocGenerator() {
               }`}
               data-testid={`step-indicator-${step.id}`}
             >
-              {isCompleted ? <Check className="w-5 h-5" /> : <Icon className="w-5 h-5" />}
+              {isCompleted ? <Check className="w-5 h-5" aria-hidden="true" /> : <Icon className="w-5 h-5" aria-hidden="true" />}
             </div>
             <span
               className={`ml-2 text-sm font-medium hidden md:inline ${
@@ -295,7 +374,7 @@ export default function AIDocGenerator() {
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Building className="w-5 h-5" />
+          <Building className="w-5 h-5" aria-hidden="true" />
           Company Basics
         </CardTitle>
         <CardDescription>
@@ -404,7 +483,7 @@ export default function AIDocGenerator() {
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Cloud className="w-5 h-5" />
+          <Cloud className="w-5 h-5" aria-hidden="true" />
           Infrastructure & Security
         </CardTitle>
         <CardDescription>
@@ -513,7 +592,7 @@ export default function AIDocGenerator() {
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Shield className="w-5 h-5" />
+          <Shield className="w-5 h-5" aria-hidden="true" />
           Framework Selection
         </CardTitle>
         <CardDescription>
@@ -651,7 +730,7 @@ export default function AIDocGenerator() {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <FileText className="w-5 h-5" />
+            <FileText className="w-5 h-5" aria-hidden="true" />
             Review & Generate
           </CardTitle>
           <CardDescription>
@@ -724,7 +803,7 @@ export default function AIDocGenerator() {
             <div className="flex flex-wrap gap-2" data-testid="review-frameworks">
               {selectedFrameworkLabels.map((f) => (
                 <Badge key={f} variant="default">
-                  <Shield className="w-3 h-3 mr-1" />
+                  <Shield className="w-3 h-3 mr-1" aria-hidden="true" />
                   {f}
                 </Badge>
               ))}
@@ -758,12 +837,12 @@ export default function AIDocGenerator() {
             >
               {generateMutation.isPending ? (
                 <>
-                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" aria-hidden="true" />
                   Starting Generation...
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-4 h-4 mr-2" />
+                  <Sparkles className="w-4 h-4 mr-2" aria-hidden="true" />
                   Generate Compliance Documents
                 </>
               )}
@@ -775,56 +854,83 @@ export default function AIDocGenerator() {
   };
 
   const renderStep5 = () => {
-    const isRunning = jobStatus?.status === "running";
+    const isRunning = jobStatus?.status === "pending" || jobStatus?.status === "running";
     const isCompleted = jobStatus?.status === "completed";
     const isFailed = jobStatus?.status === "failed";
+    const isCancelled = jobStatus?.status === "cancelled";
 
     return (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            {isRunning && <Loader2 className="w-5 h-5 animate-spin" />}
-            {isCompleted && <CheckCircle2 className="w-5 h-5 text-green-500" />}
-            {isFailed && <AlertCircle className="w-5 h-5 text-destructive" />}
+            {isRunning && <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />}
+            {isCompleted && <CheckCircle2 className="w-5 h-5 text-green-500" aria-hidden="true" />}
+            {isFailed && <AlertCircle className="w-5 h-5 text-destructive" aria-hidden="true" />}
+            {isCancelled && <XCircle className="w-5 h-5 text-muted-foreground" aria-hidden="true" />}
             Generation Results
           </CardTitle>
           <CardDescription>
             {isRunning && "Your compliance documents are being generated..."}
             {isCompleted && "All documents have been generated successfully."}
             {isFailed && "Document generation encountered an error."}
+            {isCancelled && "Document generation was cancelled."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
           {isRunning && (
             <div className="space-y-6">
               <div className="bg-primary/5 border border-primary/20 rounded-lg p-4">
-                <div className="flex items-center gap-3 mb-3">
-                  <div className="relative">
-                    <Sparkles className="w-6 h-6 text-primary animate-pulse" />
-                    <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full animate-ping" />
+                <div className="flex items-center justify-between gap-3 mb-3">
+                  <div className="flex items-center gap-3">
+                    <div className="relative">
+                      <Sparkles className="w-6 h-6 text-primary animate-pulse" aria-hidden="true" />
+                      <span className="absolute -top-1 -right-1 w-2 h-2 bg-green-500 rounded-full animate-ping" />
+                    </div>
+                    <div>
+                      <h2 className="font-medium text-foreground">AI Generation in Progress</h2>
+                      <p className="text-sm text-muted-foreground">
+                        {jobStatus?.currentDocument
+                          ? `Creating: ${jobStatus.currentDocument}`
+                          : "Analyzing company profile and framework requirements..."}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h2 className="font-medium text-foreground">AI Generation in Progress</h2>
-                    <p className="text-sm text-muted-foreground">
-                      {jobStatus?.currentDocument
-                        ? `Creating: ${jobStatus.currentDocument}`
-                        : "Analyzing company profile and framework requirements..."}
-                    </p>
-                  </div>
+                  {jobId && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => cancelMutation.mutate(jobId)}
+                      disabled={cancelMutation.isPending}
+                      data-testid="button-cancel-generation"
+                    >
+                      {cancelMutation.isPending ? (
+                        <>
+                          <Loader2 className="w-4 h-4 mr-1 animate-spin" aria-hidden="true" />
+                          Cancelling...
+                        </>
+                      ) : (
+                        <>
+                          <XCircle className="w-4 h-4 mr-1" aria-hidden="true" />
+                          Cancel Generation
+                        </>
+                      )}
+                    </Button>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <div className="flex justify-between text-sm">
-                  <div id="overall-progress-label" className="text-muted-foreground">Overall Progress</div>
-                  <span className="font-semibold text-foreground" data-testid="text-progress-percent">
-                    {jobStatus?.progress || 0}%
-                  </span>
-                </div>
-                <Progress
-                  value={jobStatus?.progress || 0}
-                  className="h-2"
-                  data-testid="progress-generation"
-                  aria-labelledby="overall-progress-label"
-                />
+                    <div id="overall-progress-label" className="text-muted-foreground">Overall Progress</div>
+                    <span className="font-semibold text-foreground" data-testid="text-progress-percent">
+                      {jobStatus?.progress || 0}%
+                    </span>
+                  </div>
+                  <Progress
+                    value={jobStatus?.progress || 0}
+                    className="h-2"
+                    data-testid="progress-generation"
+                    aria-labelledby="overall-progress-label"
+                  />
                 </div>
               </div>
 
@@ -855,9 +961,26 @@ export default function AIDocGenerator() {
             </div>
           )}
 
+          {isCancelled && (
+            <div className="text-center py-8">
+              <XCircle className="w-12 h-12 text-muted-foreground mx-auto mb-4" aria-hidden="true" />
+              <p className="text-muted-foreground mb-4" data-testid="text-generation-cancelled">
+                Document generation was cancelled before completion.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setCurrentStep(4)}
+                data-testid="button-retry-cancelled"
+              >
+                Back to Review
+              </Button>
+            </div>
+          )}
+
           {isFailed && (
             <div className="text-center py-8">
-              <AlertCircle className="w-12 h-12 text-destructive mx-auto mb-4" />
+              <AlertCircle className="w-12 h-12 text-destructive mx-auto mb-4" aria-hidden="true" />
               <p className="text-muted-foreground mb-4" data-testid="text-error-message">
                 {jobStatus?.errorMessage || "An error occurred during generation."}
               </p>
@@ -875,7 +998,7 @@ export default function AIDocGenerator() {
           {isCompleted && (
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-green-600 mb-4">
-                <CheckCircle2 className="w-5 h-5" />
+                <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
                 <span className="font-medium" data-testid="text-generation-complete">
                   Generated {jobStatus?.documentsGenerated} documents successfully
                 </span>
@@ -890,7 +1013,7 @@ export default function AIDocGenerator() {
                       data-testid={`document-item-${doc.id}`}
                     >
                       <div className="flex items-center gap-3">
-                        <FileText className="w-5 h-5 text-muted-foreground" />
+                        <FileText className="w-5 h-5 text-muted-foreground" aria-hidden="true" />
                         <div>
                           <h2 className="font-medium">{doc.title}</h2>
                           <div className="flex items-center gap-2 mt-1">
@@ -918,16 +1041,17 @@ export default function AIDocGenerator() {
                           onClick={() => setSelectedDoc(doc)}
                           data-testid={`button-view-doc-${doc.id}`}
                         >
-                          <Eye className="w-4 h-4 mr-1" />
+                          <Eye className="w-4 h-4 mr-1" aria-hidden="true" />
                           View
                         </Button>
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
+                          onClick={() => handleDownloadDocument(doc)}
                           data-testid={`button-download-doc-${doc.id}`}
                         >
-                          <Download className="w-4 h-4 mr-1" />
+                          <Download className="w-4 h-4 mr-1" aria-hidden="true" />
                           Download
                         </Button>
                       </div>
@@ -957,34 +1081,37 @@ export default function AIDocGenerator() {
             </div>
           )}
 
-          {selectedDoc && (
-            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-              <Card className="max-w-4xl w-full max-h-[80vh] overflow-hidden flex flex-col">
-                <CardHeader className="flex flex-row items-center justify-between gap-4">
-                  <div>
-                    <CardTitle>{selectedDoc.title}</CardTitle>
-                    <CardDescription>
-                      {selectedDoc.framework} - Generated by {selectedDoc.aiModel}
-                    </CardDescription>
+          <Dialog open={Boolean(selectedDoc)} onOpenChange={(open) => !open && setSelectedDoc(null)}>
+            <DialogContent className="max-w-4xl max-h-[80vh] overflow-hidden flex flex-col">
+              {selectedDoc && (
+                <>
+                  <DialogHeader className="flex flex-row items-center justify-between gap-4 pr-6">
+                    <div>
+                      <DialogTitle>{selectedDoc.title}</DialogTitle>
+                      <DialogDescription>
+                        {selectedDoc.framework} - Generated by {selectedDoc.aiModel}
+                      </DialogDescription>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Close document preview"
+                      onClick={() => setSelectedDoc(null)}
+                      data-testid="button-close-preview"
+                    >
+                      <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+                    </Button>
+                  </DialogHeader>
+                  <div className="flex-1 overflow-auto mt-2">
+                    <pre className="whitespace-pre-wrap text-sm p-4 bg-muted rounded-lg">
+                      {selectedDoc.content}
+                    </pre>
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => setSelectedDoc(null)}
-                    data-testid="button-close-preview"
-                  >
-                    <ChevronLeft className="w-5 h-5" />
-                  </Button>
-                </CardHeader>
-                <CardContent className="flex-1 overflow-auto">
-                  <pre className="whitespace-pre-wrap text-sm p-4 bg-muted rounded-lg">
-                    {selectedDoc.content}
-                  </pre>
-                </CardContent>
-              </Card>
-            </div>
-          )}
+                </>
+              )}
+            </DialogContent>
+          </Dialog>
         </CardContent>
       </Card>
     );
@@ -1020,12 +1147,12 @@ export default function AIDocGenerator() {
                 disabled={currentStep === 1}
                 data-testid="button-previous"
               >
-                <ChevronLeft className="w-4 h-4 mr-2" />
+                <ChevronLeft className="w-4 h-4 mr-2" aria-hidden="true" />
                 Previous
               </Button>
               <Button type="button" onClick={nextStep} data-testid="button-next">
                 Next
-                <ChevronRight className="w-4 h-4 ml-2" />
+                <ChevronRight className="w-4 h-4 ml-2" aria-hidden="true" />
               </Button>
             </div>
           )}
@@ -1038,7 +1165,7 @@ export default function AIDocGenerator() {
                 onClick={prevStep}
                 data-testid="button-previous"
               >
-                <ChevronLeft className="w-4 h-4 mr-2" />
+                <ChevronLeft className="w-4 h-4 mr-2" aria-hidden="true" />
                 Previous
               </Button>
             </div>

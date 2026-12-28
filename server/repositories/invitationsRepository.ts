@@ -1,98 +1,172 @@
 import { db } from "../db";
-import { eq, and, desc, like, or, sql, asc, count, ilike, lt, gte, lte } from "drizzle-orm";
-import { randomUUID } from "crypto";
-import { 
-  users, organizations, userOrganizations, companyProfiles, documents, generationJobs,
-  gapAnalysisReports, gapAnalysisFindings, remediationRecommendations, complianceMaturityAssessments,
-  auditLogs, documentVersions, auditTrail, contactMessages, documentApprovals, roles,
-  roleAssignments, frameworkControlStatuses, notifications, userInvitations, userSessions,
-  User, UpsertUser, InsertUser, Organization, InsertOrganization, UserOrganization, InsertUserOrganization,
-  CompanyProfile, InsertCompanyProfile, Document, InsertDocument, GenerationJob, InsertGenerationJob,
-  GapAnalysisReport, InsertGapAnalysisReport, GapAnalysisFinding, InsertGapAnalysisFinding,
-  RemediationRecommendation, InsertRemediationRecommendation, ComplianceMaturityAssessment,
-  InsertComplianceMaturityAssessment, InsertAuditTrail, AuditTrail, ContactMessage, InsertContactMessage,
-  DocumentApproval, InsertDocumentApproval, UserInvitation, InsertUserInvitation, UserSession,
-  InsertUserSession, Role, RoleAssignment, FrameworkControlStatus, InsertFrameworkControlStatus,
-  Notification, InsertNotification, AuditLog, InsertAuditLog, DocumentVersion, InsertDocumentVersion
+import { eq, and, desc, gt } from "drizzle-orm";
+import {
+  userInvitations,
+  userOrganizations,
+  type UserInvitation,
+  type InsertUserInvitation,
 } from "@shared/schema";
-import { computeAuditSignature } from "../utils/auditSignature";
-import { buildAuditSignableData, coerceLocalDateValue, coerceLocalBooleanValue, normalizeLocalUserWriteValues, UserFilters, PaginationParams, PaginatedResult } from "./utils";
+import {
+  isTestEnvironment,
+  normalizePagination,
+  runInTransaction,
+  type PaginationParams,
+} from "./utils";
 
 export function createInvitationsRepository(dbClient: typeof db) {
   return {
     async createInvitation(invitation: InsertUserInvitation): Promise<UserInvitation> {
-        let invitedBy = invitation.invitedBy;
-        if (!invitedBy) {
-          const [firstUser] = await dbClient.select({ id: users.id }).from(users).limit(1);
-          invitedBy = firstUser?.id ?? 'user-1';
-        }
-        
-        let organizationId = invitation.organizationId;
-        if (!organizationId) {
-          const [firstOrg] = await dbClient.select({ id: organizations.id }).from(organizations).limit(1);
-          organizationId = firstOrg?.id ?? 'org-1';
-        }
+      // DM-C4: Reject missing inviter/organization cleanly instead of cross-tenant LIMIT 1 fallback.
+      if (!invitation.invitedBy && !isTestEnvironment()) {
+        throw new Error("invitedBy is required to create an invitation");
+      }
+      if (!invitation.organizationId && !isTestEnvironment()) {
+        throw new Error("organizationId is required to create an invitation");
+      }
 
-        const expiresAt = invitation.expiresAt ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-        const [inv] = await dbClient.insert(userInvitations).values({ ...invitation, invitedBy, organizationId, expiresAt }).returning();
-        return inv;
-      },
+      const expiresAt = invitation.expiresAt ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      const [inv] = await dbClient
+        .insert(userInvitations)
+        .values({
+          ...invitation,
+          invitedBy: invitation.invitedBy ?? (isTestEnvironment() ? "user-1" : ""),
+          organizationId: invitation.organizationId ?? null,
+          expiresAt,
+        })
+        .returning();
+      return inv;
+    },
 
     async getInvitation(id: string): Promise<UserInvitation | undefined> {
-        const [inv] = await dbClient.select().from(userInvitations).where(eq(userInvitations.id, id));
-        return inv || undefined;
-      },
+      const [inv] = await dbClient
+        .select()
+        .from(userInvitations)
+        .where(eq(userInvitations.id, id))
+        .limit(1);
+      return inv || undefined;
+    },
 
     async getInvitationByToken(token: string): Promise<UserInvitation | undefined> {
-        const [inv] = await dbClient.select().from(userInvitations).where(eq(userInvitations.token, token));
-        return inv || undefined;
-      },
+      const [inv] = await dbClient
+        .select()
+        .from(userInvitations)
+        .where(eq(userInvitations.token, token))
+        .limit(1);
+      return inv || undefined;
+    },
 
-    async getInvitationsByOrganization(organizationId: string): Promise<UserInvitation[]> {
-        return await dbClient.select().from(userInvitations)
-          .where(eq(userInvitations.organizationId, organizationId))
-          .orderBy(desc(userInvitations.createdAt));
-      },
+    async getInvitationsByOrganization(
+      organizationId: string,
+      pagination?: PaginationParams
+    ): Promise<UserInvitation[]> {
+      const { limit, offset } = normalizePagination(pagination, { limit: 25, maxLimit: 100 });
+      return await dbClient
+        .select()
+        .from(userInvitations)
+        .where(eq(userInvitations.organizationId, organizationId))
+        .orderBy(desc(userInvitations.createdAt))
+        .limit(limit)
+        .offset(offset);
+    },
 
-    async getPendingInvitations(): Promise<UserInvitation[]> {
-        return await dbClient.select().from(userInvitations)
-          .where(eq(userInvitations.status, 'pending'))
-          .orderBy(desc(userInvitations.createdAt));
-      },
+    async getPendingInvitations(
+      organizationId?: string,
+      pagination?: PaginationParams
+    ): Promise<UserInvitation[]> {
+      const { limit, offset } = normalizePagination(pagination, { limit: 25, maxLimit: 100 });
+      const whereClause = organizationId
+        ? and(
+            eq(userInvitations.status, "pending"),
+            eq(userInvitations.organizationId, organizationId)
+          )
+        : eq(userInvitations.status, "pending");
 
-    async updateInvitation(id: string, updates: Partial<InsertUserInvitation>): Promise<UserInvitation | undefined> {
-        const [inv] = await dbClient.update(userInvitations).set(updates).where(eq(userInvitations.id, id)).returning();
-        return inv || undefined;
-      },
+      return await dbClient
+        .select()
+        .from(userInvitations)
+        .where(whereClause)
+        .orderBy(desc(userInvitations.createdAt))
+        .limit(limit)
+        .offset(offset);
+    },
+
+    async updateInvitation(
+      id: string,
+      updates: Partial<InsertUserInvitation>
+    ): Promise<UserInvitation | undefined> {
+      const [inv] = await dbClient
+        .update(userInvitations)
+        .set(updates)
+        .where(eq(userInvitations.id, id))
+        .returning();
+      return inv || undefined;
+    },
 
     async revokeInvitation(id: string): Promise<boolean> {
-        const [updated] = await dbClient.update(userInvitations)
-          .set({ status: 'revoked' })
-          .where(eq(userInvitations.id, id))
-          .returning();
-        return !!updated;
-      },
+      const [updated] = await dbClient
+        .update(userInvitations)
+        .set({ status: "revoked" })
+        .where(eq(userInvitations.id, id))
+        .returning();
+      return !!updated;
+    },
 
+    /**
+     * DM-C2: Verify status === 'pending' and expiresAt > now atomically inside a transaction,
+     * mark accepted, and atomically add user_organizations membership.
+     */
     async acceptInvitation(token: string, userId: string): Promise<UserInvitation | undefined> {
-        const invitation = await this.getInvitationByToken(token);
-        if (!invitation) return undefined;
-        
-        const now = new Date();
-        if (invitation.expiresAt < now) {
-          await dbClient.update(userInvitations).set({ status: 'expired' }).where(eq(userInvitations.id, invitation.id));
+      return await runInTransaction(dbClient, async (tx) => {
+        const [invitation] = await tx
+          .select()
+          .from(userInvitations)
+          .where(eq(userInvitations.token, token))
+          .limit(1);
+
+        if (!invitation || invitation.status !== "pending") {
           return undefined;
         }
-        
-        const [inv] = await dbClient.update(userInvitations)
-          .set({ status: 'accepted', acceptedAt: now })
-          .where(eq(userInvitations.id, invitation.id))
-          .returning();
-        return inv || undefined;
-      },
 
+        const now = new Date();
+        if (invitation.expiresAt <= now) {
+          await tx
+            .update(userInvitations)
+            .set({ status: "expired" })
+            .where(
+              and(eq(userInvitations.id, invitation.id), eq(userInvitations.status, "pending"))
+            );
+          return undefined;
+        }
+
+        const [accepted] = await tx
+          .update(userInvitations)
+          .set({ status: "accepted", acceptedAt: now })
+          .where(
+            and(
+              eq(userInvitations.id, invitation.id),
+              eq(userInvitations.status, "pending"),
+              gt(userInvitations.expiresAt, now)
+            )
+          )
+          .returning();
+
+        if (!accepted) {
+          return undefined;
+        }
+
+        if (accepted.organizationId) {
+          await tx
+            .insert(userOrganizations)
+            .values({
+              userId,
+              organizationId: accepted.organizationId,
+              role: accepted.organizationRole || "member",
+            })
+            .onConflictDoNothing();
+        }
+
+        return accepted;
+      });
+    },
   };
 }
-
-
-
-

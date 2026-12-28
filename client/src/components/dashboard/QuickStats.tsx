@@ -1,7 +1,7 @@
 import { Card, CardContent } from "@/components/ui/card";
 import { TrendingUp, FileText, Layers, Clock } from "lucide-react";
 import { format } from "date-fns";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 
 interface QuickStatsProps {
   documents: Document[];

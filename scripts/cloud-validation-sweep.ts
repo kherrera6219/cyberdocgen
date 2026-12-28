@@ -243,6 +243,7 @@ async function run(): Promise<void> {
       ...process.env,
       DEPLOYMENT_MODE: "cloud",
       NODE_ENV: "production",
+      LOCAL_SERVER: "true",
       HOST: "127.0.0.1",
       PORT: String(options.port),
       LOCAL_PORT: String(options.port),

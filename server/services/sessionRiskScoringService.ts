@@ -1,10 +1,13 @@
 /**
- * Session Risk Scoring Service - Phase 4
+ * Session Risk Scoring Service
  * Implements contextual risk assessment for sessions and adaptive authentication
+ * using real CIDR IP matching (`ipaddr.js`), circular time-of-day distance, and
+ * configurable threat-intelligence IP/CIDR blocklists.
  */
 
-import { logger } from "../utils/logger";
 import crypto from "crypto";
+import ipaddr from "ipaddr.js";
+import { logger } from "../utils/logger";
 
 export interface SessionRiskFactors {
   // Device and Browser
@@ -68,6 +71,55 @@ export interface UserHistoricalData {
   recentFailedAttempts: number;
 }
 
+function parseNormalizedIp(raw: string): ipaddr.IPv4 | ipaddr.IPv6 | null {
+  const cleaned = (raw || "").trim().replace(/^\[|\]$/g, "");
+  if (!cleaned || !ipaddr.isValid(cleaned)) {
+    return null;
+  }
+  const parsed = ipaddr.parse(cleaned);
+  if (parsed.kind() === "ipv6" && (parsed as ipaddr.IPv6).isIPv4MappedAddress()) {
+    return (parsed as ipaddr.IPv6).toIPv4Address();
+  }
+  return parsed;
+}
+
+function matchesAnyCidr(ipAddress: string, envList: string | undefined): boolean {
+  if (!envList?.trim()) return false;
+  const parsedIp = parseNormalizedIp(ipAddress);
+  if (!parsedIp) return false;
+
+  const entries = envList
+    .split(",")
+    .map((e) => e.trim())
+    .filter(Boolean);
+
+  for (const rule of entries) {
+    try {
+      if (rule.includes("/")) {
+        const [rangeAddr, prefixLen] = ipaddr.parseCIDR(rule);
+        const normalizedRange =
+          rangeAddr.kind() === "ipv6" && (rangeAddr as ipaddr.IPv6).isIPv4MappedAddress()
+            ? (rangeAddr as ipaddr.IPv6).toIPv4Address()
+            : rangeAddr;
+        if (parsedIp.kind() !== normalizedRange.kind()) continue;
+        if (parsedIp.kind() === "ipv4") {
+          if ((parsedIp as ipaddr.IPv4).match(normalizedRange as ipaddr.IPv4, prefixLen)) return true;
+        } else if ((parsedIp as ipaddr.IPv6).match(normalizedRange as ipaddr.IPv6, prefixLen)) {
+          return true;
+        }
+      } else {
+        const ruleIp = parseNormalizedIp(rule);
+        if (ruleIp && parsedIp.kind() === ruleIp.kind() && parsedIp.toNormalizedString() === ruleIp.toNormalizedString()) {
+          return true;
+        }
+      }
+    } catch {
+      // Skip malformed CIDR entries
+    }
+  }
+  return false;
+}
+
 class SessionRiskScoringService {
   private readonly RISK_WEIGHTS = {
     newDevice: 15,
@@ -107,26 +159,18 @@ class SessionRiskScoringService {
         ipAddress: sessionContext.ipAddress,
       });
 
-      // Analyze risk factors
       const factors = await this.analyzeRiskFactors(
         sessionContext,
         historicalData,
         operationContext
       );
 
-      // Calculate weighted score
       const score = this.calculateWeightedScore(factors);
-
-      // Determine risk level and actions
       const level = this.determineRiskLevel(score);
       const requiresMFA = score >= this.MFA_THRESHOLD;
       const requiresStepUp = score >= this.STEP_UP_THRESHOLD;
       const blockSession = score >= this.BLOCK_THRESHOLD;
-
-      // Build reasoning
       const reasoning = this.buildReasoning(factors, score);
-
-      // Calculate confidence
       const confidence = this.calculateConfidence(factors, historicalData);
 
       const riskScore: RiskScore = {
@@ -155,13 +199,13 @@ class SessionRiskScoringService {
         userId: sessionContext.userId,
       });
 
-      // Fail secure - return high risk on error
+      // Fail secure - require MFA & step-up on scoring error
       return {
         score: 100,
         level: "critical",
         requiresMFA: true,
         requiresStepUp: true,
-        blockSession: false, // Don't block on error, just require MFA
+        blockSession: false,
         factors: ["error_calculating_risk"],
         confidence: 0,
         reasoning: "Error calculating risk score - requiring MFA as precaution",
@@ -169,9 +213,6 @@ class SessionRiskScoringService {
     }
   }
 
-  /**
-   * Analyze individual risk factors
-   */
   private async analyzeRiskFactors(
     sessionContext: SessionContext,
     historicalData: UserHistoricalData,
@@ -184,37 +225,30 @@ class SessionRiskScoringService {
     const deviceFingerprint = sessionContext.deviceFingerprint ||
       this.generateDeviceFingerprint(sessionContext.userAgent, sessionContext.ipAddress);
 
-    // Check device and browser
     const newDevice = !historicalData.knownDevices.includes(deviceFingerprint);
     const newBrowser = this.isNewBrowser(sessionContext.userAgent, historicalData);
 
-    // Check location
     const locationKey = sessionContext.location
       ? `${sessionContext.location.country}-${sessionContext.location.city}`
       : sessionContext.ipAddress;
     const newLocation = !historicalData.knownLocations.includes(locationKey);
 
-    // Check time-based patterns
-    const currentHour = sessionContext.timestamp.getHours();
+    const currentHour = sessionContext.timestamp.getUTCHours();
     const unusualTime = this.isUnusualTime(currentHour, historicalData.typicalLoginTimes);
 
-    // Check velocity (impossible travel)
     const unusualVelocity = this.checkImpossibleTravel(
       sessionContext,
       historicalData.lastLoginAt,
       historicalData.lastLoginLocation
     );
 
-    // Check IP reputation
     const suspiciousIP = this.isSuspiciousIP(sessionContext.ipAddress);
     const vpnOrProxy = this.isVPNOrProxy(sessionContext.ipAddress);
     const torNetwork = this.isTorNetwork(sessionContext.ipAddress);
 
-    // Check account age
     const accountAgeMs = Date.now() - historicalData.accountCreatedAt.getTime();
     const accountAge = Math.floor(accountAgeMs / (1000 * 60 * 60 * 24));
 
-    // Operation context
     const highValueOperation = operationContext?.isHighValue || false;
     const sensitiveDataAccess = operationContext?.isSensitiveData || false;
 
@@ -224,7 +258,7 @@ class SessionRiskScoringService {
       newLocation,
       unusualTime,
       unusualVelocity,
-      unusualActivity: false, // Would be determined by behavioral analysis
+      unusualActivity: false,
       suspiciousIP,
       vpnOrProxy,
       torNetwork,
@@ -236,9 +270,6 @@ class SessionRiskScoringService {
     };
   }
 
-  /**
-   * Calculate weighted risk score
-   */
   private calculateWeightedScore(factors: SessionRiskFactors): number {
     let score = 0;
 
@@ -254,12 +285,10 @@ class SessionRiskScoringService {
     if (factors.highValueOperation) score += this.RISK_WEIGHTS.highValueOperation;
     if (factors.sensitiveDataAccess) score += this.RISK_WEIGHTS.sensitiveDataAccess;
 
-    // Failed login attempts
     if (factors.recentFailedLogins > 0) {
       score += Math.min(factors.recentFailedLogins * 5, this.RISK_WEIGHTS.recentFailedLogins);
     }
 
-    // New account penalty
     if (factors.accountAge < 7) {
       score += this.RISK_WEIGHTS.newAccount;
     }
@@ -267,9 +296,6 @@ class SessionRiskScoringService {
     return Math.min(score, 100);
   }
 
-  /**
-   * Determine risk level from score
-   */
   private determineRiskLevel(score: number): "low" | "medium" | "high" | "critical" {
     if (score >= 80) return "critical";
     if (score >= 60) return "high";
@@ -277,10 +303,7 @@ class SessionRiskScoringService {
     return "low";
   }
 
-  /**
-   * Build human-readable reasoning
-   */
-  private buildReasoning(factors: SessionRiskFactors, score: number): string {
+  private buildReasoning(factors: SessionRiskFactors, _score: number): string {
     const reasons: string[] = [];
 
     if (factors.torNetwork) reasons.push("Login from Tor network");
@@ -302,16 +325,12 @@ class SessionRiskScoringService {
     return reasons.join("; ");
   }
 
-  /**
-   * Calculate confidence level
-   */
   private calculateConfidence(
     factors: SessionRiskFactors,
     historicalData: UserHistoricalData
   ): number {
-    let confidence = 0.5; // Base confidence
+    let confidence = 0.5;
 
-    // More historical data = higher confidence
     if (historicalData.knownDevices.length > 5) confidence += 0.1;
     if (historicalData.knownLocations.length > 3) confidence += 0.1;
     if (factors.accountAge > 30) confidence += 0.2;
@@ -320,9 +339,6 @@ class SessionRiskScoringService {
     return Math.min(confidence, 1.0);
   }
 
-  /**
-   * Get list of active risk factors
-   */
   private getActiveFactors(factors: SessionRiskFactors): string[] {
     const active: string[] = [];
 
@@ -342,44 +358,38 @@ class SessionRiskScoringService {
     return active;
   }
 
-  /**
-   * Generate device fingerprint
-   */
   private generateDeviceFingerprint(userAgent: string, ipAddress: string): string {
     const data = `${userAgent}:${ipAddress}`;
     return crypto.createHash("sha256").update(data).digest("hex").substring(0, 32);
   }
 
-  /**
-   * Check if browser is new
-   */
   private isNewBrowser(userAgent: string, historicalData: UserHistoricalData): boolean {
-    // Simple browser detection - in production use a proper UA parser
     const browser = userAgent.toLowerCase();
     const knownBrowsers = historicalData.knownDevices
-      .map(d => d.toLowerCase())
+      .map((d) => d.toLowerCase())
       .join(" ");
 
     if (browser.includes("chrome") && knownBrowsers.includes("chrome")) return false;
     if (browser.includes("firefox") && knownBrowsers.includes("firefox")) return false;
     if (browser.includes("safari") && knownBrowsers.includes("safari")) return false;
+    if (browser.includes("edg") && knownBrowsers.includes("edg")) return false;
 
     return true;
   }
 
   /**
-   * Check if login time is unusual
+   * Circular 24-hour distance check so midnight wrap-around (e.g. 23:00 vs 01:00) is handled properly.
    */
   private isUnusualTime(currentHour: number, typicalHours: number[]): boolean {
     if (typicalHours.length === 0) return false;
 
-    // Check if current hour is within 2 hours of any typical hour
-    return !typicalHours.some(hour => Math.abs(hour - currentHour) <= 2);
+    return !typicalHours.some((hour) => {
+      const diff = Math.abs(hour - currentHour);
+      const circularDiff = Math.min(diff, 24 - diff);
+      return circularDiff <= 2;
+    });
   }
 
-  /**
-   * Check for impossible travel
-   */
   private checkImpossibleTravel(
     sessionContext: SessionContext,
     lastLoginAt?: Date,
@@ -389,21 +399,19 @@ class SessionRiskScoringService {
       return false;
     }
 
-    // Check if login happened within 1 hour
     const timeDiffMs = sessionContext.timestamp.getTime() - lastLoginAt.getTime();
+    if (timeDiffMs < 0) return false;
     const timeDiffHours = timeDiffMs / (1000 * 60 * 60);
 
     if (timeDiffHours > 1) {
-      return false; // Enough time has passed
+      return false;
     }
 
-    // Check if location is different
     const currentLocation = `${sessionContext.location.country}-${sessionContext.location.city}`;
     if (currentLocation === lastLoginLocation) {
-      return false; // Same location
+      return false;
     }
 
-    // Simple heuristic: different country within 1 hour = suspicious
     const currentCountry = sessionContext.location.country;
     const lastCountry = lastLoginLocation.split("-")[0];
 
@@ -411,43 +419,30 @@ class SessionRiskScoringService {
   }
 
   /**
-   * Check if IP is suspicious (mock implementation)
+   * Checks IP against configured threat-intel CIDR blocklist (`SUSPICIOUS_IP_CIDRS`).
    */
   private isSuspiciousIP(ipAddress: string): boolean {
-    // In production, integrate with IP reputation services
-    // For now, simple heuristics
-    const suspiciousRanges = ["10.0.0.", "192.168.", "172.16."];
-    return suspiciousRanges.some(range => ipAddress.startsWith(range));
+    return matchesAnyCidr(ipAddress, process.env.SUSPICIOUS_IP_CIDRS);
   }
 
   /**
-   * Check if IP is VPN or proxy (mock implementation)
+   * Checks IP against configured VPN/Proxy CIDR list (`VPN_PROXY_CIDRS`).
    */
   private isVPNOrProxy(ipAddress: string): boolean {
-    // In production, integrate with VPN detection services
-    // Mock implementation
-    return false;
+    return matchesAnyCidr(ipAddress, process.env.VPN_PROXY_CIDRS);
   }
 
   /**
-   * Check if IP is Tor exit node (mock implementation)
+   * Checks IP against configured Tor exit-node CIDR/IP list (`TOR_EXIT_IPS`).
    */
   private isTorNetwork(ipAddress: string): boolean {
-    // In production, check against Tor exit node list
-    // Mock implementation
-    return false;
+    return matchesAnyCidr(ipAddress, process.env.TOR_EXIT_IPS);
   }
 
-  /**
-   * Determine if MFA should be required based on risk
-   */
   shouldRequireMFA(riskScore: RiskScore): boolean {
     return riskScore.requiresMFA || riskScore.score >= this.MFA_THRESHOLD;
   }
 
-  /**
-   * Determine if session should be blocked
-   */
   shouldBlockSession(riskScore: RiskScore): boolean {
     return riskScore.blockSession || riskScore.score >= this.BLOCK_THRESHOLD;
   }

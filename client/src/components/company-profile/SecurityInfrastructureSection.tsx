@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { AccordionItem, AccordionTrigger, AccordionContent } from "@/components/ui/accordion";
 import { Building, Shield, Building2, UserCheck, Briefcase, MapPin, Plus, Trash2, ShieldAlert, Truck } from "lucide-react";
 import { HelpTooltip } from "@/components/help/ContextualHelp";
-import { InsertCompanyProfile } from "@shared/schema";
+import type { InsertCompanyProfile } from "@shared/types/schema";
 
 export function SecurityInfrastructureSection({ form }: { form: UseFormReturn<InsertCompanyProfile> }) {
   const encryptionStandards = useWatch({ control: form.control, name: "securityInfrastructure.encryptionStandards" }) || [];

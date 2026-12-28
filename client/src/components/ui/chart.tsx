@@ -8,6 +8,34 @@ import { cn } from "@/lib/utils"
 // Format: { THEME_NAME: CSS_SELECTOR }
 const THEMES = { light: "", dark: ".dark" } as const
 
+const SAFE_CSS_IDENTIFIER_REGEX = /^[a-zA-Z0-9_-]+$/
+const SAFE_CSS_COLOR_REGEX =
+  /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla|oklch|oklab)\([0-9.,%\s/+-]+\)|var\(--[a-zA-Z0-9-_]+\)|[a-zA-Z]{3,20})$/
+
+function sanitizeCssIdentifier(value: string): string | null {
+  const trimmed = value.trim()
+  return SAFE_CSS_IDENTIFIER_REGEX.test(trimmed) ? trimmed : null
+}
+
+function sanitizeCssColor(value: string | undefined): string | null {
+  if (!value || typeof value !== "string") {
+    return null
+  }
+  const trimmed = value.trim()
+  if (
+    !trimmed ||
+    trimmed.includes(";") ||
+    trimmed.includes("{") ||
+    trimmed.includes("}") ||
+    trimmed.includes("<") ||
+    trimmed.includes(">") ||
+    /url\s*\(|expression\s*\(/i.test(trimmed)
+  ) {
+    return null
+  }
+  return SAFE_CSS_COLOR_REGEX.test(trimmed) ? trimmed : null
+}
+
 export type ChartConfig = {
   [k in string]: {
     label?: React.ReactNode
@@ -68,33 +96,46 @@ const ChartContainer = React.forwardRef<
 ChartContainer.displayName = "Chart"
 
 const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
+  const safeId = sanitizeCssIdentifier(id)
   const colorConfig = Object.entries(config).filter(
-    ([, config]) => config.theme || config.color
+    ([key, itemConfig]) =>
+      sanitizeCssIdentifier(key) !== null &&
+      (itemConfig.theme || itemConfig.color)
   )
 
-  if (!colorConfig.length) {
+  if (!safeId || !colorConfig.length) {
+    return null
+  }
+
+  const cssBlocks = Object.entries(THEMES)
+    .map(([theme, prefix]) => {
+      const rules = colorConfig
+        .map(([key, itemConfig]) => {
+          const safeKey = sanitizeCssIdentifier(key)
+          const rawColor =
+            itemConfig.theme?.[theme as keyof typeof itemConfig.theme] ||
+            itemConfig.color
+          const safeColor = sanitizeCssColor(rawColor)
+          return safeKey && safeColor ? `  --color-${safeKey}: ${safeColor};` : null
+        })
+        .filter((rule): rule is string => rule !== null)
+
+      if (!rules.length) {
+        return null
+      }
+
+      return `${prefix} [data-chart=${safeId}] {\n${rules.join("\n")}\n}`
+    })
+    .filter((block): block is string => block !== null)
+
+  if (!cssBlocks.length) {
     return null
   }
 
   return (
     <style
       dangerouslySetInnerHTML={{
-        __html: Object.entries(THEMES)
-          .map(
-            ([theme, prefix]) => `
-${prefix} [data-chart=${id}] {
-${colorConfig
-  .map(([key, itemConfig]) => {
-    const color =
-      itemConfig.theme?.[theme as keyof typeof itemConfig.theme] ||
-      itemConfig.color
-    return color ? `  --color-${key}: ${color};` : null
-  })
-  .join("\n")}
-}
-`
-          )
-          .join("\n"),
+        __html: cssBlocks.join("\n"),
       }}
     />
   )
@@ -343,7 +384,7 @@ function getPayloadConfigFromPayload(
   } else if (
     payloadPayload &&
     key in payloadPayload &&
-    typeof payloadPayload[key as keyof typeof payloadPayload] === "string"
+    typeof payloadPayload[key as keyof typeof payload] === "string"
   ) {
     configLabelKey = payloadPayload[
       key as keyof typeof payloadPayload

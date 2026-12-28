@@ -1,8 +1,8 @@
 /**
  * Log Sanitizer Utility
- * 
- * Masks PII and sensitive data in log messages to ensure compliance
- * with data protection requirements.
+ *
+ * Masks PII, credentials, API keys, and sensitive fields in log messages and objects
+ * with circular-reference protection to ensure compliance and prevent logger crashes.
  */
 
 export interface SanitizeOptions {
@@ -28,38 +28,43 @@ const DEFAULT_OPTIONS: SanitizeOptions = {
   maskCreditCards: true,
 };
 
-// PII Detection Patterns
+// PII & Secret Detection Patterns
 const PATTERNS = {
   // Email: user@domain.com
   email: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
-  
+
   // IPv4: 192.168.1.1
   // eslint-disable-next-line security/detect-unsafe-regex -- bounded segments used only for log masking
   ipv4: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
-  
-  // IPv6 (simplified)
+
+  // IPv6 (full and compressed forms)
   // eslint-disable-next-line security/detect-unsafe-regex -- bounded groups used only for log masking
   ipv6: /\b(?:[a-fA-F0-9]{1,4}:){7}[a-fA-F0-9]{1,4}\b/g,
-  
+  // eslint-disable-next-line security/detect-unsafe-regex -- bounded groups used only for log masking
+  ipv6Compressed: /\b(?:[0-9a-fA-F]{1,4}:){1,7}:\b|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}\b/g,
+
   // US Phone: (123) 456-7890, 123-456-7890, etc.
   // eslint-disable-next-line security/detect-unsafe-regex -- bounded pattern used only for log masking
   phone: /\b(?:\+1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)?\d{3}[-.\s]?\d{4}\b/g,
-  
+
   // SSN: 123-45-6789
   ssn: /\b\d{3}-\d{2}-\d{4}\b/g,
-  
+
   // Credit Card: 4111-1111-1111-1111 or 4111111111111111
   // eslint-disable-next-line security/detect-unsafe-regex -- bounded pattern used only for log masking
   creditCard: /\b(?:\d{4}[-\s]?){3}\d{4}\b/g,
-  
-  // JWT token (common pattern)
+
+  // JWT token
   jwt: /eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*/g,
-  
-  // API Keys (common patterns)
-  apiKey: /\b(?:sk-|pk_|api[_-]?key[_-]?)[a-zA-Z0-9]{20,}\b/gi,
-  
+
+  // OpenAI, Anthropic, Google AI, Stripe, GitHub, and generic API Keys
+  apiKey: /\b(?:sk-ant-[a-zA-Z0-9_-]{12,}|sk-[a-zA-Z0-9_-]{16,}|pk_[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|api[_-]?key[_-]?[a-zA-Z0-9]{16,})\b/gi,
+
   // Authorization headers
-  authHeader: /Bearer\s+[a-zA-Z0-9._-]+/gi,
+  authHeader: /Bearer\s+[a-zA-Z0-9._~+/-]+=*/gi,
+
+  // Inline credential key=value / key:value strings
+  inlineCredential: /(?:password|passwd|pwd|secret|token|apikey|api_key|x-api-key|client_secret|clientsecret|private_key|privatekey|cookie|set-cookie|authorization)\s*[:=]\s*["']?[^"'\s,;}{]{4,}/gi,
 };
 
 const REPLACEMENTS = {
@@ -72,10 +77,46 @@ const REPLACEMENTS = {
   jwt: '[TOKEN_REDACTED]',
   apiKey: '[API_KEY_REDACTED]',
   authHeader: 'Bearer [TOKEN_REDACTED]',
+  inlineCredential: '[CREDENTIAL_REDACTED]',
 };
 
+// Keys that should be completely redacted
+const SENSITIVE_KEYS = [
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'token',
+  'apikey',
+  'api_key',
+  'x-api-key',
+  'authorization',
+  'bearer',
+  'cookie',
+  'set-cookie',
+  'session',
+  'jwt',
+  'privatekey',
+  'private_key',
+  'clientsecret',
+  'client_secret',
+  'refresh_token',
+  'access_token',
+  'prompt',
+  'creditcard',
+  'credit_card',
+  'ssn',
+  'socialsecurity',
+  'social_security',
+];
+
+function isSensitiveKey(key: string): boolean {
+  const lowercaseKey = key.toLowerCase();
+  return SENSITIVE_KEYS.some((k) => lowercaseKey.includes(k));
+}
+
 /**
- * Sanitize a string by masking PII
+ * Sanitize a string by masking PII and secrets
  */
 export function sanitizeString(
   input: string,
@@ -84,106 +125,138 @@ export function sanitizeString(
   if (!input || typeof input !== 'string') {
     return input;
   }
-  
+
   let result = input;
-  
-  // Apply built-in patterns
+
+  // Always mask security-sensitive tokens/keys first (before email/phone regexes alter them)
+  result = result.replace(PATTERNS.authHeader, REPLACEMENTS.authHeader);
+  result = result.replace(PATTERNS.jwt, REPLACEMENTS.jwt);
+  result = result.replace(PATTERNS.apiKey, REPLACEMENTS.apiKey);
+  result = result.replace(PATTERNS.inlineCredential, REPLACEMENTS.inlineCredential);
+
   if (options.maskEmails) {
     result = result.replace(PATTERNS.email, REPLACEMENTS.email);
   }
-  
+
   if (options.maskIPs) {
     result = result.replace(PATTERNS.ipv4, REPLACEMENTS.ipv4);
     result = result.replace(PATTERNS.ipv6, REPLACEMENTS.ipv6);
+    result = result.replace(PATTERNS.ipv6Compressed, REPLACEMENTS.ipv6);
   }
-  
-  if (options.maskPhones) {
-    result = result.replace(PATTERNS.phone, REPLACEMENTS.phone);
-  }
-  
+
   if (options.maskSSN) {
     result = result.replace(PATTERNS.ssn, REPLACEMENTS.ssn);
   }
-  
+
   if (options.maskCreditCards) {
     result = result.replace(PATTERNS.creditCard, REPLACEMENTS.creditCard);
   }
-  
-  // Always mask these security-sensitive patterns
-  result = result.replace(PATTERNS.jwt, REPLACEMENTS.jwt);
-  result = result.replace(PATTERNS.apiKey, REPLACEMENTS.apiKey);
-  result = result.replace(PATTERNS.authHeader, REPLACEMENTS.authHeader);
-  
-  // Apply custom patterns
+
+  if (options.maskPhones) {
+    result = result.replace(PATTERNS.phone, REPLACEMENTS.phone);
+  }
+
   if (options.customPatterns) {
     for (const { pattern, replacement } of options.customPatterns) {
       result = result.replace(pattern, replacement);
     }
   }
-  
+
   return result;
 }
 
+const MAX_SANITIZE_DEPTH = 12;
+
+function sanitizeObjectInternal(
+  obj: unknown,
+  options: SanitizeOptions,
+  seen: WeakSet<object>,
+  depth: number
+): unknown {
+  if (obj === null || obj === undefined) {
+    return obj;
+  }
+
+  if (typeof obj === 'string') {
+    return sanitizeString(obj, options);
+  }
+
+  if (typeof obj === 'number' || typeof obj === 'boolean') {
+    return obj;
+  }
+
+  if (typeof obj === 'bigint') {
+    return obj.toString();
+  }
+
+  if (obj instanceof Date) {
+    return obj.toISOString();
+  }
+
+  if (Buffer.isBuffer(obj)) {
+    return `[Buffer(${obj.length} bytes)]`;
+  }
+
+  if (depth > MAX_SANITIZE_DEPTH) {
+    return '[MaxDepthExceeded]';
+  }
+
+  if (obj instanceof Error) {
+    if (seen.has(obj)) {
+      return '[Circular]';
+    }
+    seen.add(obj);
+    const errorWithCode = obj as Error & { code?: unknown; status?: unknown; statusCode?: unknown };
+    return {
+      name: obj.name,
+      message: sanitizeString(obj.message, options),
+      ...(errorWithCode.code !== undefined ? { code: errorWithCode.code } : {}),
+      ...(errorWithCode.statusCode !== undefined ? { statusCode: errorWithCode.statusCode } : {}),
+      ...(errorWithCode.status !== undefined ? { status: errorWithCode.status } : {}),
+      ...(obj.stack ? { stack: sanitizeString(obj.stack, options) } : {}),
+    };
+  }
+
+  if (typeof obj === 'object') {
+    if (seen.has(obj)) {
+      return '[Circular]';
+    }
+    seen.add(obj);
+
+    if (Array.isArray(obj)) {
+      return obj.map((item) => sanitizeObjectInternal(item, options, seen, depth + 1));
+    }
+
+    const sanitizedEntries: Array<[string, unknown]> = [];
+    for (const [key, value] of Object.entries(obj)) {
+      if (isSensitiveKey(key)) {
+        sanitizedEntries.push([key, '[REDACTED]']);
+      } else {
+        sanitizedEntries.push([key, sanitizeObjectInternal(value, options, seen, depth + 1)]);
+      }
+    }
+
+    return Object.fromEntries(sanitizedEntries);
+  }
+
+  return obj;
+}
+
 /**
- * Sanitize an object recursively
+ * Sanitize an object recursively with cycle detection (WeakSet)
  */
 export function sanitizeObject<T>(
   obj: T,
   options: SanitizeOptions = DEFAULT_OPTIONS
 ): T {
-  if (obj === null || obj === undefined) {
-    return obj;
-  }
-  
-  if (typeof obj === 'string') {
-    return sanitizeString(obj, options) as T;
-  }
-  
-  if (Array.isArray(obj)) {
-    return obj.map(item => sanitizeObject(item, options)) as T;
-  }
-  
-  if (typeof obj === 'object') {
-    const sanitizedEntries: Array<[string, unknown]> = [];
-    
-    for (const [key, value] of Object.entries(obj)) {
-      // Completely redact known sensitive keys
-      const lowercaseKey = key.toLowerCase();
-      if (SENSITIVE_KEYS.some(k => lowercaseKey.includes(k))) {
-        sanitizedEntries.push([key, '[REDACTED]']);
-      } else {
-        sanitizedEntries.push([key, sanitizeObject(value, options)]);
-      }
-    }
-    
-    return Object.fromEntries(sanitizedEntries) as T;
-  }
-  
-  return obj;
+  return sanitizeObjectInternal(obj, options, new WeakSet<object>(), 0) as T;
 }
-
-// Keys that should be completely redacted
-const SENSITIVE_KEYS = [
-  'password',
-  'secret',
-  'token',
-  'apikey',
-  'api_key',
-  'authorization',
-  'cookie',
-  'session',
-  'creditcard',
-  'credit_card',
-  'ssn',
-  'socialsecurity',
-  'social_security',
-];
 
 /**
  * Create a sanitized logger wrapper
  */
 export function createSanitizedLogger(
-  logger: {
+  targetLogger: {
     info: (msg: string, meta?: object) => void;
     warn: (msg: string, meta?: object) => void;
     error: (msg: string, meta?: object) => void;
@@ -195,29 +268,29 @@ export function createSanitizedLogger(
     message: sanitizeString(msg, options),
     meta: meta ? sanitizeObject(meta, options) : undefined,
   });
-  
+
   return {
     info: (msg: string, meta?: object) => {
       const { message, meta: sanitizedMeta } = sanitize(msg, meta);
-      logger.info(message, sanitizedMeta);
+      targetLogger.info(message, sanitizedMeta);
     },
     warn: (msg: string, meta?: object) => {
       const { message, meta: sanitizedMeta } = sanitize(msg, meta);
-      logger.warn(message, sanitizedMeta);
+      targetLogger.warn(message, sanitizedMeta);
     },
     error: (msg: string, meta?: object) => {
       const { message, meta: sanitizedMeta } = sanitize(msg, meta);
-      logger.error(message, sanitizedMeta);
+      targetLogger.error(message, sanitizedMeta);
     },
     debug: (msg: string, meta?: object) => {
       const { message, meta: sanitizedMeta } = sanitize(msg, meta);
-      logger.debug(message, sanitizedMeta);
+      targetLogger.debug(message, sanitizedMeta);
     },
   };
 }
 
 /**
- * Middleware to sanitize request logs
+ * Sanitize request payload parts for safe logging
  */
 export function sanitizeRequestForLogging(req: {
   body?: unknown;
@@ -231,24 +304,28 @@ export function sanitizeRequestForLogging(req: {
   headers?: Record<string, string | string[] | undefined>;
 } {
   const sanitizedHeaderEntries: Array<[string, string | undefined]> = [];
-  
+
   if (req.headers) {
     for (const [key, value] of Object.entries(req.headers)) {
       const lowercaseKey = key.toLowerCase();
       if (
         lowercaseKey === 'authorization' ||
         lowercaseKey === 'cookie' ||
-        lowercaseKey === 'x-api-key'
+        lowercaseKey === 'set-cookie' ||
+        lowercaseKey === 'x-api-key' ||
+        lowercaseKey === 'x-csrf-token' ||
+        lowercaseKey === 'x-metrics-key' ||
+        lowercaseKey === 'x-local-ipc-token'
       ) {
         sanitizedHeaderEntries.push([key, '[REDACTED]']);
       } else if (Array.isArray(value)) {
-        sanitizedHeaderEntries.push([key, value.map(v => sanitizeString(v)).join(', ')]);
+        sanitizedHeaderEntries.push([key, value.map((v) => sanitizeString(v)).join(', ')]);
       } else if (typeof value === 'string') {
         sanitizedHeaderEntries.push([key, sanitizeString(value)]);
       }
     }
   }
-  
+
   return {
     body: req.body ? sanitizeObject(req.body) : undefined,
     query: req.query ? sanitizeObject(req.query) : undefined,

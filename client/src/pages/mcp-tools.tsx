@@ -11,6 +11,8 @@ import { Separator } from "@/components/ui/separator";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import {
   Wrench,
   Search,
@@ -66,7 +68,7 @@ export default function MCPTools() {
   const [toolParams, setToolParams] = useState<Record<string, string>>({});
   const [executionResult, setExecutionResult] = useState<ToolExecutionResult | null>(null);
 
-  const { data: toolsData, isLoading } = useQuery<{ success: boolean; count: number; tools: Tool[] }>({
+  const { data: toolsData, isLoading, isError, error, refetch } = useQuery<{ success: boolean; count: number; tools: Tool[] }>({
     queryKey: ["/api/mcp/tools"],
   });
 
@@ -96,10 +98,10 @@ export default function MCPTools() {
         });
       }
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Execution Error",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Tool execution failed."),
         variant: "destructive",
       });
     },
@@ -188,6 +190,14 @@ export default function MCPTools() {
           </div>
         )}
       </div>
+
+      {isError && (
+        <ErrorCard
+          title="Failed to load MCP tools"
+          message={getUserFriendlyErrorMessage(error, "Unable to load available compliance tools.")}
+          onRetry={() => refetch()}
+        />
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
         <div className="lg:col-span-1 space-y-4">

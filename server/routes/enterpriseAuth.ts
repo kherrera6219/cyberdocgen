@@ -6,15 +6,16 @@ import { logger } from '../utils/logger';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
 import { authStrictLimiter, authLimiter } from '../middleware/rateLimiter';
 import { sendPasswordResetEmail, sendVerificationEmail } from '../services/emailService';
-import { getRuntimeConfig } from '../config/runtime';
+import { getRuntimeConfig, isLocalMode } from '../config/runtime';
 import { getRequiredUserId, getUserId } from '../replitAuth';
-import { 
-  secureHandler, 
+import {
+  secureHandler,
   validateInput,
+  AppError,
   ValidationError,
   UnauthorizedError,
   ForbiddenError,
-  ConflictError
+  ConflictError,
 } from '../utils/errorHandling';
 
 const router = Router();
@@ -30,8 +31,10 @@ const createAccountSchema = z.object({
   email: z.string().email('Invalid email address'),
   password: z.string()
     .min(12, 'Password must be at least 12 characters')
-    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/, 
-           'Password must contain uppercase, lowercase, number, and special character'),
+    .regex(
+      /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/,
+      'Password must contain uppercase, lowercase, number, and special character'
+    ),
   firstName: z.string().optional(),
   lastName: z.string().optional(),
   phoneNumber: z.string().regex(/^\+?[1-9]\d{1,14}$/, 'Invalid phone number format').optional(),
@@ -47,8 +50,10 @@ const passwordResetConfirmSchema = z.object({
   token: z.string().min(1, 'Reset token required'),
   newPassword: z.string()
     .min(12, 'Password must be at least 12 characters')
-    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/, 
-           'Password must contain uppercase, lowercase, number, and special character'),
+    .regex(
+      /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/,
+      'Password must contain uppercase, lowercase, number, and special character'
+    ),
 });
 
 // Email verification schema
@@ -64,7 +69,15 @@ const googleAuthSetupSchema = z.object({
 // Google Authenticator verify schema
 const googleAuthVerifySchema = z.object({
   userId: z.string().optional(),
-  token: z.string().length(6, 'TOTP code must be 6 digits'),
+  token: z.string().length(6, 'TOTP code must be 6 digits').regex(/^\d+$/, 'TOTP code must be 6 digits'),
+});
+
+// MFA login completion schema (UX-C1)
+const verifyMfaLoginSchema = z.object({
+  token: z.string().length(6, 'TOTP code must be 6 digits').regex(/^\d+$/, 'TOTP code must be 6 digits').optional(),
+  backupCode: z.string().trim().min(6).max(32).optional(),
+}).refine((data) => Boolean(data.token || data.backupCode), {
+  message: 'Either a 6-digit TOTP token or a backup code is required',
 });
 
 // Passkey registration schema
@@ -77,11 +90,22 @@ const passkeyRegistrationSchema = z.object({
   transports: z.array(z.string()),
 });
 
+/**
+ * SEC-H13: Never fall back to untrusted `req.get('host')` header in production cloud mode.
+ */
 function getTrustedBaseUrl(req: Request): string {
   const configuredBaseUrl = getRuntimeConfig().server.baseUrl?.trim();
+  if (configuredBaseUrl) {
+    return configuredBaseUrl.replace(/\/+$/, '');
+  }
+
+  if (process.env.NODE_ENV === 'production' && !isLocalMode()) {
+    logger.error('BASE_URL is required in production cloud mode to prevent Host header poisoning');
+    throw new AppError('Server base URL is not configured', 500, 'CONFIG_ERROR');
+  }
+
   const fallbackBaseUrl = `${req.protocol}://${req.get('host')}`;
-  const baseUrl = configuredBaseUrl || fallbackBaseUrl;
-  return baseUrl.replace(/\/+$/, '');
+  return fallbackBaseUrl.replace(/\/+$/, '');
 }
 
 function resolveAuthenticatedOrTestUserId(req: Request, fallbackUserId?: string): string {
@@ -115,9 +139,9 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
     throw new UnauthorizedError(result.error || 'Authentication failed');
   }
 
+  const requiresMFA = Boolean(result.user?.twoFactorEnabled);
+
   // Regenerate session to prevent session fixation attacks.
-  // A 5 s timeout guards against express-session store hangs where
-  // the regenerate or save callback is never invoked.
   const regenerateSession = (): Promise<void> => {
     return new Promise((resolve, reject) => {
       if (!req.session) {
@@ -141,13 +165,14 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
           return;
         }
 
-        // Set user data on the new session
+        // Set user data on the new session; never pre-approve MFA on password login
         req.session.userId = result.user?.id;
         req.session.email = result.user?.email;
-        req.session.mfaEnabled = result.user?.twoFactorEnabled;
+        req.session.mfaEnabled = requiresMFA;
+        req.session.mfaVerified = false;
+        delete req.session.mfaVerifiedAt;
         req.session.loginTime = new Date().toISOString();
 
-        // Save the new session
         req.session.save((saveErr) => {
           if (saveErr) {
             logger.error('Session save failed', { error: saveErr.message });
@@ -163,18 +188,94 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
   logger.info('User logged in successfully with session regeneration', {
     userId: result.user?.id,
     email: result.user?.email,
-    mfaEnabled: result.user?.twoFactorEnabled,
+    mfaEnabled: requiresMFA,
   });
 
   res.json({
     success: true,
     data: {
-      message: 'Login successful',
+      message: requiresMFA ? 'MFA verification required' : 'Login successful',
       user: result.user,
-      requiresMFA: result.user?.twoFactorEnabled || false,
-    }
+      requiresMFA,
+    },
   });
 }));
+
+/**
+ * Complete MFA login challenge (UX-C1)
+ * Verifies a 6-digit TOTP code or backup code for a session awaiting MFA completion.
+ */
+router.post(
+  '/verify-mfa-login',
+  authLimiter,
+  validateInput(verifyMfaLoginSchema),
+  secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
+    const userId = getUserId(req);
+    if (!userId) {
+      throw new UnauthorizedError('Authentication session required before completing MFA');
+    }
+
+    const { token, backupCode } = req.body as z.infer<typeof verifyMfaLoginSchema>;
+    const ipAddress = req.ip || req.socket.remoteAddress || '127.0.0.1';
+
+    const totpSettings = await mfaService.getTOTPSettings(userId);
+    if (!totpSettings) {
+      throw new ValidationError('MFA is not configured for this account');
+    }
+
+    let verified = false;
+    let method: 'totp' | 'backup_code' = 'totp';
+
+    if (backupCode) {
+      method = 'backup_code';
+      verified = await mfaService.verifyBackupCode(userId, backupCode, totpSettings.backupCodes, ipAddress);
+      if (verified) {
+        await mfaService.updateBackupCodes(userId, totpSettings.backupCodes);
+      }
+    } else if (token) {
+      const verification = await mfaService.verifyTOTP(userId, token, totpSettings.secret, ipAddress);
+      verified = typeof verification === 'boolean' ? verification : Boolean(verification?.verified);
+    }
+
+    if (!verified) {
+      throw new UnauthorizedError(
+        method === 'backup_code' ? 'Invalid backup code' : 'Invalid MFA verification code'
+      );
+    }
+
+    if (req.session) {
+      req.session.mfaVerified = true;
+      req.session.mfaVerifiedAt = new Date();
+      req.session.mfaEnabled = true;
+
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
+
+    await auditService.logAuditEvent({
+      userId,
+      action: AuditAction.UPDATE,
+      resourceType: 'mfa_login_verification',
+      resourceId: userId,
+      ipAddress,
+      riskLevel: RiskLevel.LOW,
+      additionalContext: { method, verified: true },
+    });
+
+    res.json({
+      success: true,
+      data: {
+        verified: true,
+        method,
+        message: 'MFA verification completed successfully',
+      },
+    });
+  })
+);
 
 /**
  * Create enterprise user account
@@ -182,21 +283,19 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
  */
 router.post('/signup', authStrictLimiter, validateInput(createAccountSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+
   try {
     const result = await enterpriseAuthService.createAccount(req.body, ipAddress);
-    
-    const verificationUrl = `${getTrustedBaseUrl(req)}/api/enterprise-auth/verify-email?token=${result.emailToken}`;
+
+    const verificationUrl = `${getTrustedBaseUrl(req)}/api/auth/enterprise/verify-email?token=${encodeURIComponent(result.emailToken)}`;
     await sendVerificationEmail(result.user.email, verificationUrl);
-    
+
     logger.info('Enterprise account creation initiated', {
       userId: result.user.id,
       email: result.user.email,
       requiresEmailVerification: true,
     });
 
-    // Log the verification URL at debug level for development convenience,
-    // but NEVER expose tokens or URLs in the API response — they must arrive via email only.
     if (process.env.NODE_ENV !== 'production') {
       logger.debug?.('Email verification link (DEV — not sent via email in this environment)', {
         userId: result.user.id,
@@ -209,7 +308,7 @@ router.post('/signup', authStrictLimiter, validateInput(createAccountSchema), se
       data: {
         message: 'Account created successfully. Please check your email for verification.',
         user: result.user,
-      }
+      },
     });
   } catch (error: unknown) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -222,14 +321,13 @@ router.post('/signup', authStrictLimiter, validateInput(createAccountSchema), se
 
 /**
  * Verify email address (POST)
- * Standard auth rate limiting
  */
 router.post('/verify-email', authLimiter, validateInput(emailVerificationSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const { token } = req.body;
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+
   const verified = await enterpriseAuthService.verifyEmail(token, ipAddress);
-  
+
   if (!verified) {
     throw new ValidationError('Invalid or expired verification token');
   }
@@ -238,67 +336,68 @@ router.post('/verify-email', authLimiter, validateInput(emailVerificationSchema)
     success: true,
     data: {
       message: 'Email verified successfully. Your account is now active.',
-    }
+    },
   });
 }));
 
 /**
  * Verify email address (GET - for email link clicks)
- * Standard auth rate limiting
  */
 router.get('/verify-email', authLimiter, secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const token = req.query.token as string;
   if (!token) {
     throw new ValidationError('Verification token is required');
   }
-  
+
   const ipAddress = req.ip || req.socket.remoteAddress;
   const verified = await enterpriseAuthService.verifyEmail(token, ipAddress);
-  
+
   if (!verified) {
     throw new ValidationError('Invalid or expired verification token');
   }
 
-  // Redirect to login page after successful verification
   res.redirect('/enterprise-login?verified=true');
 }));
 
 /**
  * Request password reset
- * Strict rate limiting to prevent enumeration and abuse
+ * SEC-M08: Never call sendPasswordResetEmail with dummy `'reset_email_sent'` sentinel when user doesn't exist;
+ * always return uniform non-enumerating response.
  */
 router.post('/forgot-password', authStrictLimiter, validateInput(passwordResetRequestSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const { email } = req.body;
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+  const trustedBaseUrl = getTrustedBaseUrl(req);
+
   const resetToken = await enterpriseAuthService.initiatePasswordReset({
     email,
-    resetUrl: `${getTrustedBaseUrl(req)}/reset-password`,
+    resetUrl: `${trustedBaseUrl}/reset-password`,
   }, ipAddress);
-  
-  const resetUrl = `${getTrustedBaseUrl(req)}/reset-password?token=${resetToken}`;
-  await sendPasswordResetEmail(email, resetUrl);
-  
-  // Always return success to prevent email enumeration
+
+  const hasRealToken = Boolean(resetToken && resetToken !== 'reset_email_sent');
+  if (hasRealToken) {
+    const resetUrl = `${trustedBaseUrl}/reset-password?token=${encodeURIComponent(resetToken)}`;
+    await sendPasswordResetEmail(email, resetUrl);
+  }
+
+  // Always return uniform success message to prevent email enumeration
   res.json({
     success: true,
     data: {
       message: 'If an account with that email exists, a password reset link has been sent.',
-      // Don't send token in production - it should be emailed
-      ...(process.env.NODE_ENV !== 'production' && { resetToken }),
-    }
+      ...(process.env.NODE_ENV !== 'production' && hasRealToken ? { resetToken } : {}),
+    },
   });
 }));
 
 /**
  * Confirm password reset
- * Strict rate limiting to prevent token brute-forcing
  */
 router.post('/reset-password', authStrictLimiter, validateInput(passwordResetConfirmSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+
   const reset = await enterpriseAuthService.confirmPasswordReset(req.body, ipAddress);
-  
+
   if (!reset) {
     throw new ValidationError('Invalid or expired reset token');
   }
@@ -307,20 +406,31 @@ router.post('/reset-password', authStrictLimiter, validateInput(passwordResetCon
     success: true,
     data: {
       message: 'Password reset successfully. You can now log in with your new password.',
-    }
+    },
   });
 }));
 
 /**
  * Setup Google Authenticator
- * Standard auth rate limiting
+ * SEC-C09: Require active MFA verification before overwriting an already-enrolled/verified authenticator!
  */
 router.post('/setup-google-authenticator', authLimiter, validateInput(googleAuthSetupSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const userId = resolveAuthenticatedOrTestUserId(req, req.body?.userId);
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+
+  const existingSettings = typeof mfaService.getAllMFASettings === 'function'
+    ? await mfaService.getAllMFASettings(userId)
+    : [];
+  const existingTotp = existingSettings.find((s) => s.mfaType === 'totp');
+  if ((existingTotp?.isEnabled || existingTotp?.isVerified) && req.session?.mfaVerified !== true) {
+    throw new ForbiddenError(
+      'MFA verification is required before reconfiguring Google Authenticator',
+      'MFA_REAUTH_REQUIRED'
+    );
+  }
+
   const setup = await enterpriseAuthService.setupGoogleAuthenticator(userId, ipAddress);
-  
+
   res.json({
     success: true,
     data: {
@@ -330,53 +440,50 @@ router.post('/setup-google-authenticator', authLimiter, validateInput(googleAuth
         secret: setup.secret,
         backupCodes: setup.backupCodes,
       },
-    }
+    },
   });
 }, { audit: { action: 'create', entityType: 'mfaSetup' } }));
 
 /**
- * Verify Google Authenticator setup
- * Standard auth rate limiting
+ * Verify Google Authenticator setup (SEC-M04)
+ * Decrypts stored TOTP secret via mfaService.getTOTPSettings(), marks TOTP verified,
+ * and elevates session with mfaVerified=true + mfaVerifiedAt.
  */
 router.post('/verify-google-authenticator', authLimiter, validateInput(googleAuthVerifySchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const userId = resolveAuthenticatedOrTestUserId(req, req.body?.userId);
   const { token } = req.body;
-  const ipAddress = req.ip || req.socket.remoteAddress;
+  const ipAddress = req.ip || req.socket.remoteAddress || '127.0.0.1';
 
-  let totpSecret: string | null = null;
-  const mfaServiceWithOptional = mfaService as typeof mfaService & {
-    getTOTPSettings?: (userId: string) => Promise<{ secret?: string; secretEncrypted?: string } | null>;
-  };
-  if (typeof mfaServiceWithOptional.getTOTPSettings === 'function') {
-    const totpSettings = await mfaServiceWithOptional.getTOTPSettings(userId);
-    totpSecret = totpSettings?.secret || null;
-  }
-  if (!totpSecret) {
-    const allSettings = await mfaService.getAllMFASettings(userId);
-    const totpSetting = allSettings.find((setting) => setting.mfaType === 'totp');
-    totpSecret = totpSetting?.secretEncrypted || null;
-  }
+  const totpSettings = await mfaService.getTOTPSettings(userId);
+  const totpSecret = totpSettings?.secret || null;
 
   if (!totpSecret) {
     throw new ValidationError('Google Authenticator not set up for this user');
   }
 
-  const verification = await mfaService.verifyTOTP(userId, token, totpSecret, req.ip);
+  const verification = await mfaService.verifyTOTP(userId, token, totpSecret, ipAddress);
   const verified = typeof verification === 'boolean'
     ? verification
     : Boolean(verification?.verified);
-  
+
   if (!verified) {
     throw new ValidationError('Invalid TOTP code');
   }
 
-  // Audit log
+  await mfaService.markTOTPVerified(userId);
+
+  if (req.session) {
+    req.session.mfaVerified = true;
+    req.session.mfaVerifiedAt = new Date();
+    req.session.mfaEnabled = true;
+  }
+
   await auditService.logAuditEvent({
     userId,
     action: AuditAction.UPDATE,
     resourceType: 'mfa_verification',
     resourceId: userId,
-    ipAddress: ipAddress || '127.0.0.1',
+    ipAddress,
     riskLevel: RiskLevel.MEDIUM,
     additionalContext: {
       mfaType: 'totp',
@@ -389,25 +496,24 @@ router.post('/verify-google-authenticator', authLimiter, validateInput(googleAut
     success: true,
     data: {
       message: 'Google Authenticator verified and enabled successfully',
-    }
+    },
   });
 }));
 
 /**
  * Register passkey
- * Standard auth rate limiting
  */
 router.post('/register-passkey', authLimiter, validateInput(passkeyRegistrationSchema), secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
   const userId = resolveAuthenticatedOrTestUserId(req, req.body?.userId);
   const ipAddress = req.ip || req.socket.remoteAddress;
-  
+
   const registration = {
     ...req.body,
     userId,
   };
 
   const registered = await enterpriseAuthService.registerPasskey(registration, ipAddress);
-  
+
   if (!registered) {
     throw new ValidationError('Passkey registration failed');
   }
@@ -416,7 +522,7 @@ router.post('/register-passkey', authLimiter, validateInput(passkeyRegistrationS
     success: true,
     data: {
       message: 'Passkey registered successfully',
-    }
+    },
   });
 }, { audit: { action: 'create', entityType: 'passkey' } }));
 
@@ -427,7 +533,6 @@ router.post('/logout', secureHandler(async (req: Request, res: Response, _next: 
   const userId = req.session?.userId;
   const email = req.session?.email;
 
-  // Audit log before destroying session
   if (userId) {
     await auditService.logAuditEvent({
       userId,
@@ -442,14 +547,13 @@ router.post('/logout', secureHandler(async (req: Request, res: Response, _next: 
     });
   }
 
-  // Destroy session and wait for completion
   const destroySession = (): Promise<void> => {
     return new Promise((resolve, reject) => {
       if (!req.session) {
         resolve();
         return;
       }
-      
+
       req.session.destroy((err) => {
         if (err) {
           logger.error('Session destruction failed', { error: err.message });
@@ -462,8 +566,7 @@ router.post('/logout', secureHandler(async (req: Request, res: Response, _next: 
   };
 
   await destroySession();
-  
-  // Clear session cookie
+
   res.clearCookie('connect.sid', {
     path: '/',
     httpOnly: true,
@@ -477,7 +580,7 @@ router.post('/logout', secureHandler(async (req: Request, res: Response, _next: 
     success: true,
     data: {
       message: 'Logged out successfully',
-    }
+    },
   });
 }));
 
@@ -492,16 +595,15 @@ router.get('/methods/:userId', secureHandler(async (req: Request, res: Response,
     throw new ForbiddenError('You can only query authentication methods for your own account');
   }
   const resolvedUserId = resolveAuthenticatedOrTestUserId(req, userId);
-  
-  // Get user's authentication methods
+
   const mfaSettings = await mfaService.getAllMFASettings(resolvedUserId);
   const passkeyCount = await mfaService.getPasskeyCount(resolvedUserId);
-  
+
   const methods = {
-    password: true, // Always available for enterprise accounts
-    totp: mfaSettings.some(m => m.mfaType === 'totp' && m.isEnabled),
-    sms: mfaSettings.some(m => m.mfaType === 'sms' && m.isEnabled),
-    backupCodes: mfaSettings.some(m => m.mfaType === 'backup_codes' && m.isEnabled),
+    password: true,
+    totp: mfaSettings.some((m) => m.mfaType === 'totp' && m.isEnabled),
+    sms: mfaSettings.some((m) => m.mfaType === 'sms' && m.isEnabled),
+    backupCodes: mfaSettings.some((m) => m.mfaType === 'backup_codes' && m.isEnabled),
     passkey: passkeyCount > 0,
   };
 
@@ -510,7 +612,7 @@ router.get('/methods/:userId', secureHandler(async (req: Request, res: Response,
     data: {
       methods,
       mfaEnabled: methods.totp || methods.sms || methods.passkey,
-    }
+    },
   });
 }));
 
@@ -521,9 +623,9 @@ router.get('/methods', secureHandler(async (req: Request, res: Response, _next: 
 
   const methods = {
     password: true,
-    totp: mfaSettings.some(m => m.mfaType === 'totp' && m.isEnabled),
-    sms: mfaSettings.some(m => m.mfaType === 'sms' && m.isEnabled),
-    backupCodes: mfaSettings.some(m => m.mfaType === 'backup_codes' && m.isEnabled),
+    totp: mfaSettings.some((m) => m.mfaType === 'totp' && m.isEnabled),
+    sms: mfaSettings.some((m) => m.mfaType === 'sms' && m.isEnabled),
+    backupCodes: mfaSettings.some((m) => m.mfaType === 'backup_codes' && m.isEnabled),
     passkey: passkeyCount > 0,
   };
 
@@ -532,7 +634,7 @@ router.get('/methods', secureHandler(async (req: Request, res: Response, _next: 
     data: {
       methods,
       mfaEnabled: methods.totp || methods.sms || methods.passkey,
-    }
+    },
   });
 }));
 

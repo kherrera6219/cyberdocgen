@@ -1,26 +1,54 @@
 version: 0.2
 
+env:
+  variables:
+    NODE_ENV: production
+    TRIVY_VERSION: "0.58.2"
+
 phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+    commands:
+      - echo "Installing dependencies for pre-build validation..."
+      - npm ci --ignore-scripts
+      - |
+        if ! command -v trivy >/dev/null 2>&1; then
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v${TRIVY_VERSION}
+        fi
+
   pre_build:
     commands:
-      - echo Logging in to Amazon ECR...
+      - echo "Running static checks and unit tests..."
+      - npx tsc --noEmit
+      - npm run lint
+      - npm run db:validate-parity
+      - npm run test:run
+      - echo "Logging in to Amazon ECR..."
       - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
       - REPOSITORY_URI=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/cyberdocgen
-      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
-      - IMAGE_TAG=${COMMIT_HASH:=latest}
+      - COMMIT_HASH=$(echo "${CODEBUILD_RESOLVED_SOURCE_VERSION:-unknown}" | cut -c 1-12)
+      - IMAGE_TAG="sha-${COMMIT_HASH}"
+
   build:
     commands:
-      - echo Build started on `date`
-      - echo Building the Docker image...
-      - docker build -t $REPOSITORY_URI:latest .
-      - docker tag $REPOSITORY_URI:latest $REPOSITORY_URI:$IMAGE_TAG
+      - echo "Build started on $(date)"
+      - |
+        docker build \
+          --build-arg BUILD_SHA="${CODEBUILD_RESOLVED_SOURCE_VERSION:-unknown}" \
+          --build-arg BUILD_REF="${IMAGE_TAG}" \
+          -t "${REPOSITORY_URI}:${IMAGE_TAG}" .
+      - echo "Scanning container image with Trivy (fail on CRITICAL,HIGH)..."
+      - trivy image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "${REPOSITORY_URI}:${IMAGE_TAG}"
+
   post_build:
     commands:
-      - echo Build completed on `date`
-      - echo Pushing the Docker images...
-      - docker push $REPOSITORY_URI:latest
-      - docker push $REPOSITORY_URI:$IMAGE_TAG
-      - echo Writing image definitions file...
-      - printf '[{"name":"cyberdocgen","imageUri":"%s"}]' $REPOSITORY_URI:$IMAGE_TAG > imagedefinitions.json
+      - echo "Build and security scan completed on $(date)"
+      - echo "Pushing immutable image ${REPOSITORY_URI}:${IMAGE_TAG}..."
+      - docker push "${REPOSITORY_URI}:${IMAGE_TAG}"
+      - echo "Writing ECS imagedefinitions.json..."
+      - printf '[{"name":"cyberdocgen","imageUri":"%s"}]' "${REPOSITORY_URI}:${IMAGE_TAG}" > imagedefinitions.json
+
 artifacts:
-    files: imagedefinitions.json
+  files:
+    - imagedefinitions.json

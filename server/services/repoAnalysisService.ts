@@ -1,6 +1,6 @@
 ﻿/**
  * Repository Analysis Service
- * 
+ *
  * Orchestrates the complete repository analysis workflow:
  * 1. Repository Overview - Extract system description
  * 2. Build & CI/CD - Analyze deployment pipeline
@@ -9,18 +9,18 @@
  * 5. Data Handling - Review encryption and data protection
  * 6. Operational Controls - Check logging, monitoring, backups
  * 7. Gap Identification - Identify missing controls
- * 
+ *
  * Features:
+ * - Atomic conditional status transition to prevent duplicate concurrent runs
+ * - Bounded concurrent background analysis execution (p-limit(2))
  * - Multi-phase execution with progress tracking
- * - LLM integration for deep code analysis
- * - Automatic finding generation
- * - Pause/resume capability
- * - Error recovery and retry logic
+ * - Safe failure handling guarded against unhandled rejections
  */
 
+import pLimit from 'p-limit';
 import { db } from '../db';
-import { 
-  repositorySnapshots, 
+import {
+  repositorySnapshots,
   repositoryAnalysisRuns,
   repositoryFiles,
   type InsertRepositoryAnalysisRun,
@@ -30,7 +30,6 @@ import { eq, and } from 'drizzle-orm';
 import { logger } from '../utils/logger';
 import { AppError, NotFoundError, ConflictError } from '../utils/errorHandling';
 import { auditService } from './auditService';
-import { repoParserService } from './repoParserService';
 import { codeSignalDetectorService, type CodeSignals } from './codeSignalDetectorService';
 import { controlMappingService } from './controlMappingService';
 import { repositoryFindingsService } from './repositoryFindingsService';
@@ -62,7 +61,11 @@ export interface AnalysisContext {
   };
 }
 
+const MAX_CONCURRENT_ANALYSES = 2;
+
 export class RepoAnalysisService {
+  private readonly analysisLimit = pLimit(MAX_CONCURRENT_ANALYSES);
+
   private readonly phases: AnalysisPhase[] = [
     {
       name: 'Repository Overview',
@@ -102,7 +105,7 @@ export class RepoAnalysisService {
   ];
 
   /**
-   * Start a new analysis run
+   * Start a new analysis run using an atomic conditional status transition
    */
   async startAnalysis(
     snapshotId: string,
@@ -111,8 +114,10 @@ export class RepoAnalysisService {
     organizationId: string,
     userId: string
   ): Promise<{ runId: string }> {
+    let claimedSnapshot = false;
+
     try {
-      // Verify snapshot exists and is indexed
+      // Verify snapshot exists in org scope
       const [snapshot] = await db.select()
         .from(repositorySnapshots)
         .where(and(
@@ -128,17 +133,25 @@ export class RepoAnalysisService {
         throw new ConflictError('Repository must be indexed before analysis');
       }
 
-      // Check for existing running analysis
-      const [existingRun] = await db.select()
-        .from(repositoryAnalysisRuns)
+      // Atomic conditional update: only transition indexed -> analyzing if not already claimed
+      const claimedRows = await db.update(repositorySnapshots)
+        .set({
+          status: 'analyzing',
+          analysisPhase: this.phases[0].name,
+          analysisStartedAt: new Date(),
+          updatedAt: new Date(),
+        })
         .where(and(
-          eq(repositoryAnalysisRuns.snapshotId, snapshotId),
-          eq(repositoryAnalysisRuns.phaseStatus, 'running')
-        ));
+          eq(repositorySnapshots.id, snapshotId),
+          eq(repositorySnapshots.status, 'indexed')
+        ))
+        .returning({ id: repositorySnapshots.id });
 
-      if (existingRun) {
+      if (claimedRows.length === 0) {
         throw new ConflictError('An analysis is already running for this repository');
       }
+
+      claimedSnapshot = true;
 
       // Create analysis run
       const [run] = await db.insert(repositoryAnalysisRuns).values({
@@ -150,15 +163,6 @@ export class RepoAnalysisService {
         progress: 0,
         startedAt: new Date(),
       } as InsertRepositoryAnalysisRun).returning();
-
-      // Update snapshot status
-      await db.update(repositorySnapshots)
-        .set({
-          status: 'analyzing',
-          analysisPhase: this.phases[0].name,
-          analysisStartedAt: new Date(),
-        })
-        .where(eq(repositorySnapshots.id, snapshotId));
 
       // Audit log
       await auditService.logAction({
@@ -182,18 +186,39 @@ export class RepoAnalysisService {
         depth,
       });
 
-      // Execute analysis asynchronously (don't await)
-      this.executeAnalysis(run.id, snapshot.extractedPath ?? ``, organizationId, userId)
-        .catch(error => {
-          logger.error('Analysis execution failed', {
-            runId: run.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
+      // Execute analysis asynchronously with bounded concurrency (p-limit(2))
+      void this.analysisLimit(() =>
+        this.executeAnalysis(run.id, snapshot.extractedPath ?? '', organizationId, userId)
+      ).catch((error) => {
+        logger.error('Analysis execution failed', {
+          runId: run.id,
+          error: error instanceof Error ? error.message : String(error),
         });
+      });
 
       return { runId: run.id };
-
     } catch (error) {
+      // Roll back claimed snapshot state if run creation failed before background launch
+      if (claimedSnapshot) {
+        try {
+          await db.update(repositorySnapshots)
+            .set({
+              status: 'indexed',
+              analysisPhase: null,
+              updatedAt: new Date(),
+            })
+            .where(and(
+              eq(repositorySnapshots.id, snapshotId),
+              eq(repositorySnapshots.status, 'analyzing')
+            ));
+        } catch (rollbackErr) {
+          logger.error('Failed to roll back snapshot status after startAnalysis error', {
+            snapshotId,
+            error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+          });
+        }
+      }
+
       logger.error('Failed to start analysis', {
         snapshotId,
         error: error instanceof Error ? error.message : String(error),
@@ -255,7 +280,6 @@ export class RepoAnalysisService {
 
       // Execute phases sequentially
       for (const [i, phase] of this.phases.entries()) {
-        
         // Update phase status
         await this.updateRunStatus(runId, {
           phase: phase.name,
@@ -277,7 +301,6 @@ export class RepoAnalysisService {
             phase: phase.name,
             progress: Math.round(((i + 1) / this.phases.length) * 100),
           });
-
         } catch (error) {
           logger.error('Phase failed', {
             runId,
@@ -285,15 +308,23 @@ export class RepoAnalysisService {
             error: error instanceof Error ? error.message : String(error),
           });
 
-          // Mark phase as failed
-          await this.updateRunStatus(runId, {
-            phaseStatus: 'failed',
-            errorLog: {
+          // Mark phase as failed (guarded against secondary DB failures)
+          try {
+            await this.updateRunStatus(runId, {
+              phaseStatus: 'failed',
+              errorLog: {
+                phase: phase.name,
+                error: error instanceof Error ? error.message : String(error),
+                timestamp: new Date().toISOString(),
+              },
+            });
+          } catch (statusErr) {
+            logger.error('Failed to persist phase failure status', {
+              runId,
               phase: phase.name,
-              error: error instanceof Error ? error.message : String(error),
-              timestamp: new Date().toISOString(),
-            },
-          });
+              error: statusErr instanceof Error ? statusErr.message : String(statusErr),
+            });
+          }
 
           throw error;
         }
@@ -301,14 +332,21 @@ export class RepoAnalysisService {
 
       // Analysis complete
       await this.completeAnalysis(runId, context);
-
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       logger.error('Analysis execution failed', {
         runId,
-        error: error instanceof Error ? error.message : String(error),
+        error: errMsg,
       });
 
-      await this.failAnalysis(runId, error instanceof Error ? error.message : String(error));
+      try {
+        await this.failAnalysis(runId, errMsg);
+      } catch (failErr) {
+        logger.error('Failed to mark analysis run as failed in database', {
+          runId,
+          error: failErr instanceof Error ? failErr.message : String(failErr),
+        });
+      }
     }
   }
 
@@ -328,7 +366,6 @@ export class RepoAnalysisService {
 
     context.metrics.filesAnalyzed += docFiles.length;
 
-    // For now, just log - will add LLM analysis later
     logger.info('Overview phase: found documentation files', {
       count: docFiles.length,
       files: docFiles.map(f => f.fileName),
@@ -516,6 +553,7 @@ export class RepoAnalysisService {
       .set({
         status: 'completed',
         analysisCompletedAt: new Date(),
+        updatedAt: new Date(),
       })
       .where(eq(repositorySnapshots.id, context.snapshotId));
 
@@ -527,37 +565,46 @@ export class RepoAnalysisService {
   }
 
   /**
-   * Mark analysis as failed
+   * Mark analysis as failed (wrapped in try/catch to prevent unhandledRejection on DB errors)
    */
   private async failAnalysis(runId: string, errorMessage: string): Promise<void> {
-    const [run] = await db.select()
-      .from(repositoryAnalysisRuns)
-      .where(eq(repositoryAnalysisRuns.id, runId));
+    try {
+      const [run] = await db.select()
+        .from(repositoryAnalysisRuns)
+        .where(eq(repositoryAnalysisRuns.id, runId));
 
-    if (!run) return;
+      if (!run) return;
 
-    await db.update(repositoryAnalysisRuns)
-      .set({
-        phaseStatus: 'failed',
-        errorLog: {
-          error: errorMessage,
-          timestamp: new Date().toISOString(),
-        },
-      })
-      .where(eq(repositoryAnalysisRuns.id, runId));
+      await db.update(repositoryAnalysisRuns)
+        .set({
+          phaseStatus: 'failed',
+          errorLog: {
+            error: errorMessage,
+            timestamp: new Date().toISOString(),
+          },
+        })
+        .where(eq(repositoryAnalysisRuns.id, runId));
 
-    await db.update(repositorySnapshots)
-      .set({
-        status: 'failed',
-        errorMessage,
-      })
-      .where(eq(repositorySnapshots.id, run.snapshotId));
+      await db.update(repositorySnapshots)
+        .set({
+          status: 'failed',
+          errorMessage,
+          updatedAt: new Date(),
+        })
+        .where(eq(repositorySnapshots.id, run.snapshotId));
 
-    logger.error('Analysis failed', {
-      runId,
-      snapshotId: run.snapshotId,
-      error: errorMessage,
-    });
+      logger.error('Analysis failed', {
+        runId,
+        snapshotId: run.snapshotId,
+        error: errorMessage,
+      });
+    } catch (dbError) {
+      logger.error('Failed to persist failure status for analysis run', {
+        runId,
+        originalError: errorMessage,
+        dbError: dbError instanceof Error ? dbError.message : String(dbError),
+      });
+    }
   }
 
   /**
@@ -584,7 +631,6 @@ export class RepoAnalysisService {
       }
 
       return run.repository_analysis_runs;
-
     } catch (error) {
       logger.error('Failed to get analysis status', {
         runId,
@@ -600,4 +646,3 @@ export class RepoAnalysisService {
 }
 
 export const repoAnalysisService = new RepoAnalysisService();
-

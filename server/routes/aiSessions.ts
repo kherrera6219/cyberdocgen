@@ -4,210 +4,287 @@ import { db } from '../db';
 import { aiSessions, aiMessages, insertAiSessionSchema, insertAiMessageSchema } from '@shared/schema';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import { logger } from '../utils/logger';
-import { secureHandler, NotFoundError, ValidationError } from '../utils/errorHandling';
+import {
+  secureHandler,
+  validateQuery,
+  NotFoundError,
+  ValidationError,
+} from '../utils/errorHandling';
 import { type MultiTenantRequest, requireOrganization } from '../middleware/multiTenant';
+import { paginationQuerySchema, type PaginationQueryInput } from '../validation/requestSchemas';
 
 const router = Router();
 
-router.get('/', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
+router.get(
+  '/',
+  isAuthenticated,
+  requireOrganization,
+  validateQuery(paginationQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+    const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-  const sessions = await db
-    .select()
-    .from(aiSessions)
-    .where(and(eq(aiSessions.userId, userId), eq(aiSessions.organizationId, organizationId)))
-    .orderBy(desc(aiSessions.lastMessageAt));
+    const sessions = await db
+      .select()
+      .from(aiSessions)
+      .where(and(eq(aiSessions.userId, userId), eq(aiSessions.organizationId, organizationId)))
+      .orderBy(desc(aiSessions.lastMessageAt))
+      .limit(query.limit)
+      .offset(offset);
 
-  res.json({
-    success: true,
-    data: sessions
-  });
-}));
+    res.json({
+      success: true,
+      data: sessions,
+      pagination: { limit: query.limit, offset },
+    });
+  })
+);
 
-router.get('/:id', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
-  const sessionId = req.params.id;
+router.get(
+  '/:id',
+  isAuthenticated,
+  requireOrganization,
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const sessionId = req.params.id;
 
-  const [session] = await db
-    .select()
-    .from(aiSessions)
-    .where(and(
-      eq(aiSessions.id, sessionId), 
-      eq(aiSessions.userId, userId),
-      eq(aiSessions.organizationId, organizationId)
-    ))
-    .limit(1);
+    const [session] = await db
+      .select()
+      .from(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .limit(1);
 
-  if (!session) {
-    throw new NotFoundError('Session not found');
-  }
+    if (!session) {
+      throw new NotFoundError('Session not found');
+    }
 
-  res.json({
-    success: true,
-    data: session
-  });
-}));
+    res.json({
+      success: true,
+      data: session,
+    });
+  })
+);
 
-router.post('/', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
+router.post(
+  '/',
+  isAuthenticated,
+  requireOrganization,
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
 
-  const sessionData = {
-    ...req.body,
-    userId,
-    organizationId,
-    lastMessageAt: new Date(),
-  };
+    const sessionData = {
+      ...req.body,
+      userId,
+      organizationId,
+      lastMessageAt: new Date(),
+    };
 
-  const parsed = insertAiSessionSchema.safeParse(sessionData);
-  if (!parsed.success) {
-    throw new ValidationError('Invalid session data', parsed.error.flatten());
-  }
+    const parsed = insertAiSessionSchema.safeParse(sessionData);
+    if (!parsed.success) {
+      throw new ValidationError('Invalid session data', parsed.error.flatten());
+    }
 
-  const [newSession] = await db.insert(aiSessions).values(parsed.data).returning();
-  logger.info('AI session created', { sessionId: newSession.id, userId, organizationId });
-  
-  res.status(201).json({
-    success: true,
-    data: newSession
-  });
-}));
+    const [newSession] = await db.insert(aiSessions).values(parsed.data).returning();
+    logger.info('AI session created', { sessionId: newSession.id, userId, organizationId });
 
-router.patch('/:id', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
-  const sessionId = req.params.id;
+    res.status(201).json({
+      success: true,
+      data: newSession,
+    });
+  })
+);
 
-  const [session] = await db
-    .select()
-    .from(aiSessions)
-    .where(and(
-      eq(aiSessions.id, sessionId), 
-      eq(aiSessions.userId, userId),
-      eq(aiSessions.organizationId, organizationId)
-    ))
-    .limit(1);
+router.patch(
+  '/:id',
+  isAuthenticated,
+  requireOrganization,
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const sessionId = req.params.id;
 
-  if (!session) {
-    throw new NotFoundError('Session not found');
-  }
+    const [session] = await db
+      .select()
+      .from(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .limit(1);
 
-  const { title, isActive, context } = req.body;
-  const updates: Record<string, unknown> = {};
+    if (!session) {
+      throw new NotFoundError('Session not found');
+    }
 
-  if (title !== undefined) updates.title = title;
-  if (isActive !== undefined) updates.isActive = isActive;
-  if (context !== undefined) updates.context = context;
+    const { title, isActive, context } = req.body;
+    const updates: Record<string, unknown> = {};
 
-  const [updated] = await db
-    .update(aiSessions)
-    .set(updates)
-    .where(eq(aiSessions.id, sessionId))
-    .returning();
+    if (title !== undefined) updates.title = title;
+    if (isActive !== undefined) updates.isActive = isActive;
+    if (context !== undefined) updates.context = context;
 
-  res.json({
-    success: true,
-    data: updated
-  });
-}));
+    const [updated] = await db
+      .update(aiSessions)
+      .set(updates)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .returning();
 
-router.delete('/:id', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
-  const sessionId = req.params.id;
+    res.json({
+      success: true,
+      data: updated,
+    });
+  })
+);
 
-  const [session] = await db
-    .select()
-    .from(aiSessions)
-    .where(and(
-      eq(aiSessions.id, sessionId), 
-      eq(aiSessions.userId, userId),
-      eq(aiSessions.organizationId, organizationId)
-    ))
-    .limit(1);
+router.delete(
+  '/:id',
+  isAuthenticated,
+  requireOrganization,
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const sessionId = req.params.id;
 
-  if (!session) {
-    throw new NotFoundError('Session not found');
-  }
+    const [session] = await db
+      .select()
+      .from(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .limit(1);
 
-  await db.delete(aiSessions).where(eq(aiSessions.id, sessionId));
-  logger.info('AI session deleted', { sessionId, userId, organizationId });
-  
-  res.json({
-    success: true,
-    data: { message: 'Session deleted' }
-  });
-}));
+    if (!session) {
+      throw new NotFoundError('Session not found');
+    }
 
-router.get('/:id/messages', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
-  const sessionId = req.params.id;
+    await db
+      .delete(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      );
+    logger.info('AI session deleted', { sessionId, userId, organizationId });
 
-  const [session] = await db
-    .select()
-    .from(aiSessions)
-    .where(and(
-      eq(aiSessions.id, sessionId), 
-      eq(aiSessions.userId, userId),
-      eq(aiSessions.organizationId, organizationId)
-    ))
-    .limit(1);
+    res.json({
+      success: true,
+      data: { message: 'Session deleted' },
+    });
+  })
+);
 
-  if (!session) {
-    throw new NotFoundError('Session not found or access denied');
-  }
+router.get(
+  '/:id/messages',
+  isAuthenticated,
+  requireOrganization,
+  validateQuery(paginationQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const sessionId = req.params.id;
+    const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+    const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-  const messages = await db
-    .select()
-    .from(aiMessages)
-    .where(eq(aiMessages.sessionId, sessionId))
-    .orderBy(aiMessages.createdAt);
+    const [session] = await db
+      .select()
+      .from(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .limit(1);
 
-  res.json({
-    success: true,
-    data: messages
-  });
-}));
+    if (!session) {
+      throw new NotFoundError('Session not found or access denied');
+    }
 
-router.post('/:id/messages', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const userId = getRequiredUserId(req);
-  const organizationId = req.organizationId!;
-  const sessionId = req.params.id;
+    const messages = await db
+      .select()
+      .from(aiMessages)
+      .where(eq(aiMessages.sessionId, sessionId))
+      .orderBy(aiMessages.createdAt)
+      .limit(query.limit)
+      .offset(offset);
 
-  const [session] = await db
-    .select()
-    .from(aiSessions)
-    .where(and(
-      eq(aiSessions.id, sessionId), 
-      eq(aiSessions.userId, userId),
-      eq(aiSessions.organizationId, organizationId)
-    ))
-    .limit(1);
+    res.json({
+      success: true,
+      data: messages,
+      pagination: { limit: query.limit, offset },
+    });
+  })
+);
 
-  if (!session) {
-    throw new NotFoundError('Session not found or access denied');
-  }
+router.post(
+  '/:id/messages',
+  isAuthenticated,
+  requireOrganization,
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const userId = getRequiredUserId(req);
+    const organizationId = req.organizationId!;
+    const sessionId = req.params.id;
 
-  const messageData = { ...req.body, sessionId };
-  const parsed = insertAiMessageSchema.safeParse(messageData);
-  if (!parsed.success) {
-    throw new ValidationError('Invalid message data', parsed.error.flatten());
-  }
+    const [session] = await db
+      .select()
+      .from(aiSessions)
+      .where(
+        and(
+          eq(aiSessions.id, sessionId),
+          eq(aiSessions.userId, userId),
+          eq(aiSessions.organizationId, organizationId)
+        )
+      )
+      .limit(1);
 
-  const [newMessage] = await db.insert(aiMessages).values(parsed.data).returning();
+    if (!session) {
+      throw new NotFoundError('Session not found or access denied');
+    }
 
-  await db
-    .update(aiSessions)
-    .set({ lastMessageAt: new Date() })
-    .where(eq(aiSessions.id, sessionId));
+    const messageData = { ...req.body, sessionId };
+    const parsed = insertAiMessageSchema.safeParse(messageData);
+    if (!parsed.success) {
+      throw new ValidationError('Invalid message data', parsed.error.flatten());
+    }
 
-  res.status(201).json({
-    success: true,
-    data: newMessage
-  });
-}));
+    const [newMessage] = await db.insert(aiMessages).values(parsed.data).returning();
+
+    await db
+      .update(aiSessions)
+      .set({ lastMessageAt: new Date() })
+      .where(eq(aiSessions.id, sessionId));
+
+    res.status(201).json({
+      success: true,
+      data: newMessage,
+    });
+  })
+);
 
 export default router;

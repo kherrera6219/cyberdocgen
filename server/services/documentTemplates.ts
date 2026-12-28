@@ -1,5 +1,6 @@
 import { logger } from '../utils/logger';
 import { z } from 'zod';
+import type { CompanyProfile } from '@shared/schema';
 import {
   createDynamicVariableSchema,
   generateFromTemplateSchema,
@@ -54,8 +55,132 @@ function replaceTemplateToken(content: string, key: string, value: string): stri
   return content.split(token).join(value);
 }
 
+function formatListField(value: unknown): string {
+  if (Array.isArray(value)) {
+    const items = value.map((v) => String(v).trim()).filter(Boolean);
+    return items.join(', ');
+  }
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+  return '';
+}
+
+/**
+ * Shared company-profile to template-variable mapper (QUAL-02, QUAL-14).
+ * Uses real CompanyProfile fields when present and emits explicit [TO BE COMPLETED]
+ * placeholders instead of fabricated infrastructure/role assertions.
+ */
+export function buildDocumentTemplateVariables(
+  companyProfile: Partial<CompanyProfile> & Record<string, any>
+): Record<string, any> {
+  const placeholder = '[TO BE COMPLETED]';
+  const today = new Date().toISOString().split('T')[0];
+  const nextReview = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+  const infraString = formatListField(companyProfile.cloudInfrastructure);
+  const appsString = formatListField(companyProfile.businessApplications);
+  const frameworksString = formatListField(companyProfile.complianceFrameworks);
+  const regionsString = formatListField(
+    companyProfile.dataResidencyRegions || companyProfile.operatingRegions || companyProfile.locations
+  );
+
+  const companyName = (companyProfile.companyName || '').trim() || placeholder;
+  const industry = (companyProfile.industry || '').trim() || placeholder;
+  const companySize = (companyProfile.companySize || '').trim() || placeholder;
+  const headquarters = (companyProfile.headquarters || '').trim() || placeholder;
+  const dataClassification = (companyProfile.dataClassification || '').trim() || placeholder;
+
+  const approvedBy =
+    (companyProfile.executiveSponsor ||
+      companyProfile.securityOfficer ||
+      companyProfile.cisoName ||
+      '').trim() || placeholder;
+  const documentOwner =
+    (companyProfile.complianceOwner ||
+      companyProfile.documentOwner ||
+      companyProfile.securityContact ||
+      '').trim() || placeholder;
+  const dataCenters =
+    regionsString ||
+    (infraString ? `${infraString} (${placeholder} — specify regions)` : placeholder);
+  const remoteLocations =
+    (companyProfile.remoteWorkPolicy || companyProfile.remoteLocations || '').trim() || placeholder;
+  const businessUnits =
+    formatListField(companyProfile.businessUnits) || placeholder;
+  const departments =
+    formatListField(companyProfile.departments) || placeholder;
+  const thirdPartyServices =
+    formatListField(companyProfile.thirdPartyVendors || companyProfile.subProcessors) || placeholder;
+  const informationSystems = appsString || placeholder;
+  const networks =
+    formatListField(companyProfile.networkArchitecture || companyProfile.networks) || placeholder;
+  const mobileDevices =
+    (companyProfile.endpointManagement || companyProfile.mobileDevices || '').trim() || placeholder;
+  const exclusions =
+    (companyProfile.scopeExclusions || companyProfile.exclusions || '').trim() || placeholder;
+  const legalRequirements =
+    frameworksString ||
+    formatListField(companyProfile.regulatoryRequirements) ||
+    placeholder;
+
+  return {
+    company_name: companyName,
+    companyName,
+    industry,
+    company_size: companySize,
+    companySize,
+    primary_locations: headquarters,
+    headquarters,
+    cloud_infrastructure: infraString || placeholder,
+    cloudInfrastructure: infraString || placeholder,
+    data_classification: dataClassification,
+    dataClassification,
+    business_applications: appsString || placeholder,
+    businessApplications: appsString || placeholder,
+
+    approval_date: today,
+    approvalDate: today,
+    effective_date: today,
+    effectiveDate: today,
+    next_review_date: nextReview,
+    nextReviewDate: nextReview,
+
+    approved_by: approvedBy,
+    approvedBy,
+    document_owner: documentOwner,
+    documentOwner,
+    version: '1.0.0',
+
+    data_centers: dataCenters,
+    dataCenters,
+    remote_locations: remoteLocations,
+    remoteLocations,
+    business_units: businessUnits,
+    businessUnits,
+    departments,
+    third_party_services: thirdPartyServices,
+    thirdPartyServices,
+    information_systems: informationSystems,
+    informationSystems,
+    networks,
+    cloud_services: infraString || placeholder,
+    cloudServices: infraString || placeholder,
+    mobile_devices: mobileDevices,
+    mobileDevices,
+    exclusions,
+    legal_requirements: legalRequirements,
+    legalRequirements,
+  };
+}
+
 // Template management functions
 export class DocumentTemplateService {
+  static buildDocumentTemplateVariables(
+    companyProfile: Partial<CompanyProfile> & Record<string, any>
+  ): Record<string, any> {
+    return buildDocumentTemplateVariables(companyProfile);
+  }
   
   // Get templates by framework
   static getTemplatesByFramework(framework: string): DocumentTemplate[] {

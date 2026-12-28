@@ -1,24 +1,95 @@
+substitutions:
+  _REGION: us-central1
+  _REPOSITORY: cyberdocgen
+  _SERVICE: cyberdocgen
+
 steps:
-  # Build the container image
-  - name: 'gcr.io/cloud-builders/docker'
-    args: ['build', '-t', 'gcr.io/$PROJECT_ID/cyberdocgen:$COMMIT_SHA', '.']
-  
-  # Push the image to Container Registry
-  - name: 'gcr.io/cloud-builders/docker'
-    args: ['push', 'gcr.io/$PROJECT_ID/cyberdocgen:$COMMIT_SHA']
-  
-  # Deploy container image to Cloud Run
-  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+  # 1. Build immutable container image tagged with $SHORT_SHA for Artifact Registry
+  - id: build-image
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '--build-arg'
+      - 'BUILD_SHA=$COMMIT_SHA'
+      - '--build-arg'
+      - 'BUILD_REF=$SHORT_SHA'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/app:$SHORT_SHA'
+      - '.'
+
+  # 2. Scan container image with Trivy before pushing (fail on CRITICAL/HIGH)
+  - id: scan-image
+    name: 'aquasec/trivy:0.58.2'
+    args:
+      - 'image'
+      - '--exit-code'
+      - '1'
+      - '--severity'
+      - 'CRITICAL,HIGH'
+      - '--ignore-unfixed'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/app:$SHORT_SHA'
+
+  # 3. Push verified image to Google Artifact Registry (migrated off deprecated gcr.io)
+  - id: push-image
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/app:$SHORT_SHA'
+
+  # 4. Deploy revision to Cloud Run with --no-traffic and canary tag for staged verification
+  - id: deploy-no-traffic
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
     entrypoint: gcloud
     args:
       - 'run'
       - 'deploy'
-      - 'cyberdocgen'
+      - '${_SERVICE}'
       - '--image'
-      - 'gcr.io/$PROJECT_ID/cyberdocgen:$COMMIT_SHA'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/app:$SHORT_SHA'
       - '--region'
-      - 'us-central1'
+      - '${_REGION}'
       - '--platform'
       - 'managed'
+      - '--no-traffic'
+      - '--tag'
+      - 'canary-$SHORT_SHA'
+      - '--set-env-vars'
+      - 'NODE_ENV=production,DEPLOYMENT_MODE=cloud,LOCAL_SERVER=true'
+
+  # 5. Staged smoke-check against the isolated canary revision URL (/live and /ready)
+  - id: smoke-check
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
+    entrypoint: bash
+    args:
+      - '-euo'
+      - 'pipefail'
+      - '-c'
+      - |
+        CANARY_URL=$(gcloud run services describe "${_SERVICE}" \
+          --region "${_REGION}" \
+          --format='value(status.traffic[?tag=canary-'"$SHORT_SHA"'].url)')
+        if [ -z "$CANARY_URL" ]; then
+          echo "ERROR: Could not resolve canary revision URL"
+          exit 1
+        fi
+        echo "Probing canary revision at ${CANARY_URL}"
+        curl -fsS --retry 5 --retry-delay 3 "${CANARY_URL}/live"
+        curl -fsS --retry 5 --retry-delay 3 "${CANARY_URL}/ready"
+        echo "Canary smoke checks passed."
+
+  # 6. Promote verified canary revision to 100% live traffic
+  - id: promote-traffic
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'services'
+      - 'update-traffic'
+      - '${_SERVICE}'
+      - '--region'
+      - '${_REGION}'
+      - '--to-tags'
+      - 'canary-$SHORT_SHA=100'
+
 images:
-  - 'gcr.io/$PROJECT_ID/cyberdocgen:$COMMIT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/app:$SHORT_SHA'

@@ -7,17 +7,32 @@ directories:
 npmRebuild: false
 files:
   - dist/index.cjs
+  - dist/*.wasm
+  - dist/*.data
+  - dist/vector.tar.gz
   - dist/public/**/*
   - dist/electron/**/*
-  - dist/migrations/**/*
-  - local-data/cyberdocgen.db
+  - dist/migrations/pglite/**/*
   - package.json
   - node_modules/**/*
 asar: true
+asarUnpack:
+  - dist/index.cjs
+  - dist/*.wasm
+  - dist/*.data
+  - dist/vector.tar.gz
+  - dist/migrations/pglite/**/*
+  - node_modules/keytar/**/*
+publish:
+  - provider: github
+    owner: kherrera6219
+    repo: cyberdocgen
+    releaseType: draft
 win:
   target:
     - nsis
   legalTrademarks: CyberDocGen
+  # Release pipelines enforce signing via RELEASE_FORCE_CODESIGN=true (-c.win.forceCodeSigning=true)
   forceCodeSigning: false
   icon: build/icon.ico
 nsis:
@@ -28,12 +43,11 @@ nsis:
   uninstallerIcon: build/icon.ico
   installerIcon: build/icon.ico
   include: installer.nsh
-  uninstallerSidebar: uninstaller.nsh
   perMachine: false
   allowElevation: true
-  deleteAppDataOnUninstall: true
+  # Must remain false so uninstaller.nsh controls optional user-data retention prompt
+  deleteAppDataOnUninstall: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: CyberDocGen
   artifactName: "${productName}-Setup-${version}.${ext}"
-  publish: null

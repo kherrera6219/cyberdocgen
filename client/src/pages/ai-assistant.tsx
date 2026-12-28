@@ -10,6 +10,10 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { openExternalUrl } from "@/lib/safeUrl";
+import { formatLocalDateTime } from "@/i18n";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useDropzone } from "react-dropzone";
 import {
   Bot,
@@ -132,6 +136,7 @@ export default function AIAssistant() {
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [canvasData, setCanvasData] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("chat");
+  const [previewAttachment, setPreviewAttachment] = useState<Attachment | null>(null);
   
   const [typingMessageId, setTypingMessageId] = useState<string | null>(null);
   const [displayedContent, setDisplayedContent] = useState<string>("");
@@ -141,6 +146,7 @@ export default function AIAssistant() {
   const synthRef = useRef<SpeechSynthesis | null>(null);
   const typingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const attachmentsRef = useRef<Attachment[]>([]);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const revokeAttachmentPreviews = useCallback((items: Attachment[]) => {
     items.forEach((attachment) => {
@@ -171,6 +177,7 @@ export default function AIAssistant() {
       if (typingIntervalRef.current) {
         clearInterval(typingIntervalRef.current);
       }
+      abortControllerRef.current?.abort();
       revokeAttachmentPreviews(attachmentsRef.current);
     };
   }, [revokeAttachmentPreviews]);
@@ -217,10 +224,18 @@ export default function AIAssistant() {
 
   const executeAgentMutation = useMutation({
     mutationFn: async ({ agentId, prompt, attachments }: { agentId: string; prompt: string; attachments?: Attachment[] }) => {
-      const response = await apiRequest(`/api/mcp/agents/${agentId}/execute`, "POST", {
-        prompt,
-        maxIterations: 5,
-        attachments: attachments?.map(a => ({ name: a.name, type: a.type, content: a.content })),
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const response = await apiRequest(`/api/mcp/agents/${agentId}/execute`, {
+        method: "POST",
+        signal: controller.signal,
+        body: {
+          prompt,
+          maxIterations: 5,
+          attachments: attachments?.map(a => ({ name: a.name, type: a.type, content: a.content })),
+        },
       });
       return response as AgentResponse;
     },
@@ -245,19 +260,31 @@ export default function AIAssistant() {
       } else {
         toast({
           title: "Error",
-          description: data.error || "Failed to get response from AI",
+          description: getUserFriendlyErrorMessage(data.error, "Failed to get response from AI."),
           variant: "destructive",
         });
       }
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") {
+        toast({
+          title: "Request Cancelled",
+          description: "Stopped waiting for AI response.",
+        });
+        return;
+      }
       toast({
         title: "Error",
-        description: error.message || "Failed to connect to AI assistant",
+        description: getUserFriendlyErrorMessage(error, "Failed to connect to AI assistant."),
         variant: "destructive",
       });
     },
   });
+
+  const handleAbortRequest = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  };
 
   const clearConversationMutation = useMutation({
     mutationFn: async (agentId: string) => {
@@ -786,7 +813,7 @@ export default function AIAssistant() {
                               {isAssistant ? <Bot className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
                             </span>
                             <span>{isAssistant ? "Assistant" : "You"}</span>
-                            <span>{message.timestamp.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
+                            <span>{formatLocalDateTime(message.timestamp, { showTimeZone: false })}</span>
                           </div>
 
                           <p className="whitespace-pre-wrap leading-relaxed">{content}</p>
@@ -872,7 +899,13 @@ export default function AIAssistant() {
                               variant="ghost"
                               size="icon"
                               className="h-7 w-7"
-                              onClick={() => window.open(attachment.preview, "_blank")}
+                              onClick={() => {
+                                if (attachment.preview?.startsWith("http://") || attachment.preview?.startsWith("https://")) {
+                                  openExternalUrl(attachment.preview);
+                                } else {
+                                  setPreviewAttachment(attachment);
+                                }
+                              }}
                               aria-label={`Preview ${attachment.name}`}
                             >
                               <Eye className="h-4 w-4" />
@@ -971,23 +1004,52 @@ export default function AIAssistant() {
                     )}
                   </div>
 
-                  <Button
-                    type="button"
-                    onClick={handleSendMessage}
-                    disabled={executeAgentMutation.isPending || isProcessingAttachments || (!inputMessage.trim() && attachments.length === 0)}
-                    data-testid="button-send-message"
-                  >
-                    {executeAgentMutation.isPending ? (
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Send className="mr-2 h-4 w-4" />
+                  <div className="flex items-center gap-2">
+                    {executeAgentMutation.isPending && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleAbortRequest}
+                        data-testid="button-stop-generating"
+                      >
+                        <X className="mr-1 h-4 w-4" aria-hidden="true" />
+                        Stop
+                      </Button>
                     )}
-                    Send
-                  </Button>
+                    <Button
+                      type="button"
+                      onClick={handleSendMessage}
+                      disabled={executeAgentMutation.isPending || isProcessingAttachments || (!inputMessage.trim() && attachments.length === 0)}
+                      data-testid="button-send-message"
+                    >
+                      {executeAgentMutation.isPending ? (
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Send className="mr-2 h-4 w-4" aria-hidden="true" />
+                      )}
+                      Send
+                    </Button>
+                  </div>
                 </div>
               </div>
             </CardContent>
           </Card>
+
+          <Dialog open={Boolean(previewAttachment)} onOpenChange={(open) => !open && setPreviewAttachment(null)}>
+            <DialogContent className="max-w-2xl">
+              <DialogHeader>
+                <DialogTitle>{previewAttachment?.name}</DialogTitle>
+              </DialogHeader>
+              {previewAttachment?.preview && (
+                <img
+                  src={previewAttachment.preview}
+                  alt={previewAttachment.name}
+                  className="max-h-[70vh] w-full object-contain rounded-md"
+                />
+              )}
+            </DialogContent>
+          </Dialog>
         </TabsContent>
 
         <TabsContent value="canvas" className="mt-0">

@@ -1,10 +1,8 @@
 /**
  * Local Filesystem Storage Provider
  *
- * Local mode storage implementation using Windows filesystem.
+ * Local mode storage implementation using local filesystem.
  * Stores files in user data directory with content-addressable naming.
- *
- * Implementation: Sprint 1
  */
 
 import type { IStorageProvider, StorageFile } from '../interfaces';
@@ -14,28 +12,41 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import { logger } from '../../utils/logger';
 
+const STORAGE_STATS_CACHE_TTL_MS = 30_000; // 30s TTL cache avoids recursive disk walk per request (PS-M4)
+
+function getErrnoCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error) {
+    return String((error as { code?: unknown }).code);
+  }
+  return undefined;
+}
+
 export class LocalFsStorageProvider implements IStorageProvider {
   private basePath: string;
+  private statsCache: {
+    value: { totalSize: number; fileCount: number; path: string };
+    expiresAt: number;
+  } | null = null;
 
   constructor(basePath: string) {
     this.basePath = basePath;
     logger.debug(`[LocalFsStorageProvider] Initialized with basePath: ${basePath}`);
 
-    // Create base directory if it doesn't exist
     if (!fsSync.existsSync(basePath)) {
       fsSync.mkdirSync(basePath, { recursive: true });
       logger.debug(`[LocalFsStorageProvider] Created base directory: ${basePath}`);
     }
   }
 
+  private invalidateStatsCache(): void {
+    this.statsCache = null;
+  }
+
   /**
    * Ensure the storage directory exists
    */
   private async ensureDirectory(dir: string): Promise<void> {
-    if (!fsSync.existsSync(dir)) {
-      await fs.mkdir(dir, { recursive: true });
-      logger.debug(`[LocalFsStorageProvider] Created directory: ${dir}`);
-    }
+    await fs.mkdir(dir, { recursive: true });
   }
 
   /**
@@ -47,7 +58,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
     const ext = path.extname(originalPath);
     const basename = path.basename(originalPath, ext);
 
-    // Create subdirectories based on hash prefix for better file distribution
     return path.join(
       this.basePath,
       hash.substring(0, 2),
@@ -70,7 +80,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
       return true;
     }
 
-    // Ensure the resolved path is strictly within basePath.
     return !relative.startsWith('..') && !path.isAbsolute(relative);
   }
 
@@ -81,7 +90,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
   ): Promise<StorageFile> {
     const storagePath = this.generateStoragePath(file, filePath);
 
-    // Security: Validate path
     if (!this.validatePath(storagePath)) {
       throw new Error(`Invalid file path: ${storagePath}`);
     }
@@ -89,13 +97,23 @@ export class LocalFsStorageProvider implements IStorageProvider {
     logger.debug(`[LocalFsStorageProvider] Saving file: ${filePath} -> ${storagePath}`);
 
     try {
-      // Ensure parent directory exists
-      await this.ensureDirectory(path.dirname(storagePath));
+      const parentDir = path.dirname(storagePath);
+      await this.ensureDirectory(parentDir);
 
-      // Write file to disk
-      await fs.writeFile(storagePath, file);
+      // Retry once on ENOENT in case concurrent cleanupEmptyDirectories() removed the parent dir (CRM-17)
+      try {
+        await fs.writeFile(storagePath, file);
+      } catch (writeErr) {
+        if (getErrnoCode(writeErr) === 'ENOENT') {
+          await this.ensureDirectory(parentDir);
+          await fs.writeFile(storagePath, file);
+        } else {
+          throw writeErr;
+        }
+      }
 
-      // Calculate hash for integrity verification
+      this.invalidateStatsCache();
+
       const hash = crypto.createHash('sha256').update(file).digest('hex');
 
       logger.debug(`[LocalFsStorageProvider] File saved successfully: ${storagePath}`);
@@ -114,10 +132,8 @@ export class LocalFsStorageProvider implements IStorageProvider {
   }
 
   async read(uri: string): Promise<Buffer> {
-    // Extract path from file:// URI
     const filePath = uri.replace('file://', '');
 
-    // Security: Validate path
     if (!this.validatePath(filePath)) {
       throw new Error(`Invalid file URI: ${uri}`);
     }
@@ -137,7 +153,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
   async exists(uri: string): Promise<boolean> {
     const filePath = uri.replace('file://', '');
 
-    // Security: Validate path
     if (!this.validatePath(filePath)) {
       return false;
     }
@@ -153,7 +168,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
   async delete(uri: string): Promise<void> {
     const filePath = uri.replace('file://', '');
 
-    // Security: Validate path
     if (!this.validatePath(filePath)) {
       throw new Error(`Invalid file URI: ${uri}`);
     }
@@ -162,10 +176,10 @@ export class LocalFsStorageProvider implements IStorageProvider {
 
     try {
       await fs.unlink(filePath);
+      this.invalidateStatsCache();
       logger.debug(`[LocalFsStorageProvider] File deleted successfully: ${filePath}`);
     } catch (error) {
-      // If file doesn't exist, that's fine - already deleted
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      if (getErrnoCode(error) === 'ENOENT') {
         logger.debug(`[LocalFsStorageProvider] File already deleted or does not exist: ${filePath}`);
         return;
       }
@@ -179,7 +193,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
 
     logger.debug(`[LocalFsStorageProvider] Listing files in: ${searchPath}`);
 
-    // Ensure base directory exists
     if (!fsSync.existsSync(this.basePath)) {
       await this.ensureDirectory(this.basePath);
       return [];
@@ -187,10 +200,7 @@ export class LocalFsStorageProvider implements IStorageProvider {
 
     try {
       const files: StorageFile[] = [];
-
-      // Recursively list all files
       await this.listFilesRecursive(searchPath, files);
-
       logger.debug(`[LocalFsStorageProvider] Found ${files.length} files`);
       return files;
     } catch (error) {
@@ -199,11 +209,7 @@ export class LocalFsStorageProvider implements IStorageProvider {
     }
   }
 
-  /**
-   * Recursively list all files in a directory
-   */
   private async listFilesRecursive(dir: string, fileList: StorageFile[]): Promise<void> {
-    // Security: Validate path
     if (!this.validatePath(dir)) {
       return;
     }
@@ -215,13 +221,9 @@ export class LocalFsStorageProvider implements IStorageProvider {
         const fullPath = path.join(dir, entry.name);
 
         if (entry.isDirectory()) {
-          // Recursively list subdirectory
           await this.listFilesRecursive(fullPath, fileList);
         } else if (entry.isFile()) {
-          // Get file stats
           const stats = await fs.stat(fullPath);
-
-          // Determine content type from extension
           const ext = path.extname(fullPath).toLowerCase();
           const contentType = this.getContentTypeFromExtension(ext);
 
@@ -234,15 +236,15 @@ export class LocalFsStorageProvider implements IStorageProvider {
         }
       }
     } catch (error) {
-      // Skip directories that can't be read
-      logger.warn(`[LocalFsStorageProvider] Cannot read directory: ${dir}`, error);
+      if (getErrnoCode(error) !== 'ENOENT') {
+        logger.warn(`[LocalFsStorageProvider] Cannot read directory: ${dir}`, error);
+      }
     }
   }
 
   async getMetadata(uri: string): Promise<Pick<StorageFile, 'size' | 'contentType'>> {
     const filePath = uri.replace('file://', '');
 
-    // Security: Validate path
     if (!this.validatePath(filePath)) {
       throw new Error(`Invalid file URI: ${uri}`);
     }
@@ -264,9 +266,6 @@ export class LocalFsStorageProvider implements IStorageProvider {
     }
   }
 
-  /**
-   * Get MIME type from file extension
-   */
   private getContentTypeFromExtension(ext: string): string {
     const mimeTypes = new Map<string, string>([
       ['.txt', 'text/plain'],
@@ -297,13 +296,20 @@ export class LocalFsStorageProvider implements IStorageProvider {
   }
 
   /**
-   * Get total storage size and file count
+   * Get total storage size and file count (cached for 30s to avoid repeated recursive disk walks)
    */
   async getStorageStats(): Promise<{ totalSize: number; fileCount: number; path: string }> {
+    const now = Date.now();
+    if (this.statsCache && this.statsCache.expiresAt > now) {
+      return { ...this.statsCache.value };
+    }
+
     logger.debug('[LocalFsStorageProvider] Calculating storage statistics...');
 
     if (!fsSync.existsSync(this.basePath)) {
-      return { totalSize: 0, fileCount: 0, path: this.basePath };
+      const empty = { totalSize: 0, fileCount: 0, path: this.basePath };
+      this.statsCache = { value: empty, expiresAt: now + STORAGE_STATS_CACHE_TTL_MS };
+      return empty;
     }
 
     let totalSize = 0;
@@ -314,18 +320,17 @@ export class LocalFsStorageProvider implements IStorageProvider {
       fileCount++;
     });
 
-    logger.debug(`[LocalFsStorageProvider] Storage stats: ${fileCount} files, ${totalSize} bytes`);
-
-    return {
+    const stats = {
       totalSize,
       fileCount,
       path: this.basePath,
     };
+    this.statsCache = { value: stats, expiresAt: Date.now() + STORAGE_STATS_CACHE_TTL_MS };
+
+    logger.debug(`[LocalFsStorageProvider] Storage stats: ${fileCount} files, ${totalSize} bytes`);
+    return { ...stats };
   }
 
-  /**
-   * Recursively calculate directory size
-   */
   private async calculateDirectorySize(dir: string, onFile: (size: number) => void): Promise<void> {
     if (!this.validatePath(dir)) {
       return;
@@ -340,55 +345,75 @@ export class LocalFsStorageProvider implements IStorageProvider {
         if (entry.isDirectory()) {
           await this.calculateDirectorySize(fullPath, onFile);
         } else if (entry.isFile()) {
-          const stats = await fs.stat(fullPath);
-          onFile(stats.size);
+          try {
+            const stats = await fs.stat(fullPath);
+            onFile(stats.size);
+          } catch (statErr) {
+            if (getErrnoCode(statErr) !== 'ENOENT') {
+              throw statErr;
+            }
+          }
         }
       }
     } catch (error) {
-      logger.warn(`[LocalFsStorageProvider] Cannot calculate size for: ${dir}`, error);
+      if (getErrnoCode(error) !== 'ENOENT') {
+        logger.warn(`[LocalFsStorageProvider] Cannot calculate size for: ${dir}`, error);
+      }
     }
   }
 
   /**
-   * Clean up empty directories
+   * Clean up empty directories safely under concurrent writers (CRM-17).
+   * Tolerates ENOTEMPTY, EEXIST, ENOENT, and EBUSY without error when writers race.
    */
   async cleanupEmptyDirectories(): Promise<number> {
     logger.debug('[LocalFsStorageProvider] Cleaning up empty directories...');
 
     let removedCount = 0;
 
+    const tryRemoveEmptyDir = async (dir: string): Promise<boolean> => {
+      try {
+        await fs.rmdir(dir);
+        removedCount++;
+        logger.debug(`[LocalFsStorageProvider] Removed empty directory: ${dir}`);
+        return true;
+      } catch (err) {
+        const code = getErrnoCode(err);
+        if (code === 'ENOTEMPTY' || code === 'EEXIST' || code === 'ENOENT' || code === 'EBUSY') {
+          // Directory was populated concurrently or already removed — safe no-op
+          return false;
+        }
+        throw err;
+      }
+    };
+
     const cleanup = async (dir: string): Promise<boolean> => {
-      if (!this.validatePath(dir) || dir === this.basePath) {
+      if (!this.validatePath(dir)) {
         return false;
       }
 
       try {
         const entries = await fs.readdir(dir, { withFileTypes: true });
 
-        if (entries.length === 0) {
-          // Directory is empty, remove it
-          await fs.rm(dir, { recursive: false, force: false });
-          removedCount++;
-          logger.debug(`[LocalFsStorageProvider] Removed empty directory: ${dir}`);
-          return true;
-        }
-
-        // Check subdirectories
-        const subdirs = entries.filter(e => e.isDirectory());
+        // Recurse into subdirectories first
+        const subdirs = entries.filter((e) => e.isDirectory());
         for (const subdir of subdirs) {
           await cleanup(path.join(dir, subdir.name));
         }
 
-        // Check again if directory became empty after subdirectory cleanup
+        if (path.resolve(dir) === path.resolve(this.basePath)) {
+          return false;
+        }
+
         const remainingEntries = await fs.readdir(dir);
-        if (remainingEntries.length === 0 && dir !== this.basePath) {
-          await fs.rm(dir, { recursive: false, force: false });
-          removedCount++;
-          logger.debug(`[LocalFsStorageProvider] Removed empty directory: ${dir}`);
-          return true;
+        if (remainingEntries.length === 0) {
+          return await tryRemoveEmptyDir(dir);
         }
       } catch (error) {
-        logger.warn(`[LocalFsStorageProvider] Cannot cleanup directory: ${dir}`, error);
+        const code = getErrnoCode(error);
+        if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST' && code !== 'EBUSY') {
+          logger.warn(`[LocalFsStorageProvider] Cannot cleanup directory: ${dir}`, error);
+        }
       }
 
       return false;

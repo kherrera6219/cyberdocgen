@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorCard } from "@/components/ui/loading-error-states";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
 import { 
   Sparkles, 
   FileText, 
@@ -58,7 +60,7 @@ export default function AIHub() {
   const [activeTab, setActiveTab] = useState("insights");
 
   // Fetch real data from the hub-insights endpoint
-  const { data: hubData, isLoading } = useQuery<HubInsightsResponse>({
+  const { data: hubData, isLoading, isError, error, refetch } = useQuery<HubInsightsResponse>({
     queryKey: ["/api/ai/hub-insights"],
   });
 
@@ -99,6 +101,14 @@ export default function AIHub() {
           </Link>
         </Button>
       </div>
+
+      {isError && (
+        <ErrorCard
+          title="Failed to load AI Hub insights"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch AI compliance insights.")}
+          onRetry={() => refetch()}
+        />
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <Card>

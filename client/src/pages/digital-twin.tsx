@@ -22,6 +22,9 @@ import {
   Activity
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate, formatLocalDateTime } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 
 interface MockAuditMessage {
   speaker: "auditor" | "admin" | "system";
@@ -49,7 +52,7 @@ export default function DigitalTwin() {
   const [activeAuditId, setActiveAuditId] = useState<string | null>(null);
 
   // Queries
-  const { data: history = [], isLoading: historyLoading } = useQuery<MockAudit[]>({
+  const { data: history = [], isLoading: historyLoading, isError: historyError, error: historyErrorObj, refetch: refetchHistory } = useQuery<MockAudit[]>({
     queryKey: ["/api/digital-twin/history"]
   });
 
@@ -225,7 +228,7 @@ export default function DigitalTwin() {
                       </span>
                     )}
                     <p className="whitespace-pre-wrap leading-relaxed">{msg.message}</p>
-                    <span className="text-[9px] opacity-50 mt-1 self-end">{new Date(msg.timestamp).toLocaleTimeString()}</span>
+                    <span className="text-[9px] opacity-50 mt-1 self-end">{formatLocalDateTime(msg.timestamp, { showTimeZone: false })}</span>
                   </div>
                 ))
               )}
@@ -296,7 +299,7 @@ export default function DigitalTwin() {
                           .filter(run => run.status === "completed" && run.complianceScore !== null)
                           .reverse()
                           .map(run => ({
-                            date: new Date(run.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
+                            date: formatLocalDate(run.createdAt, { year: undefined, month: "short", day: "numeric" }),
                             score: run.complianceScore
                           }))
                       : [
@@ -343,7 +346,13 @@ export default function DigitalTwin() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              {historyLoading ? (
+              {historyError ? (
+                <ErrorCard
+                  title="Failed to load simulation history"
+                  message={getUserFriendlyErrorMessage(historyErrorObj, "Unable to fetch audit simulation history.")}
+                  onRetry={() => refetchHistory()}
+                />
+              ) : historyLoading ? (
                 <div className="flex justify-center py-4">
                   <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
                 </div>
@@ -362,7 +371,7 @@ export default function DigitalTwin() {
                   >
                     <div>
                       <p className="font-semibold text-foreground">{run.framework} Mock Audit</p>
-                      <span className="text-[10px] opacity-75">{new Date(run.createdAt).toLocaleDateString()} • {run.auditorPersonality}</span>
+                      <span className="text-[10px] opacity-75">{formatLocalDate(run.createdAt)} • {run.auditorPersonality}</span>
                     </div>
                     {run.complianceScore !== null && (
                       <Badge className="bg-purple-500/20 text-purple-300 font-bold border-purple-500/20">

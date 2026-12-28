@@ -1,12 +1,39 @@
-import { ChevronDown, Moon, Sun, Settings, Menu, Bell, Minus, Square, X, WifiOff, Database, HardDrive, Cpu, ShieldCheck } from "lucide-react";
+import {
+  ChevronDown,
+  Moon,
+  Sun,
+  Settings,
+  Menu,
+  Bell,
+  WifiOff,
+  Database,
+  ShieldCheck,
+  Cloud,
+  Server,
+  Tag,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
 import { VisuallyHidden } from "@/components/ui/visually-hidden";
 import { Badge } from "@/components/ui/badge";
 import { useState } from "react";
 import { useLocation } from "wouter";
 import { useAuth } from "@/hooks/useAuth";
+import { useRuntimeConfig } from "@/hooks/useRuntimeConfig";
 import { useTheme } from "@/contexts/ThemeContext";
 import { GlobalSearch } from "@/components/navigation/GlobalSearch";
 import MobileSidebar from "./mobile-sidebar";
@@ -18,38 +45,42 @@ export default function Header() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [, setLocation] = useLocation();
   const { user } = useAuth();
-
-  const isDesktop = false; // Always false in browser mode
+  const { config, isLocalMode } = useRuntimeConfig();
 
   const toggleTheme = () => {
     setTheme(resolvedTheme === "light" ? "dark" : "light");
   };
 
   const getInitials = (email?: string) => {
-    return email?.split('@')[0]?.slice(0, 2)?.toUpperCase() || 'U';
+    return email?.split("@")[0]?.slice(0, 2)?.toUpperCase() || "U";
   };
-
-
 
   const getUserName = (email?: string) => {
-    return email?.split('@')[0] || 'User';
+    return email?.split("@")[0] || "User";
   };
+
+  const isAirGappedLocal = isLocalMode && config.airGapMode;
+  const dbEngineLabel =
+    config.databaseEngine === "pglite"
+      ? "PGlite WASM"
+      : config.databaseEngine === "postgres"
+        ? "PostgreSQL"
+        : config.databaseEngine;
 
   return (
     <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 fixed top-0 left-0 right-0 z-40 backdrop-blur-md bg-opacity-95 dark:bg-opacity-95 [-webkit-app-region:drag]">
       <div className="flex items-center justify-between px-3 sm:px-4 lg:px-6 py-3 sm:py-4 max-w-full">
         {/* Mobile Menu Button & Logo */}
         <div className="flex items-center space-x-2 sm:space-x-4">
-          {/* Mobile Menu Button - Only visible on mobile */}
           <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
             <SheetTrigger asChild>
-              <Button 
-                variant="ghost" 
-                size="sm" 
+              <Button
+                variant="ghost"
+                size="sm"
                 className="lg:hidden p-2 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 [-webkit-app-region:no-drag]"
                 aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
               >
-                <Menu className="h-5 w-5" />
+                <Menu className="h-5 w-5" aria-hidden="true" />
               </Button>
             </SheetTrigger>
             <SheetContent side="left" className="w-80 p-0">
@@ -63,14 +94,25 @@ export default function Header() {
             </SheetContent>
           </Sheet>
 
-          {/* Logo */}
+          {/* Logo (uses <span> instead of <h1> to avoid duplicate h1 landmarks across pages) */}
           <div className="flex items-center space-x-2 sm:space-x-3">
             <div className="w-8 h-8 sm:w-10 sm:h-10 bg-primary rounded-lg flex items-center justify-center">
-              <svg className="w-4 h-4 sm:w-6 sm:h-6 text-white" fill="currentColor" viewBox="0 0 20 20">
-                <path fillRule="evenodd" d="M9.38 2.21a.75.75 0 01.24 0l7 2.5a.75.75 0 01.5.7v11.84a.75.75 0 01-.5.7l-7 2.5a.75.75 0 01-.48 0l-7-2.5a.75.75 0 01-.5-.7V5.41a.75.75 0 01.5-.7l7-2.5zM10 3.73L4.25 5.75v8.5L10 16.27l5.75-2.02v-8.5L10 3.73z" clipRule="evenodd" />
+              <svg
+                className="w-4 h-4 sm:w-6 sm:h-6 text-white"
+                fill="currentColor"
+                viewBox="0 0 20 20"
+                aria-hidden="true"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M9.38 2.21a.75.75 0 01.24 0l7 2.5a.75.75 0 01.5.7v11.84a.75.75 0 01-.5.7l-7 2.5a.75.75 0 01-.48 0l-7-2.5a.75.75 0 01-.5-.7V5.41a.75.75 0 01.5-.7l7-2.5zM10 3.73L4.25 5.75v8.5L10 16.27l5.75-2.02v-8.5L10 3.73z"
+                  clipRule="evenodd"
+                />
               </svg>
             </div>
-            <h1 className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white">CyberDocGen</h1>
+            <span className="text-lg sm:text-xl font-bold text-gray-900 dark:text-white">
+              CyberDocGen
+            </span>
           </div>
         </div>
 
@@ -84,14 +126,20 @@ export default function Header() {
           {/* Theme Toggle */}
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={toggleTheme} 
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={toggleTheme}
                 className="p-2 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
-                aria-label={resolvedTheme === "light" ? "Switch to dark theme" : "Switch to light theme"}
+                aria-label={
+                  resolvedTheme === "light" ? "Switch to dark theme" : "Switch to light theme"
+                }
               >
-                {resolvedTheme === "light" ? <Moon className="h-4 w-4 sm:h-5 sm:w-5" /> : <Sun className="h-4 w-4 sm:h-5 sm:w-5" />}
+                {resolvedTheme === "light" ? (
+                  <Moon className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+                ) : (
+                  <Sun className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+                )}
               </Button>
             </TooltipTrigger>
             <TooltipContent>
@@ -101,92 +149,123 @@ export default function Header() {
 
           {/* Notifications - Hidden on mobile */}
           <div className="hidden sm:block">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <div>
-                  <NotificationDropdown />
-                </div>
-              </TooltipTrigger>
-              <TooltipContent>
-                <p className="text-xs">Notifications</p>
-              </TooltipContent>
-            </Tooltip>
+            <NotificationDropdown />
           </div>
 
-          {/* Air-Gap Status Badge Dropdown */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <DropdownMenu>
+          {/* Live Runtime Deployment Status Dropdown (gated strictly on /api/config) */}
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant="outline"
-                    className="hidden lg:flex items-center space-x-2 border-emerald-500/20 bg-emerald-500/5 hover:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 h-9 px-3 rounded-full transition-all duration-300 shadow-sm"
+                    data-testid="button-runtime-status"
+                    className={
+                      isAirGappedLocal
+                        ? "hidden lg:flex items-center space-x-2 border-emerald-500/20 bg-emerald-500/5 hover:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 h-9 px-3 rounded-full transition-all duration-300 shadow-sm"
+                        : "hidden lg:flex items-center space-x-2 border-blue-500/20 bg-blue-500/5 hover:bg-blue-500/10 text-blue-700 dark:text-blue-400 h-9 px-3 rounded-full transition-all duration-300 shadow-sm"
+                    }
                   >
-                    <span className="relative flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                    </span>
-                    <span className="text-xs font-semibold tracking-wide">Off-Grid Secure</span>
+                    {isAirGappedLocal ? (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span className="text-xs font-semibold tracking-wide">
+                          Off-Grid Secure
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span className="text-xs font-semibold tracking-wide">
+                          Cloud Mode
+                        </span>
+                      </>
+                    )}
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-80 p-4 space-y-3 font-sans">
-                  <div className="flex items-center space-x-2 pb-2 border-b border-muted-foreground/10">
-                    <ShieldCheck className="w-5 h-5 text-emerald-500" />
-                    <div>
-                      <h4 className="text-sm font-bold text-foreground">Zero Egress Air-Gap</h4>
-                      <p className="text-[10px] text-muted-foreground">Compliance Guard Active</p>
-                    </div>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-[280px]">
+                <p className="text-[11px] leading-relaxed">
+                  {isAirGappedLocal
+                    ? "Local Air-Gap Mode: Data is stored locally using PGlite with gated network egress."
+                    : "Cloud Mode: Connected to enterprise cloud infrastructure and managed PostgreSQL storage."}
+                </p>
+              </TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end" className="w-80 p-4 space-y-3 font-sans">
+              <div className="flex items-center space-x-2 pb-2 border-b border-muted-foreground/10">
+                {isAirGappedLocal ? (
+                  <ShieldCheck className="w-5 h-5 text-emerald-500" aria-hidden="true" />
+                ) : (
+                  <Cloud className="w-5 h-5 text-blue-500" aria-hidden="true" />
+                )}
+                <div>
+                  <h4 className="text-sm font-bold text-foreground">
+                    {isAirGappedLocal ? "Zero Egress Air-Gap" : "Enterprise Cloud Mode"}
+                  </h4>
+                  <p className="text-[10px] text-muted-foreground">
+                    {isAirGappedLocal
+                      ? "Local Desktop Deployment"
+                      : "Multi-Tenant Cloud Deployment"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2 text-muted-foreground">
+                    <Database className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Database Engine</span>
                   </div>
+                  <span className="font-semibold text-foreground font-mono">
+                    {dbEngineLabel}
+                  </span>
+                </div>
 
-                  <div className="space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center space-x-2 text-muted-foreground">
-                        <Database className="w-3.5 h-3.5" />
-                        <span>Database Engine</span>
-                      </div>
-                      <span className="font-semibold text-foreground font-mono">PGlite WASM</span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center space-x-2 text-muted-foreground">
-                        <Cpu className="w-3.5 h-3.5" />
-                        <span>Local Embeddings</span>
-                      </div>
-                      <span className="font-semibold text-foreground font-mono">MiniLM-L6 (Active)</span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center space-x-2 text-muted-foreground">
-                        <HardDrive className="w-3.5 h-3.5" />
-                        <span>Memory Buffer</span>
-                      </div>
-                      <span className="font-semibold text-foreground font-mono">24.8 MB</span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center space-x-2 text-muted-foreground">
-                        <WifiOff className="w-3.5 h-3.5" />
-                        <span>Network Egress</span>
-                      </div>
-                      <Badge variant="outline" className="border-emerald-500/20 bg-emerald-500/5 text-emerald-500 text-[10px] font-bold py-0.5">
-                        100% Gated
-                      </Badge>
-                    </div>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2 text-muted-foreground">
+                    <Server className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Environment</span>
                   </div>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </TooltipTrigger>
-            <TooltipContent className="max-w-[280px]">
-              <p className="text-[11px] leading-relaxed">
-                <strong>Off-Grid Local Security</strong>: Your GRC data and documents are processed 100% locally. Internet connectivity is only used for local VM serving.
-              </p>
-            </TooltipContent>
-          </Tooltip>
+                  <span className="font-semibold text-foreground font-mono capitalize">
+                    {config.environment}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2 text-muted-foreground">
+                    <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Network Egress</span>
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className={
+                      config.egressGated
+                        ? "border-emerald-500/20 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold py-0.5"
+                        : "border-blue-500/20 bg-blue-500/5 text-blue-600 dark:text-blue-400 text-[10px] font-bold py-0.5"
+                    }
+                  >
+                    {config.egressGated ? "Gated" : "Managed Cloud"}
+                  </Badge>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2 text-muted-foreground">
+                    <Tag className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Version</span>
+                  </div>
+                  <span className="font-semibold text-foreground font-mono">
+                    v{config.appVersion}
+                  </span>
+                </div>
+              </div>
+            </DropdownMenuContent>
+          </DropdownMenu>
 
           {/* User Menu */}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <DropdownMenu>
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant="ghost"
@@ -196,35 +275,41 @@ export default function Header() {
                   >
                     <div className="w-6 h-6 sm:w-8 sm:h-8 bg-primary rounded-full flex items-center justify-center">
                       <span className="text-white text-xs sm:text-sm font-medium">
-                        {getInitials((user)?.email)}
+                        {getInitials(user?.email)}
                       </span>
                     </div>
                     <span className="hidden sm:block text-sm font-medium text-gray-700 dark:text-gray-200 max-w-24 lg:max-w-none truncate">
-                      {getUserName((user)?.email)}
+                      {getUserName(user?.email)}
                     </span>
-                    <ChevronDown className="hidden sm:block h-4 w-4 text-gray-400" />
+                    <ChevronDown
+                      className="hidden sm:block h-4 w-4 text-gray-400"
+                      aria-hidden="true"
+                    />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-48 sm:w-56">
-                  <DropdownMenuItem className="sm:hidden">
-                    <Bell className="mr-2 h-4 w-4" />
-                    Notifications
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setLocation('/user-profile')} data-testid="menu-settings">
-                    <Settings className="mr-2 h-4 w-4" />
-                    Settings
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => window.location.href = '/api/logout'}>
-                    Sign Out
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </TooltipTrigger>
-            <TooltipContent>
-              <p className="text-xs">User Account Menu</p>
-            </TooltipContent>
-          </Tooltip>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p className="text-xs">User Account Menu</p>
+              </TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end" className="w-48 sm:w-56">
+              <DropdownMenuItem className="sm:hidden">
+                <Bell className="mr-2 h-4 w-4" aria-hidden="true" />
+                Notifications
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => setLocation("/user-profile")}
+                data-testid="menu-settings"
+              >
+                <Settings className="mr-2 h-4 w-4" aria-hidden="true" />
+                Settings
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => (window.location.href = "/api/logout")}>
+                Sign Out
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
     </header>

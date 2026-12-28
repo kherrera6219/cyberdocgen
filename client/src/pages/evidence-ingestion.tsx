@@ -26,6 +26,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
 import { SnapshotManager } from "@/components/evidence/SnapshotManager";
 import { WebImportDialog } from "@/components/evidence/WebImportDialog";
 
@@ -241,10 +242,10 @@ export default function EvidenceIngestion() {
         description: `Verdict: ${res.data.isVerified ? "Verified (Compliant)" : "Requires Action"}`
       });
     },
-    onError: (err) => {
+    onError: (err: unknown) => {
       toast({
         title: "Vision Audit Failed",
-        description: err instanceof Error ? err.message : "Internal system error occurred.",
+        description: getUserFriendlyErrorMessage(err, "Internal system error occurred."),
         variant: "destructive"
       });
     }
@@ -308,10 +309,10 @@ export default function EvidenceIngestion() {
         description: "File uploaded and queued for processing.",
       });
     },
-    onError: (err) => {
+    onError: (err: unknown) => {
       toast({
         title: "Upload failed",
-        description: err instanceof Error ? err.message : "Failed to upload file.",
+        description: getUserFriendlyErrorMessage(err, "Failed to upload file."),
         variant: "destructive",
       });
     },

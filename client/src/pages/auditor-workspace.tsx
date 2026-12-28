@@ -1,19 +1,19 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { 
+import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { 
+import {
   Table,
   TableBody,
   TableCell,
@@ -22,25 +22,27 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
-import { 
-  Eye, 
-  Download, 
-  FileText, 
-  Shield, 
+import { ErrorCard } from "@/components/ui/loading-error-states";
+import {
+  Eye,
+  Download,
+  FileText,
+  Shield,
   Clock,
   Search,
   CheckCircle2,
   Lock,
-  AlertCircle,
   Grid,
   MessageSquare,
   Send,
   Sparkles,
-  ArrowRight,
-  ShieldCheck,
-  Building
+  Loader2,
 } from "lucide-react";
-import type { Document } from "@shared/schema";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import { useToast } from "@/hooks/use-toast";
+import type { Document } from "@shared/types/schema";
 
 interface AuditLogEntry {
   id: string;
@@ -65,46 +67,118 @@ interface AuditTrailResponse {
   };
 }
 
+interface AuditorCommentRecord {
+  id: string;
+  organizationId: string;
+  documentId?: string;
+  controlId?: string;
+  authorId: string;
+  authorName: string;
+  authorRole: string;
+  content: string;
+  status: "open" | "resolved" | "info";
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuditorCommentsResponse {
+  comments: AuditorCommentRecord[];
+  pagination?: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  };
+}
+
 export default function AuditorWorkspace() {
+  const { toast } = useToast();
   const [activeTab, setActiveTab] = useState("documents");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedFramework, setSelectedFramework] = useState<string>("all");
 
   const [selectedDocForQA, setSelectedDocForQA] = useState<Document | null>(null);
-  const [qaRole, setQaRole] = useState<'auditor' | 'admin'>('auditor');
   const [qaInput, setQaInput] = useState("");
 
-  const [qaComments, setQaComments] = useState<Record<string, { role: 'auditor' | 'admin'; text: string; time: string }[]>>(() => {
-    try {
-      const saved = localStorage.getItem("auditor_qa_comments");
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
+  const selectedDocId = selectedDocForQA ? String(selectedDocForQA.id) : null;
+
+  const {
+    data: commentsData,
+    isLoading: isLoadingComments,
+    isError: isCommentsError,
+    error: commentsError,
+    refetch: refetchComments,
+  } = useQuery<AuditorCommentsResponse>({
+    queryKey: ["/api/auditor/comments", selectedDocId],
+    enabled: Boolean(selectedDocId),
+    queryFn: async () => {
+      const response = await apiRequest(
+        `/api/auditor/comments?documentId=${encodeURIComponent(selectedDocId!)}&limit=100`,
+        "GET"
+      );
+      const data = response?.data ?? response;
+      return {
+        comments: Array.isArray(data?.comments) ? data.comments : Array.isArray(data) ? data : [],
+        pagination: data?.pagination,
+      };
+    },
   });
 
-  const saveComments = (newComments: Record<string, { role: 'auditor' | 'admin'; text: string; time: string }[]>) => {
-    setQaComments(newComments);
-    localStorage.setItem("auditor_qa_comments", JSON.stringify(newComments));
-  };
+  const activeDocComments = commentsData?.comments ?? [];
+
+  const addCommentMutation = useMutation({
+    mutationFn: async ({ documentId, content }: { documentId: string; content: string }) => {
+      return await apiRequest("/api/auditor/comments", {
+        method: "POST",
+        body: {
+          documentId,
+          content,
+          status: "open",
+        },
+      });
+    },
+    onSuccess: () => {
+      setQaInput("");
+      queryClient.invalidateQueries({ queryKey: ["/api/auditor/comments", selectedDocId] });
+      toast({
+        title: "Comment Saved",
+        description: "Your audit comment has been recorded in the organization audit trail.",
+      });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Comment Failed",
+        description: getUserFriendlyErrorMessage(error, "Unable to save comment. Please try again."),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const updateCommentStatusMutation = useMutation({
+    mutationFn: async ({ id, status }: { id: string; status: "open" | "resolved" }) => {
+      return await apiRequest(`/api/auditor/comments/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { status },
+      });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/auditor/comments", selectedDocId] });
+    },
+    onError: (error: unknown) => {
+      toast({
+        title: "Update Failed",
+        description: getUserFriendlyErrorMessage(error, "Could not update comment status."),
+        variant: "destructive",
+      });
+    },
+  });
 
   const handleAddComment = () => {
-    if (!selectedDocForQA || !qaInput.trim()) return;
-    const docId = String(selectedDocForQA.id);
-    const existing = qaComments[docId] || [];
-    const updated = [
-      ...existing,
-      {
-        role: qaRole,
-        text: qaInput.trim(),
-        time: new Date().toISOString()
-      }
-    ];
-    saveComments({
-      ...qaComments,
-      [docId]: updated
+    if (!selectedDocId || !qaInput.trim() || addCommentMutation.isPending) return;
+    addCommentMutation.mutate({
+      documentId: selectedDocId,
+      content: qaInput.trim(),
     });
-    setQaInput("");
   };
 
   const matrixMappings = [
@@ -150,13 +224,34 @@ export default function AuditorWorkspace() {
     }
   ];
 
-  const { data: documents = [], isLoading: isLoadingDocuments, error: documentsError } = useQuery<Document[]>({
+  const {
+    data: documents = [],
+    isLoading: isLoadingDocuments,
+    error: documentsError,
+    refetch: refetchDocuments,
+  } = useQuery<Document[]>({
     queryKey: ["/api/documents"],
   });
 
-  const { data: auditTrailData, isLoading: isLoadingAuditLogs, error: auditError } = useQuery<AuditTrailResponse>({
+  const {
+    data: auditTrailData,
+    isLoading: isLoadingAuditLogs,
+    error: auditError,
+    refetch: refetchAuditLogs,
+  } = useQuery<AuditTrailResponse>({
     queryKey: ["/api/audit-trail", "limit-50"],
-    queryFn: () => fetch("/api/audit-trail?limit=50").then(res => res.json()).then(json => (json.success && json.data) ? json.data : json) as Promise<AuditTrailResponse>,
+    queryFn: async () => {
+      const json = await apiRequest("/api/audit-trail?limit=50", "GET");
+      const unwrapped = json?.success && json?.data ? json.data : json;
+      return {
+        logs: Array.isArray(unwrapped?.logs)
+          ? unwrapped.logs
+          : Array.isArray(unwrapped?.data)
+            ? unwrapped.data
+            : [],
+        pagination: unwrapped?.pagination ?? { page: 1, limit: 50, total: 0, totalPages: 1 },
+      };
+    },
   });
 
   const auditLogs = auditTrailData?.logs || [];
@@ -184,25 +279,18 @@ export default function AuditorWorkspace() {
   const uniqueFrameworks = [...new Set(documents.map(d => d.framework))];
 
   const formatDate = (dateString: string | Date | null | undefined) => {
-    if (!dateString) return "N/A";
-    return new Date(dateString).toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit"
-    });
+    return formatLocalDateTime(dateString, { fallback: "N/A" });
   };
 
   const getStatusBadge = (status: string) => {
     const mappedStatus = mapDocumentStatus(status);
     switch (mappedStatus) {
       case "current":
-        return <Badge className="bg-green-500"><CheckCircle2 className="w-3 h-3 mr-1" /> Current</Badge>;
+        return <Badge className="bg-green-500"><CheckCircle2 className="w-3 h-3 mr-1" aria-hidden="true" /> Current</Badge>;
       case "archived":
-        return <Badge variant="secondary"><Clock className="w-3 h-3 mr-1" /> Archived</Badge>;
+        return <Badge variant="secondary"><Clock className="w-3 h-3 mr-1" aria-hidden="true" /> Archived</Badge>;
       case "draft":
-        return <Badge variant="outline"><FileText className="w-3 h-3 mr-1" /> Draft</Badge>;
+        return <Badge variant="outline"><FileText className="w-3 h-3 mr-1" aria-hidden="true" /> Draft</Badge>;
     }
   };
 
@@ -233,7 +321,7 @@ export default function AuditorWorkspace() {
       <div className="flex items-center justify-between flex-wrap gap-4">
         <div className="flex items-center gap-3">
           <div className="p-2 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
-            <Shield className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+            <Shield className="w-6 h-6 text-blue-600 dark:text-blue-400" aria-hidden="true" />
           </div>
           <div>
             <h1 className="text-2xl font-bold text-foreground" data-testid="text-page-title">Auditor Workspace</h1>
@@ -241,7 +329,7 @@ export default function AuditorWorkspace() {
           </div>
         </div>
         <Badge variant="outline" className="text-base px-3 py-1">
-          <Lock className="w-4 h-4 mr-1" />
+          <Lock className="w-4 h-4 mr-1" aria-hidden="true" />
           Read-Only Access
         </Badge>
       </div>
@@ -294,15 +382,15 @@ export default function AuditorWorkspace() {
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
           <TabsTrigger value="documents" data-testid="tab-documents">
-            <FileText className="w-4 h-4 mr-1" />
+            <FileText className="w-4 h-4 mr-1" aria-hidden="true" />
             Documents
           </TabsTrigger>
           <TabsTrigger value="matrix" data-testid="tab-matrix">
-            <Grid className="w-4 h-4 mr-1" />
+            <Grid className="w-4 h-4 mr-1" aria-hidden="true" />
             Control Cross-Map
           </TabsTrigger>
           <TabsTrigger value="audit-trail" data-testid="tab-audit-trail">
-            <Clock className="w-4 h-4 mr-1" />
+            <Clock className="w-4 h-4 mr-1" aria-hidden="true" />
             Audit Trail
           </TabsTrigger>
         </TabsList>
@@ -317,12 +405,13 @@ export default function AuditorWorkspace() {
                 </div>
                 <div className="flex items-center gap-2">
                   <div className="relative">
-                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
                     <Input
                       placeholder="Search documents..."
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       className="pl-9 w-64"
+                      aria-label="Search documents"
                       data-testid="input-search-documents"
                     />
                   </div>
@@ -342,10 +431,11 @@ export default function AuditorWorkspace() {
             </CardHeader>
             <CardContent>
               {documentsError ? (
-                <div className="flex items-center justify-center p-8 text-muted-foreground">
-                  <AlertCircle className="w-5 h-5 mr-2" />
-                  <span>Failed to load documents. Please try again.</span>
-                </div>
+                <ErrorCard
+                  title="Failed to load documents"
+                  message={getUserFriendlyErrorMessage(documentsError, "Unable to fetch compliance documents.")}
+                  onRetry={() => refetchDocuments()}
+                />
               ) : isLoadingDocuments ? (
                 <div className="space-y-3">
                   {[...Array(5)].map((_, i) => (
@@ -354,7 +444,7 @@ export default function AuditorWorkspace() {
                 </div>
               ) : filteredDocuments.length === 0 ? (
                 <div className="text-center p-8 text-muted-foreground">
-                  <FileText className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                  <FileText className="w-12 h-12 mx-auto mb-4 opacity-50" aria-hidden="true" />
                   <p>No documents found</p>
                 </div>
               ) : (
@@ -399,7 +489,7 @@ export default function AuditorWorkspace() {
                               data-testid={`button-view-${doc.id}`}
                               aria-label={`View ${doc.title}`}
                             >
-                              <Eye className="w-4 h-4" />
+                              <Eye className="w-4 h-4" aria-hidden="true" />
                             </Button>
                             <Button
                               size="icon"
@@ -407,7 +497,7 @@ export default function AuditorWorkspace() {
                               data-testid={`button-download-${doc.id}`}
                               aria-label={`Download ${doc.title}`}
                             >
-                              <Download className="w-4 h-4" />
+                              <Download className="w-4 h-4" aria-hidden="true" />
                             </Button>
                             <Button
                               size="icon"
@@ -415,8 +505,9 @@ export default function AuditorWorkspace() {
                               onClick={() => setSelectedDocForQA(doc)}
                               className="text-blue-500 hover:text-blue-600 hover:bg-blue-500/10"
                               aria-label={`Open Q&A for ${doc.title}`}
+                              data-testid={`button-qa-${doc.id}`}
                             >
-                              <MessageSquare className="w-4 h-4" />
+                              <MessageSquare className="w-4 h-4" aria-hidden="true" />
                             </Button>
                           </div>
                         </TableCell>
@@ -433,7 +524,7 @@ export default function AuditorWorkspace() {
           <Card className="border-muted-foreground/10 shadow-lg">
             <CardHeader>
               <CardTitle className="text-lg flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-purple-500" />
+                <Sparkles className="w-5 h-5 text-purple-500" aria-hidden="true" />
                 Unified Cross-Framework Mapping Matrix
               </CardTitle>
               <CardDescription>
@@ -460,7 +551,7 @@ export default function AuditorWorkspace() {
                           <p className="text-xs text-muted-foreground mt-0.5">{row.category}</p>
                         </div>
                       </TableCell>
-                      
+
                       {/* SOC 2 */}
                       <TableCell className="text-center">
                         <div className="group relative inline-block cursor-help">
@@ -528,10 +619,11 @@ export default function AuditorWorkspace() {
             </CardHeader>
             <CardContent>
               {auditError ? (
-                <div className="flex items-center justify-center p-8 text-muted-foreground">
-                  <AlertCircle className="w-5 h-5 mr-2" />
-                  <span>Failed to load audit logs. Please try again.</span>
-                </div>
+                <ErrorCard
+                  title="Failed to load audit logs"
+                  message={getUserFriendlyErrorMessage(auditError, "Unable to fetch audit trail entries.")}
+                  onRetry={() => refetchAuditLogs()}
+                />
               ) : isLoadingAuditLogs ? (
                 <div className="space-y-3">
                   {[...Array(5)].map((_, i) => (
@@ -540,13 +632,13 @@ export default function AuditorWorkspace() {
                 </div>
               ) : auditLogs.length === 0 ? (
                 <div className="text-center p-8 text-muted-foreground">
-                  <Clock className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                  <Clock className="w-12 h-12 mx-auto mb-4 opacity-50" aria-hidden="true" />
                   <p>No audit entries found</p>
                 </div>
               ) : (
                 <div className="space-y-4">
                   {auditLogs.map((entry) => (
-                    <div 
+                    <div
                       key={entry.id}
                       className="flex items-start gap-4 p-4 border rounded-lg"
                       data-testid={`audit-entry-${entry.id}`}
@@ -574,16 +666,16 @@ export default function AuditorWorkspace() {
         </TabsContent>
       </Tabs>
 
-      {/* Auditor Q&A Thread Slide-out Drawer Sheet */}
+      {/* Auditor Q&A Thread Slide-out Drawer Sheet (Persisted to Backend /api/auditor/comments) */}
       <Sheet open={Boolean(selectedDocForQA)} onOpenChange={(open) => !open && setSelectedDocForQA(null)}>
         <SheetContent side="right" className="w-[450px] p-6 flex flex-col h-full bg-slate-900 border-l border-muted-foreground/10 text-sans">
           <SheetHeader className="border-b border-muted-foreground/10 pb-4">
             <SheetTitle className="text-lg flex items-center gap-2 text-white">
-              <MessageSquare className="w-5 h-5 text-blue-400" />
+              <MessageSquare className="w-5 h-5 text-blue-400" aria-hidden="true" />
               Auditor Clarification Drawer
             </SheetTitle>
             <SheetDescription className="text-xs text-slate-400">
-              Direct threaded communication regarding compliance evidence documentation.
+              Organization-scoped, audit-logged communication regarding compliance evidence documentation.
             </SheetDescription>
           </SheetHeader>
 
@@ -592,7 +684,7 @@ export default function AuditorWorkspace() {
               {/* Target File details summary */}
               <div className="p-3.5 bg-slate-800/50 rounded-xl border border-slate-700 space-y-2 text-xs">
                 <div className="flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-blue-400" />
+                  <FileText className="w-4 h-4 text-blue-400" aria-hidden="true" />
                   <span className="font-semibold text-slate-200 truncate block w-72">{selectedDocForQA.title}</span>
                 </div>
                 <div className="flex items-center justify-between text-slate-400">
@@ -601,71 +693,90 @@ export default function AuditorWorkspace() {
                 </div>
               </div>
 
-              {/* Chat role selection bar */}
-              <div className="flex items-center justify-between bg-slate-800/40 p-2 rounded-lg border border-slate-700/50">
-                <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wide">Posting As Role</span>
-                <div className="flex bg-slate-900 rounded-md p-1 border border-slate-700/50">
-                  <button 
-                    onClick={() => setQaRole('auditor')}
-                    className={`text-[10px] px-2 py-1 rounded font-semibold transition-all ${
-                      qaRole === 'auditor' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    🕵️ Auditor
-                  </button>
-                  <button 
-                    onClick={() => setQaRole('admin')}
-                    className={`text-[10px] px-2 py-1 rounded font-semibold transition-all ${
-                      qaRole === 'admin' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    🛡️ Admin
-                  </button>
-                </div>
-              </div>
-
               {/* Thread Chat Area */}
               <div className="flex-1 overflow-y-auto space-y-3.5 p-1 min-h-0">
-                {!(qaComments[String(selectedDocForQA.id)]?.length > 0) ? (
+                {isLoadingComments ? (
+                  <div className="space-y-3">
+                    <Skeleton className="h-16 w-4/5 bg-slate-800" />
+                    <Skeleton className="h-16 w-4/5 ml-auto bg-slate-800" />
+                  </div>
+                ) : isCommentsError ? (
+                  <ErrorCard
+                    title="Failed to load comments"
+                    message={getUserFriendlyErrorMessage(commentsError, "Unable to load auditor comments.")}
+                    onRetry={() => refetchComments()}
+                  />
+                ) : activeDocComments.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-full text-slate-500 text-xs text-center space-y-2 py-10">
-                    <MessageSquare className="w-10 h-10 stroke-1 opacity-50" />
-                    <p>No questions or clarifications flagged yet.<br/>Type below to initiate the audit thread.</p>
+                    <MessageSquare className="w-10 h-10 stroke-1 opacity-50" aria-hidden="true" />
+                    <p>No questions or clarifications flagged yet.<br />Type below to initiate the audit thread.</p>
                   </div>
                 ) : (
-                  qaComments[String(selectedDocForQA.id)].map((c, index) => (
-                    <div 
-                      key={index} 
-                      className={`flex flex-col max-w-[85%] rounded-2xl p-3.5 text-xs shadow-sm transition-all duration-300 ${
-                        c.role === "auditor" 
-                          ? "mr-auto bg-blue-500/10 border border-blue-500/20 text-blue-200" 
-                          : "ml-auto bg-emerald-500/10 border border-emerald-500/20 text-emerald-200"
-                      }`}
-                    >
-                      <span className="text-[9px] font-bold uppercase mb-1 tracking-wider opacity-75">
-                        {c.role === "auditor" ? "🕵️ Auditor Query" : "🛡️ Admin Reply"}
-                      </span>
-                      <p className="whitespace-pre-wrap leading-relaxed">{c.text}</p>
-                      <span className="text-[8px] opacity-40 mt-1 self-end">{new Date(c.time).toLocaleTimeString()}</span>
-                    </div>
-                  ))
+                  activeDocComments.map((comment) => {
+                    const isAuditorRole = comment.authorRole.toLowerCase().includes("auditor");
+                    return (
+                      <div
+                        key={comment.id}
+                        className={`flex flex-col max-w-[90%] rounded-2xl p-3.5 text-xs shadow-sm transition-all duration-300 ${
+                          isAuditorRole
+                            ? "mr-auto bg-blue-500/10 border border-blue-500/20 text-blue-200"
+                            : "ml-auto bg-emerald-500/10 border border-emerald-500/20 text-emerald-200"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider opacity-85">
+                            {comment.authorName} ({comment.authorRole})
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-5 px-1.5 text-[10px] text-slate-300 hover:text-white"
+                            disabled={updateCommentStatusMutation.isPending}
+                            onClick={() =>
+                              updateCommentStatusMutation.mutate({
+                                id: comment.id,
+                                status: comment.status === "resolved" ? "open" : "resolved",
+                              })
+                            }
+                          >
+                            {comment.status === "resolved" ? "Reopen" : "Resolve"}
+                          </Button>
+                        </div>
+                        <p className="whitespace-pre-wrap leading-relaxed">{comment.content}</p>
+                        <div className="flex items-center justify-between gap-2 mt-1.5 opacity-60 text-[9px]">
+                          <span className="uppercase">{comment.status}</span>
+                          <span>{formatLocalDateTime(comment.createdAt, { fallback: "" })}</span>
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
 
               {/* Thread Chat Input */}
               <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
-                <Input 
-                  placeholder={qaRole === 'auditor' ? "Ask auditor clarification query..." : "Reply to auditor concern..."}
+                <Input
+                  placeholder="Add an auditor question or compliance reply..."
                   value={qaInput}
                   onChange={(e) => setQaInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleAddComment()}
+                  disabled={addCommentMutation.isPending}
+                  aria-label="Auditor comment"
                   className="bg-slate-950 border-slate-700/80 text-white placeholder-slate-500 h-9 text-xs"
                 />
-                <Button 
-                  size="icon" 
-                  onClick={handleAddComment} 
-                  className={`h-9 w-9 shrink-0 ${qaRole === 'auditor' ? 'bg-blue-600 hover:bg-blue-500' : 'bg-emerald-600 hover:bg-emerald-500'} text-white`}
+                <Button
+                  size="icon"
+                  onClick={handleAddComment}
+                  disabled={!qaInput.trim() || addCommentMutation.isPending}
+                  aria-label="Send comment"
+                  className="h-9 w-9 shrink-0 bg-blue-600 hover:bg-blue-500 text-white"
                 >
-                  <Send className="w-3.5 h-3.5" />
+                  {addCommentMutation.isPending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
                 </Button>
               </div>
             </div>

@@ -1,102 +1,140 @@
-import { Router, Request, Response } from "express";
+import { Router, Response, NextFunction } from "express";
 import path from "path";
 import fs from "fs";
 import multer from "multer";
 import { storage } from "../storage";
-import { isAuthenticated } from "../replitAuth";
+import { isAuthenticated, getRequiredUserId } from "../replitAuth";
+import { requireOrganization, type MultiTenantRequest } from "../middleware/multiTenant";
+import { idempotencyMiddleware } from "../middleware/idempotency";
 import { questionnaireSolverService } from "../services/questionnaireSolverService";
+import {
+  secureHandler,
+  validateQuery,
+  NotFoundError,
+  ValidationError,
+  ConflictError,
+} from "../utils/errorHandling";
+import { paginationQuerySchema, type PaginationQueryInput } from "../validation/requestSchemas";
 import { logger } from "../utils/logger";
 
 const router = Router();
 
+// Enforce authentication and tenant context BEFORE any Multer upload handling (SEC-C06, SEC-H10, EHR-07)
+router.use(isAuthenticated);
+router.use(requireOrganization);
+
 // ─── Multer – local upload directory ─────────────────────────────────────────
-const uploadDir = path.join(process.cwd(), "data", "questionnaire-uploads");
+const uploadDir = path.resolve(process.cwd(), "data", "questionnaire-uploads");
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+
+const ALLOWED_EXTENSIONS = new Set([".csv", ".xlsx", ".xls"]);
+const ALLOWED_MIME_TYPES = new Set([
+  "text/csv",
+  "application/csv",
+  "text/plain",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/octet-stream",
+]);
 
 const upload = multer({
   dest: uploadDir,
-  limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
+  limits: { fileSize: 20 * 1024 * 1024, files: 1 }, // 20 MB
   fileFilter: (_req, file, cb) => {
-    const allowed = [".csv", ".xlsx", ".xls"];
     const ext = path.extname(file.originalname).toLowerCase();
-    if (allowed.includes(ext)) {
+    const mime = (file.mimetype || "").toLowerCase();
+    if (ALLOWED_EXTENSIONS.has(ext) && (!mime || ALLOWED_MIME_TYPES.has(mime))) {
       cb(null, true);
     } else {
-      cb(new Error(`Unsupported file type: ${ext}. Allowed: CSV, XLSX, XLS`));
+      cb(new ValidationError(`Unsupported file type: ${ext}. Allowed: CSV, XLSX, XLS`));
     }
   },
 });
 
-// ─── Helper: extract org id ───────────────────────────────────────────────────
-function getOrgId(req: Request): string | null {
-  return (req as any).organizationId || req.session?.organizationId || null;
+async function safeUnlinkTempFile(filePath?: string | null): Promise<void> {
+  if (!filePath) return;
+  try {
+    const resolved = path.resolve(filePath);
+    const rel = path.relative(uploadDir, resolved);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      logger.warn("[QuestionnaireRoutes] Refusing to unlink path outside uploadDir", { filePath });
+      return;
+    }
+    await fs.promises.unlink(resolved);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      logger.warn("[QuestionnaireRoutes] Failed to unlink temp file", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 }
-function getUserId(req: Request): string | null {
-  const sub = req.user?.claims?.sub;
-  const id = req.user?.id;
-  const sessionUserId = (req.session as any)?.userId;
-  const raw = sub ?? id ?? sessionUserId ?? null;
-  return raw != null ? String(raw) : null;
+
+/**
+ * Neutralize CSV formula injection (SEC-M05).
+ * Prefixes cells beginning with =, +, -, @, \t, or \r with a single quote before CSV escaping.
+ */
+function sanitizeCsvCell(value: unknown): string {
+  let str = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 // ─── GET /api/questionnaire-solver ───────────────────────────────────────────
-// List all solver jobs for the current organisation
-router.get("/", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const organizationId = getOrgId(req);
-    if (!organizationId) {
-      res.status(400).json({ message: "Organization context required" });
-      return;
-    }
-    const jobs = await storage.getQuestionnaireSolvers(organizationId);
+router.get(
+  "/",
+  validateQuery(paginationQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+    const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
+
+    const jobs = await storage.getQuestionnaireSolvers(organizationId, {
+      limit: query.limit,
+      page,
+    });
     res.json(jobs);
-  } catch (error) {
-    logger.error("[QuestionnaireRoutes] Failed to list solver jobs:", error);
-    res.status(500).json({ message: "Failed to retrieve questionnaire solver jobs" });
-  }
-});
+  })
+);
 
 // ─── GET /api/questionnaire-solver/:id ───────────────────────────────────────
-router.get("/:id", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const job = await storage.getQuestionnaireSolver(req.params.id);
-    if (!job) {
-      res.status(404).json({ message: "Solver job not found" });
-      return;
+router.get(
+  "/:id",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const job = await storage.getQuestionnaireSolver(req.params.id, organizationId);
+    if (!job || job.organizationId !== organizationId) {
+      throw new NotFoundError("Solver job not found");
     }
     res.json(job);
-  } catch (error) {
-    logger.error("[QuestionnaireRoutes] Failed to get solver job:", error);
-    res.status(500).json({ message: "Failed to retrieve solver job" });
-  }
-});
+  })
+);
 
 // ─── POST /api/questionnaire-solver/upload ────────────────────────────────────
-// Upload a CSV/XLSX questionnaire and kick off the background solver
+// isAuthenticated + requireOrganization run BEFORE Multer upload.single("file")
 router.post(
   "/upload",
   isAuthenticated,
+  requireOrganization,
+  idempotencyMiddleware(),
   upload.single("file"),
-  async (req: Request, res: Response): Promise<void> => {
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const uploadedPath = req.file?.path;
     try {
-      const organizationId = getOrgId(req);
-      const userId = getUserId(req);
-
-      if (!organizationId || !userId) {
-        res.status(400).json({ message: "Authentication context required" });
-        return;
-      }
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
 
       if (!req.file) {
-        res.status(400).json({ message: "No file uploaded" });
-        return;
+        throw new ValidationError("No file uploaded");
       }
 
-      // Create a job record
       const job = await storage.createQuestionnaireSolver({
         organizationId,
         createdBy: String(userId),
-        fileName: req.file.originalname,
+        fileName: path.basename(req.file.originalname),
         filePath: req.file.path,
         status: "pending",
         totalQuestionsCount: 0,
@@ -104,11 +142,30 @@ router.post(
         questionsData: [],
       });
 
-      logger.info(`[QuestionnaireRoutes] Created solver job ${job.id} for file: ${req.file.originalname}`);
+      logger.info(`[QuestionnaireRoutes] Created solver job ${job.id}`, {
+        organizationId,
+        fileName: job.fileName,
+      });
 
-      // Fire-and-forget – run in background
-      questionnaireSolverService.solveQuestionnaire(job.id, userId).catch((err) => {
-        logger.error(`[QuestionnaireRoutes] Background solver job ${job.id} failed:`, err);
+      // Fire-and-forget – wrap errors cleanly and mark job failed safely (EHR-08)
+      void questionnaireSolverService.solveQuestionnaire(job.id, userId).catch(async (err: unknown) => {
+        logger.error(`[QuestionnaireRoutes] Background solver job ${job.id} failed`, {
+          jobId: job.id,
+          organizationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        try {
+          await storage.updateQuestionnaireSolver(
+            job.id,
+            { status: "failed" },
+            organizationId
+          );
+        } catch (updateErr: unknown) {
+          logger.error(`[QuestionnaireRoutes] Failed to mark solver job ${job.id} as failed`, {
+            jobId: job.id,
+            error: updateErr instanceof Error ? updateErr.message : String(updateErr),
+          });
+        }
       });
 
       res.status(202).json({
@@ -117,67 +174,60 @@ router.post(
         status: "pending",
       });
     } catch (error) {
-      logger.error("[QuestionnaireRoutes] Upload failed:", error);
-      res.status(500).json({ message: "Failed to upload questionnaire" });
+      // Unlink uploaded temp file on ANY error (EHR-07)
+      await safeUnlinkTempFile(uploadedPath);
+      throw error;
     }
-  }
+  })
 );
 
 // ─── GET /api/questionnaire-solver/:id/download ───────────────────────────────
-// Download completed answers as a CSV
-router.get("/:id/download", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const job = await storage.getQuestionnaireSolver(req.params.id);
-    if (!job) {
-      res.status(404).json({ message: "Solver job not found" });
-      return;
+router.get(
+  "/:id/download",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const job = await storage.getQuestionnaireSolver(req.params.id, organizationId);
+    if (!job || job.organizationId !== organizationId) {
+      throw new NotFoundError("Solver job not found");
     }
     if (job.status !== "completed") {
-      res.status(409).json({ message: `Job is not completed yet (status: ${job.status})` });
-      return;
+      throw new ConflictError(`Job is not completed yet (status: ${job.status})`);
     }
 
-    const rows = (job.questionsData as any[]) || [];
+    const rows = (job.questionsData as Array<Record<string, unknown>>) || [];
     const csvLines = [
       "Question,Answer,Confidence,Citation",
-      ...rows.map(
-        (r) =>
-          `"${String(r.question || "").replace(/"/g, '""')}","${String(r.response || "").replace(/"/g, '""')}",${r.confidence ?? 0},"${String(r.citation || "").replace(/"/g, '""')}"`
-      ),
+      ...rows.map((r) => {
+        const confidence = typeof r.confidence === "number" && Number.isFinite(r.confidence) ? r.confidence : 0;
+        return `${sanitizeCsvCell(r.question)},${sanitizeCsvCell(r.response)},${confidence},${sanitizeCsvCell(r.citation)}`;
+      }),
     ];
 
     const csvContent = csvLines.join("\n");
-    const filename = `solved-questionnaire-${job.id}.csv`;
+    const safeId = String(job.id).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const filename = `solved-questionnaire-${safeId}.csv`;
 
-    res.setHeader("Content-Type", "text/csv");
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.send(csvContent);
-  } catch (error) {
-    logger.error("[QuestionnaireRoutes] Download failed:", error);
-    res.status(500).json({ message: "Failed to download questionnaire results" });
-  }
-});
+  })
+);
 
 // ─── DELETE /api/questionnaire-solver/:id ────────────────────────────────────
-router.delete("/:id", isAuthenticated, async (req: Request, res: Response): Promise<void> => {
-  try {
-    const job = await storage.getQuestionnaireSolver(req.params.id);
-    if (!job) {
-      res.status(404).json({ message: "Solver job not found" });
-      return;
+router.delete(
+  "/:id",
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const organizationId = req.organizationId!;
+    const job = await storage.getQuestionnaireSolver(req.params.id, organizationId);
+    if (!job || job.organizationId !== organizationId) {
+      throw new NotFoundError("Solver job not found");
     }
 
-    // Remove physical file if present
-    if (job.filePath && fs.existsSync(job.filePath)) {
-      fs.unlinkSync(job.filePath);
-    }
-
-    await storage.deleteQuestionnaireSolver(req.params.id);
+    await safeUnlinkTempFile(job.filePath);
+    await storage.deleteQuestionnaireSolver(req.params.id, organizationId);
     res.json({ success: true });
-  } catch (error) {
-    logger.error("[QuestionnaireRoutes] Delete failed:", error);
-    res.status(500).json({ message: "Failed to delete solver job" });
-  }
-});
+  })
+);
 
 export default router;

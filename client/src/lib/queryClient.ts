@@ -1,6 +1,7 @@
 import { QueryClient, QueryFunction, QueryKey, UseQueryOptions, QueryCache } from "@tanstack/react-query";
-import { logger } from '../utils/logger';
+import { logger } from "../utils/logger";
 import { sanitizePayload } from "@/lib/inputSanitization";
+import { getUserFriendlyErrorMessage, parseApiErrorBody } from "@/lib/errorFormatter";
 
 // Cache time constants (in milliseconds)
 export const CACHE_TIMES = {
@@ -49,45 +50,51 @@ export const CACHE_TIMES = {
 // Helper to get cache config based on query key patterns
 export function getCacheConfig(queryKey: QueryKey): { staleTime: number; gcTime: number } {
   const keyString = Array.isArray(queryKey) ? queryKey[0] : queryKey;
-  
-  if (typeof keyString !== 'string') {
+
+  if (typeof keyString !== "string") {
     return CACHE_TIMES.DEFAULT;
   }
 
-  // Match query key patterns to cache configurations
-  if (keyString.includes('/api/user') || keyString.includes('/api/auth')) {
+  if (keyString.includes("/api/user") || keyString.includes("/api/auth")) {
     return CACHE_TIMES.USER;
   }
-  if (keyString.includes('/api/organization')) {
+  if (keyString.includes("/api/organization")) {
     return CACHE_TIMES.ORGANIZATION;
   }
-  if (keyString.includes('/api/documents') || keyString.includes('/api/document')) {
+  if (keyString.includes("/api/documents") || keyString.includes("/api/document")) {
     return CACHE_TIMES.DOCUMENTS;
   }
-  if (keyString.includes('/api/analytics') || keyString.includes('/api/metrics') || keyString.includes('/api/dashboard')) {
+  if (
+    keyString.includes("/api/analytics") ||
+    keyString.includes("/api/metrics") ||
+    keyString.includes("/api/dashboard")
+  ) {
     return CACHE_TIMES.ANALYTICS;
   }
-  if (keyString.includes('/api/ai') || keyString.includes('/api/generate')) {
+  if (keyString.includes("/api/ai") || keyString.includes("/api/generate")) {
     return CACHE_TIMES.AI_CONTENT;
   }
-  if (keyString.includes('/api/templates') || keyString.includes('/api/frameworks')) {
+  if (keyString.includes("/api/templates") || keyString.includes("/api/frameworks")) {
     return CACHE_TIMES.TEMPLATES;
   }
-  if (keyString.includes('/api/notifications') || keyString.includes('/api/activity')) {
+  if (keyString.includes("/api/notifications") || keyString.includes("/api/activity")) {
     return CACHE_TIMES.REALTIME;
   }
 
   return CACHE_TIMES.DEFAULT;
 }
 
-// Custom error class that preserves HTTP status codes
+// Custom error class that preserves HTTP status codes and parsed error envelope metadata
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
-    message: string
+    message: string,
+    public readonly code?: string,
+    public readonly details?: unknown,
+    public readonly requestId?: string
   ) {
     super(message);
-    this.name = 'ApiError';
+    this.name = "ApiError";
   }
 
   get isClientError(): boolean {
@@ -103,19 +110,20 @@ export class ApiError extends Error {
 export interface CacheOptions {
   cacheType?: keyof typeof CACHE_TIMES;
   enabled?: boolean;
-  refetchOnMount?: boolean | 'always';
-  refetchOnWindowFocus?: boolean | 'always';
+  refetchOnMount?: boolean | "always";
+  refetchOnWindowFocus?: boolean | "always";
 }
 
 // Query options factory for consistent cache configuration
 export function createQueryOptions<TData = unknown, TError = ApiError>(
   queryKey: QueryKey,
   options?: CacheOptions
-): Pick<UseQueryOptions<TData, TError, TData, QueryKey>, 
-  'queryKey' | 'staleTime' | 'gcTime' | 'enabled' | 'refetchOnMount' | 'refetchOnWindowFocus'
+): Pick<
+  UseQueryOptions<TData, TError, TData, QueryKey>,
+  "queryKey" | "staleTime" | "gcTime" | "enabled" | "refetchOnMount" | "refetchOnWindowFocus"
 > {
-  const cacheConfig = options?.cacheType 
-    ? CACHE_TIMES[options.cacheType] 
+  const cacheConfig = options?.cacheType
+    ? CACHE_TIMES[options.cacheType]
     : getCacheConfig(queryKey);
 
   return {
@@ -128,13 +136,19 @@ export function createQueryOptions<TData = unknown, TError = ApiError>(
   };
 }
 
-const CSRF_COOKIE_NAME = 'csrf-token';
-const CSRF_HEADER_NAME = 'X-CSRF-Token';
+const CSRF_COOKIE_NAME = "csrf-token";
+const CSRF_HEADER_NAME = "X-CSRF-Token";
 
 export function getCsrfTokenFromCookie(): string | null {
-  const cookies = document.cookie.split(';');
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const cookies = document.cookie.split(";");
   for (const cookie of cookies) {
-    const [name, value] = cookie.trim().split('=');
+    const eqIdx = cookie.indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = cookie.slice(0, eqIdx).trim();
+    const value = cookie.slice(eqIdx + 1).trim();
     if (name === CSRF_COOKIE_NAME) {
       return decodeURIComponent(value);
     }
@@ -142,17 +156,20 @@ export function getCsrfTokenFromCookie(): string | null {
   return null;
 }
 
-async function ensureCsrfToken(): Promise<string | null> {
+async function ensureCsrfToken(signal?: AbortSignal): Promise<string | null> {
   let token = getCsrfTokenFromCookie();
   if (!token) {
     try {
-      const res = await fetch('/api/csrf-token', { credentials: 'include' });
+      const res = await fetch("/api/csrf-token", {
+        credentials: "include",
+        signal,
+      });
       if (res.ok) {
         const data = await res.json();
         token = data.csrfToken;
       }
     } catch {
-      logger.warn('Failed to fetch CSRF token');
+      logger.warn("Failed to fetch CSRF token");
     }
   }
   return token;
@@ -161,24 +178,40 @@ async function ensureCsrfToken(): Promise<string | null> {
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
     const text = (await res.text()) || res.statusText;
-    throw new ApiError(res.status, text);
+    const parsed = parseApiErrorBody(res.status, text);
+    throw new ApiError(
+      parsed.status,
+      parsed.message,
+      parsed.code,
+      parsed.details,
+      parsed.requestId
+    );
   }
 }
 
-type ApiRequestOptions = { method?: string; body?: unknown; sanitize?: boolean };
+export interface ApiRequestOptions {
+  method?: string;
+  body?: unknown;
+  sanitize?: boolean;
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+}
+
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 export async function apiRequest(
   urlOrMethod: string,
   methodOrUrlOrOptions?: string | ApiRequestOptions,
-  body?: unknown,
+  body?: unknown
 ): Promise<any> {
   let url = urlOrMethod;
-  let method = 'GET';
+  let method = "GET";
   let payload: unknown;
   let shouldSanitizePayload = true;
+  let signal: AbortSignal | undefined;
+  let extraHeaders: Record<string, string> | undefined;
 
-  if (typeof methodOrUrlOrOptions === 'string') {
+  if (typeof methodOrUrlOrOptions === "string") {
     const isLegacyMethodFirst =
       HTTP_METHODS.has(urlOrMethod.toUpperCase()) &&
       (methodOrUrlOrOptions.startsWith("/") ||
@@ -195,31 +228,47 @@ export async function apiRequest(
       payload = body;
     }
   } else if (methodOrUrlOrOptions) {
-    method = (methodOrUrlOrOptions.method ?? 'GET').toUpperCase();
+    method = (methodOrUrlOrOptions.method ?? "GET").toUpperCase();
     payload = methodOrUrlOrOptions.body;
     shouldSanitizePayload = methodOrUrlOrOptions.sanitize !== false;
+    signal = methodOrUrlOrOptions.signal;
+    extraHeaders = methodOrUrlOrOptions.headers;
   }
 
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
   const hasPayload = payload !== undefined;
+  const isFormData = typeof FormData !== "undefined" && payload instanceof FormData;
+
   const requestBody =
-    hasPayload && shouldSanitizePayload ? sanitizePayload(payload) : payload;
-  if (hasPayload) {
+    hasPayload && !isFormData && shouldSanitizePayload
+      ? sanitizePayload(payload)
+      : payload;
+
+  if (hasPayload && !isFormData && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
 
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    const csrfToken = await ensureCsrfToken();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    const csrfToken = await ensureCsrfToken(signal);
     if (csrfToken) {
       headers[CSRF_HEADER_NAME] = csrfToken;
     }
   }
 
+  const serializedBody: BodyInit | undefined = !hasPayload
+    ? undefined
+    : isFormData
+      ? (requestBody as FormData)
+      : typeof requestBody === "string"
+        ? requestBody
+        : JSON.stringify(requestBody);
+
   const res = await fetch(url, {
     method,
     headers,
-    body: hasPayload ? JSON.stringify(requestBody) : undefined,
+    body: serializedBody,
     credentials: "include",
+    signal,
   });
 
   await throwIfResNotOk(res);
@@ -244,9 +293,10 @@ export const getQueryFn: <T>(options: {
   on401: UnauthorizedBehavior;
 }) => QueryFunction<T> =
   ({ on401: unauthorizedBehavior }) =>
-  async ({ queryKey }) => {
+  async ({ queryKey, signal }) => {
     const res = await fetch(queryKey.join("/"), {
       credentials: "include",
+      signal,
     });
 
     if (unauthorizedBehavior === "returnNull" && res.status === 401) {
@@ -255,7 +305,12 @@ export const getQueryFn: <T>(options: {
 
     await throwIfResNotOk(res);
     const parsedData = await res.json();
-    if (parsedData && typeof parsedData === 'object' && parsedData.success === true && 'data' in parsedData) {
+    if (
+      parsedData &&
+      typeof parsedData === "object" &&
+      parsedData.success === true &&
+      "data" in parsedData
+    ) {
       return parsedData.data;
     }
     return parsedData;
@@ -273,7 +328,10 @@ export const queryClient = new QueryClient({
         if (error instanceof ApiError && error.isClientError) {
           return false;
         }
-        if (error instanceof TypeError && error.message === 'Failed to fetch') {
+        if (error instanceof Error && error.name === "AbortError") {
+          return false;
+        }
+        if (error instanceof TypeError && error.message === "Failed to fetch") {
           return failureCount < 1;
         }
         return failureCount < 2;
@@ -283,32 +341,55 @@ export const queryClient = new QueryClient({
     mutations: {
       retry: false,
       onError: (error) => {
-        // Global error handler for mutations
-        const message = error instanceof Error ? error.message : "An unexpected error occurred";
-        // We need to dynamically import or use a singleton for toast because hooks can't be used here directly
-        // However, for simplicity in this setup, we'll log it. 
-        // Ideally, we would dispatch an event that the toaster listens to, or use a toast utility that works outside components.
-        console.error("Mutation Error:", message);
-        
-        // Dispatch a custom event that the App can listen to for showing toasts
-        window.dispatchEvent(new CustomEvent('app:error', { 
-          detail: { message, title: 'Action Failed' } 
-        }));
-      }
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+        const message = getUserFriendlyErrorMessage(
+          error,
+          "Unable to complete this action. Please try again."
+        );
+        logger.error("Mutation Error:", message);
+
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("app:error", {
+              detail: { message, title: "Action Failed" },
+            })
+          );
+        }
+      },
     },
   },
   queryCache: new QueryCache({
-    onError: (error) => {
-      // Global error handler for queries
-      const message = error instanceof Error ? error.message : "An unexpected error occurred";
-      console.error("Query Error:", message);
-      
-      // Only show toast for 5xx errors or specific critical failures to avoid spamming
-      if (error instanceof ApiError && error.isServerError) {
-        window.dispatchEvent(new CustomEvent('app:error', { 
-          detail: { message, title: 'Data Load Failed' } 
-        }));
+    onError: (error, query) => {
+      if (query.meta?.silentError) {
+        return;
       }
-    }
-  })
+      if (error instanceof Error && error.name === "AbortError") {
+        return;
+      }
+      // Do not toast expected 401 auth checks
+      if (error instanceof ApiError && error.status === 401) {
+        return;
+      }
+
+      const message = getUserFriendlyErrorMessage(
+        error,
+        "Unable to load data. Please try again."
+      );
+      logger.error("Query Error:", message);
+
+      if (typeof window !== "undefined") {
+        const title =
+          error instanceof ApiError && error.status === 403
+            ? "Access Denied"
+            : "Data Load Failed";
+        window.dispatchEvent(
+          new CustomEvent("app:error", {
+            detail: { message, title },
+          })
+        );
+      }
+    },
+  }),
 });

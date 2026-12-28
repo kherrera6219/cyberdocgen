@@ -3,48 +3,67 @@
  * Manages AI agents with tool calling capabilities
  */
 
-import OpenAI from 'openai';
-import Anthropic from '@anthropic-ai/sdk';
+import { LRUCache } from 'lru-cache';
 import { AgentAttachment, AgentConfig, AgentRequest, AgentResponse, ToolCall, ToolContext } from './types';
 import { toolRegistry } from './toolRegistry';
 import { logger } from '../utils/logger';
 import { generateContentWithGemini } from '../services/gemini';
+import {
+  getOpenAIClient as getSharedOpenAIClient,
+  getAnthropicClient as getSharedAnthropicClient,
+  resetAIClients,
+} from '../services/aiClients';
+import { circuitBreakers } from '../utils/circuitBreaker';
 import { promptTemplateRegistry } from '../services/promptTemplateRegistry';
 import { aiUsageAccountingService } from '../services/aiUsageAccountingService';
 import { aiOutputClassificationService } from '../services/aiOutputClassificationService';
 import { aiMetadataAuditService } from '../services/aiMetadataAuditService';
 
-let openaiClient: OpenAI | null = null;
-let anthropicClient: Anthropic | null = null;
-
-export function getOpenAIClient(): OpenAI {
-  if (!openaiClient) {
-    if (!process.env.OPENAI_API_KEY) {
-      throw new Error("OPENAI_API_KEY environment variable is not set");
-    }
-    openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  }
-  return openaiClient;
+// Reuse shared AI SDK singletons (configured with timeout & retries) instead of duplicating clients (ARCH-03, QUAL-02)
+export function getOpenAIClient() {
+  return getSharedOpenAIClient();
 }
 
-export function getAnthropicClient(): Anthropic {
-  if (!anthropicClient) {
-    if (!process.env.ANTHROPIC_API_KEY) {
-      throw new Error("ANTHROPIC_API_KEY environment variable is not set");
-    }
-    anthropicClient = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-  }
-  return anthropicClient;
+export function getAnthropicClient() {
+  return getSharedAnthropicClient();
 }
 
 export function resetAgentModelClients(): void {
-  openaiClient = null;
-  anthropicClient = null;
+  resetAIClients();
 }
 
 export class AgentClient {
   private agentConfigs: Map<string, AgentConfig> = new Map();
-  private activeConversations: Map<string, any[]> = new Map();
+  // Bounded LRU cache prevents unbounded memory leaks (CRM-07)
+  private activeConversations = new LRUCache<string, any[]>({
+    max: 500,
+    ttl: 30 * 60 * 1000, // 30 minutes
+  });
+  // Per-conversation async mutex queues serialize concurrent turns cleanly (CRM-03)
+  private conversationLocks: Map<string, Promise<void>> = new Map();
+
+  private async withConversationLock<T>(
+    conversationId: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const previous = this.conversationLocks.get(conversationId) || Promise.resolve();
+    let releaseLock!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.conversationLocks.set(conversationId, chained);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+      if (this.conversationLocks.get(conversationId) === chained) {
+        this.conversationLocks.delete(conversationId);
+      }
+    }
+  }
 
   /**
    * Register an agent configuration
@@ -111,14 +130,21 @@ export class AgentClient {
     // Prepare tools for this agent
     const tools = this.prepareTools(agent.tools);
 
-    // Execute based on model type
+    // Serialize turns per conversationId so concurrent requests never interleave tool-call histories (CRM-03)
+    const conversationId = `${context.userId || 'anon'}_${agent.id}`;
     let response: AgentResponse;
     if (agent.model === 'gpt-5.4') {
-      response = await this.executeOpenAI(agent, request, context, tools);
+      response = await this.withConversationLock(conversationId, () =>
+        this.executeOpenAI(agent, request, context, tools)
+      );
     } else if (agent.model === 'claude-sonnet-4-6') {
-      response = await this.executeAnthropic(agent, request, context, tools);
+      response = await this.withConversationLock(conversationId, () =>
+        this.executeAnthropic(agent, request, context, tools)
+      );
     } else if (agent.model === 'gemini-3.8-flash' || agent.model === 'gemini-3.5-flash') {
-      response = await this.executeGemini(agent, request, context);
+      response = await this.withConversationLock(conversationId, () =>
+        this.executeGemini(agent, request, context)
+      );
     } else {
       throw new Error(`Unsupported model: ${agent.model}`);
     }
@@ -167,7 +193,7 @@ export class AgentClient {
   }
 
   /**
-   * Execute with OpenAI
+   * Execute with OpenAI (protected by circuitBreakers.openai)
    */
   private async executeOpenAI(
     agent: AgentConfig,
@@ -204,14 +230,16 @@ export class AgentClient {
       while (iteration < maxIterations) {
         iteration++;
 
-        const response = await getOpenAIClient().chat.completions.create({
-          model: 'gpt-5.4',
-          messages,
-          tools: tools.length > 0 ? tools : undefined,
-          tool_choice: tools.length > 0 ? 'auto' : undefined,
-          temperature: agent.temperature || 0.7,
-          max_tokens: agent.maxTokens || 2000
-        });
+        const response = await circuitBreakers.openai.execute(() =>
+          getOpenAIClient().chat.completions.create({
+            model: 'gpt-5.4',
+            messages,
+            tools: tools.length > 0 ? tools : undefined,
+            tool_choice: tools.length > 0 ? 'auto' : undefined,
+            temperature: agent.temperature || 0.7,
+            max_tokens: agent.maxTokens || 2000
+          })
+        );
 
         const message = response.choices[0].message;
 
@@ -220,9 +248,7 @@ export class AgentClient {
 
         // Check if tool calls were made
         if (message.tool_calls && message.tool_calls.length > 0) {
-          // Execute tool calls
           for (const toolCall of message.tool_calls) {
-            // Handle both standard and custom tool call types
             const toolFunction = 'function' in toolCall ? toolCall.function : null;
             if (!toolFunction) continue;
             const toolName = toolFunction.name;
@@ -243,7 +269,6 @@ export class AgentClient {
               timestamp: new Date()
             });
 
-            // Add tool result to messages
             messages.push({
               role: 'tool',
               tool_call_id: toolCall.id,
@@ -251,7 +276,6 @@ export class AgentClient {
             } as any);
           }
         } else {
-          // No more tool calls, return final response
           this.saveConversationHistory(conversationId, messages);
 
           return {
@@ -267,7 +291,6 @@ export class AgentClient {
         }
       }
 
-      // Max iterations reached
       this.saveConversationHistory(conversationId, messages);
 
       return {
@@ -288,7 +311,7 @@ export class AgentClient {
   }
 
   /**
-   * Execute with Anthropic Claude
+   * Execute with Anthropic Claude (protected by circuitBreakers.anthropic)
    */
   private async executeAnthropic(
     agent: AgentConfig,
@@ -304,7 +327,6 @@ export class AgentClient {
         request.attachments,
       );
 
-      // Add user message
       messages.push({
         role: 'user',
         content: promptWithAttachmentContext
@@ -314,7 +336,6 @@ export class AgentClient {
       let iteration = 0;
       const toolCalls: ToolCall[] = [];
 
-      // Convert tools to Claude format
       const claudeTools = tools.map(tool => ({
         name: tool.function.name,
         description: tool.function.description,
@@ -324,28 +345,26 @@ export class AgentClient {
       while (iteration < maxIterations) {
         iteration++;
 
-        const response = await getAnthropicClient().messages.create({
-          model: 'claude-sonnet-4-6',
-          max_tokens: agent.maxTokens || 4000,
-          system: agent.systemPrompt,
-          messages: messages as any,
-          tools: claudeTools.length > 0 ? claudeTools as any : undefined,
-          temperature: agent.temperature || 0.7
-        });
+        const response = await circuitBreakers.anthropic.execute(() =>
+          getAnthropicClient().messages.create({
+            model: 'claude-sonnet-4-6',
+            max_tokens: agent.maxTokens || 4000,
+            system: agent.systemPrompt,
+            messages: messages as any,
+            tools: claudeTools.length > 0 ? claudeTools as any : undefined,
+            temperature: agent.temperature || 0.7
+          })
+        );
 
         const content = response.content;
-
-        // Check for tool use
         const toolUseBlocks = content.filter((block: any) => block.type === 'tool_use');
 
         if (toolUseBlocks.length > 0) {
-          // Add assistant message with tool use
           messages.push({
             role: 'assistant',
             content: content as any
           });
 
-          // Execute tools
           const toolResults: Array<{
             type: 'tool_result';
             tool_use_id: string;
@@ -378,13 +397,11 @@ export class AgentClient {
             });
           }
 
-          // Add tool results to messages
           messages.push({
             role: 'user',
             content: toolResults as any
           });
         } else {
-          // No more tool calls, extract text response
           const textBlock = content.find((block: any) => block.type === 'text');
           const finalContent = textBlock ? (textBlock as any).text : '';
 
@@ -403,7 +420,6 @@ export class AgentClient {
         }
       }
 
-      // Max iterations reached
       this.saveConversationHistory(conversationId, messages);
 
       return {
@@ -424,8 +440,7 @@ export class AgentClient {
   }
 
   /**
-   * Execute with Gemini for direct model usage.
-   * Gemini agent runs without tool-calling and supports attachment-aware prompts.
+   * Execute with Gemini (protected by circuitBreakers.gemini)
    */
   private async executeGemini(
     agent: AgentConfig,
@@ -457,7 +472,9 @@ export class AgentClient {
         .map((message) => `${message.role}: ${message.content}`)
         .join('\n');
       const geminiPrompt = `${agent.systemPrompt}\n\nConversation:\n${transcript}\n\nassistant:`;
-      const content = await generateContentWithGemini(geminiPrompt);
+      const content = await circuitBreakers.gemini.execute(() =>
+        generateContentWithGemini(geminiPrompt)
+      );
 
       messages.push({
         role: 'assistant',
@@ -616,19 +633,30 @@ export class AgentClient {
   }
 
   /**
-   * Get conversation history
+   * Get conversation history (returns a cloned snapshot to prevent in-place mutation races — CRM-03)
    */
   private getConversationHistory(conversationId: string): any[] {
-    return this.activeConversations.get(conversationId) || [];
+    const existing = this.activeConversations.get(conversationId);
+    if (!existing) return [];
+    try {
+      return structuredClone(existing);
+    } catch {
+      return JSON.parse(JSON.stringify(existing));
+    }
   }
 
   /**
-   * Save conversation history
+   * Save conversation history (cloned & trimmed to last 20 messages)
    */
   private saveConversationHistory(conversationId: string, messages: any[]): void {
-    // Keep only last 20 messages to manage memory
     const trimmedMessages = messages.slice(-20);
-    this.activeConversations.set(conversationId, trimmedMessages);
+    let snapshot: any[];
+    try {
+      snapshot = structuredClone(trimmedMessages);
+    } catch {
+      snapshot = JSON.parse(JSON.stringify(trimmedMessages));
+    }
+    this.activeConversations.set(conversationId, snapshot);
   }
 
   /**

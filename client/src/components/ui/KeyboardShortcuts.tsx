@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useLocation } from "wouter";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Command } from "lucide-react";
 
@@ -12,46 +13,63 @@ const SHORTCUTS: Record<string, Shortcut[]> = {
     { keys: ["Ctrl", "K"], description: "Open Global Search" },
     { keys: ["Ctrl", "/"], description: "Show Keyboard Shortcuts" },
     { keys: ["Ctrl", ","], description: "Open Settings" },
-  ],
-  Documents: [
-    { keys: ["Ctrl", "N"], description: "New Document" },
-    { keys: ["Ctrl", "S"], description: "Save Document" },
-    { keys: ["Esc"], description: "Close Modal / Cancel" },
+    { keys: ["Esc"], description: "Close Modal / Dialog" },
   ],
   Navigation: [
     { keys: ["Alt", "Left Arrow"], description: "Go Back" },
     { keys: ["Alt", "Right Arrow"], description: "Go Forward" },
-  ]
+  ],
 };
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tagName = target.tagName.toLowerCase();
+  return (
+    tagName === "input" ||
+    tagName === "textarea" ||
+    tagName === "select" ||
+    target.isContentEditable
+  );
+}
 
 export function KeyboardShortcuts() {
   const [isOpen, setIsOpen] = useState(false);
+  const [, setLocation] = useLocation();
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "/") {
         e.preventDefault();
         setIsOpen((prev) => !prev);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key === "," && !isEditableTarget(e.target)) {
+        e.preventDefault();
+        setIsOpen(false);
+        setLocation("/profile/settings");
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [setLocation]);
 
   return (
     <Dialog open={isOpen} onOpenChange={setIsOpen}>
       <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Command className="h-5 w-5" />
+            <Command className="h-5 w-5" aria-hidden="true" />
             Keyboard Shortcuts
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-6 py-4">
           {Object.entries(SHORTCUTS).map(([category, shortcuts]) => (
             <div key={category} className="space-y-3">
-              <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">{category}</h4>
+              <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+                {category}
+              </h4>
               <div className="space-y-2">
                 {shortcuts.map((shortcut, i) => (
                   <div key={i} className="flex items-center justify-between">

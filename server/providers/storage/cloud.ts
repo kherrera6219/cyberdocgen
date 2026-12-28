@@ -1,20 +1,57 @@
 /**
  * Cloud Storage Provider
  *
- * Cloud mode storage implementation using the shared objectStorageService.
+ * Cloud mode storage implementation using Google Cloud Storage HEAD metadata APIs
+ * for `exists()`, `getMetadata()`, and `list()`, backed by `objectStorageService`
+ * for uploads/downloads/deletes.
  */
 
 import path from 'path';
 import crypto from 'crypto';
+import { Storage, type Bucket } from '@google-cloud/storage';
 import type { IStorageProvider, StorageFile } from '../interfaces';
 import { logger } from '../../utils/logger';
 import { objectStorageService } from '../../services/objectStorageService';
 
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: number | string; status?: number; message?: string };
+  if (err.code === 404 || err.code === '404' || err.status === 404) {
+    return true;
+  }
+  if (typeof err.message === 'string' && /\b404\b|no such object|not found/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
 export class CloudStorageProvider implements IStorageProvider {
   private bucket: string;
+  private gcsStorage: Storage | null = null;
+  private gcsBucket: Bucket | null = null;
 
   constructor(bucket: string) {
     this.bucket = bucket;
+  }
+
+  private getGcsBucket(): Bucket | null {
+    if (this.gcsBucket) {
+      return this.gcsBucket;
+    }
+    if (!this.bucket) {
+      return null;
+    }
+    try {
+      this.gcsStorage = new Storage();
+      this.gcsBucket = this.gcsStorage.bucket(this.bucket);
+      return this.gcsBucket;
+    } catch (error) {
+      logger.warn('[CloudStorageProvider] Failed to initialize GCS client', {
+        bucket: this.bucket,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
   }
 
   private sanitizePath(input: string): string {
@@ -37,6 +74,15 @@ export class CloudStorageProvider implements IStorageProvider {
     }
 
     return `${this.bucket}/${sanitized}`;
+  }
+
+  /**
+   * Returns the object key relative to the configured bucket for GCS SDK file() calls.
+   */
+  private toBucketObjectKey(uriOrPath: string): string {
+    const objectPath = this.toObjectPath(uriOrPath);
+    const prefix = `${this.bucket}/`;
+    return objectPath.startsWith(prefix) ? objectPath.slice(prefix.length) : objectPath;
   }
 
   private toUri(objectPath: string): string {
@@ -102,13 +148,30 @@ export class CloudStorageProvider implements IStorageProvider {
     return Buffer.from(downloaded.data);
   }
 
+  /**
+   * Checks object existence via a lightweight GCS HEAD metadata request (never downloads file bytes).
+   * Distinguishes 404 Not Found (returns false) from network/auth/5xx failures (rethrows).
+   */
   async exists(uri: string): Promise<boolean> {
+    const objectKey = this.toBucketObjectKey(uri);
+    const bucket = this.getGcsBucket();
+
+    if (!bucket) {
+      throw new Error(`Cloud storage bucket '${this.bucket}' is not initialized`);
+    }
+
     try {
-      const objectPath = this.toObjectPath(uri);
-      const downloaded = await objectStorageService.downloadFileAsBytes(objectPath);
-      return downloaded.success;
-    } catch {
-      return false;
+      const [fileExists] = await bucket.file(objectKey).exists();
+      return Boolean(fileExists);
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        return false;
+      }
+      logger.error('[CloudStorageProvider] HEAD exists check failed with non-404 error', {
+        objectKey,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
     }
   }
 
@@ -120,7 +183,27 @@ export class CloudStorageProvider implements IStorageProvider {
     }
   }
 
+  /**
+   * Lists objects under an optional prefix with real object byte sizes and content types from GCS metadata.
+   */
   async list(prefix?: string): Promise<StorageFile[]> {
+    const bucket = this.getGcsBucket();
+    if (bucket) {
+      const keyPrefix = prefix ? this.toBucketObjectKey(prefix) : undefined;
+      const [files] = await bucket.getFiles(keyPrefix ? { prefix: keyPrefix } : undefined);
+      return files.map((file) => {
+        const fullPath = this.toObjectPath(file.name);
+        return {
+          path: fullPath,
+          uri: this.toUri(fullPath),
+          size: Number(file.metadata?.size || 0),
+          contentType:
+            (typeof file.metadata?.contentType === 'string' && file.metadata.contentType)
+            || this.getContentType(fullPath),
+        };
+      });
+    }
+
     const objectPrefix = prefix ? this.toObjectPath(prefix) : this.bucket;
     const result = await objectStorageService.listObjectsInFolder(objectPrefix);
 
@@ -128,7 +211,7 @@ export class CloudStorageProvider implements IStorageProvider {
       throw new Error(result.error || 'Failed to list cloud storage objects');
     }
 
-    return result.files.map(filePath => ({
+    return result.files.map((filePath) => ({
       path: filePath,
       uri: this.toUri(filePath),
       size: 0,
@@ -136,11 +219,23 @@ export class CloudStorageProvider implements IStorageProvider {
     }));
   }
 
+  /**
+   * Fetches object size and content type via GCS HEAD metadata call (never downloads file bytes into RAM).
+   */
   async getMetadata(uri: string): Promise<Pick<StorageFile, 'size' | 'contentType'>> {
-    const content = await this.read(uri);
+    const objectKey = this.toBucketObjectKey(uri);
+    const bucket = this.getGcsBucket();
+
+    if (!bucket) {
+      throw new Error(`Cloud storage bucket '${this.bucket}' is not initialized`);
+    }
+
+    const [metadata] = await bucket.file(objectKey).getMetadata();
     return {
-      size: content.length,
-      contentType: this.getContentType(this.toObjectPath(uri)),
+      size: Number(metadata.size || 0),
+      contentType:
+        (typeof metadata.contentType === 'string' && metadata.contentType)
+        || this.getContentType(objectKey),
     };
   }
 }

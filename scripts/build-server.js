@@ -7,50 +7,85 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const root = path.join(__dirname, '..');
 
+/**
+ * Rewrites PGlite's pgvector extension loader path from `../vector.tar.gz` to
+ * `./vector.tar.gz` so the tarball lives cleanly inside `dist/` alongside
+ * `dist/index.cjs`, `dist/pglite.wasm`, and `dist/pglite.data` without
+ * polluting the repository root.
+ */
+const pgliteVectorPathPlugin = {
+  name: 'pglite-vector-path',
+  setup(build) {
+    build.onLoad(
+      { filter: /@electric-sql[\\/]+pglite[\\/]+dist[\\/]+vector[\\/]+index\.(c?js|mjs)$/ },
+      async (args) => {
+        const contents = await fs.promises.readFile(args.path, 'utf8');
+        return {
+          contents: contents.replace(/\.\.\/vector\.tar\.gz/g, './vector.tar.gz'),
+          loader: 'js',
+        };
+      },
+    );
+  },
+};
+
+function copyDirectory(sourceDir, targetDir, label) {
+  if (!fs.existsSync(sourceDir)) {
+    console.warn(`[build-server] ${label} directory not found at ${sourceDir}, skipping`);
+    return false;
+  }
+  fs.rmSync(targetDir, { recursive: true, force: true });
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.cpSync(sourceDir, targetDir, { recursive: true });
+  console.log(`[build-server] Copied ${label} to ${path.relative(root, targetDir)}`);
+  return true;
+}
+
 async function build() {
-  console.log('Building backend server...');
-  
+  console.log('[build-server] Building backend server...');
+
   try {
+    const targetDistDir = path.join(root, 'dist');
+    fs.mkdirSync(targetDistDir, { recursive: true });
+
     await esbuild.build({
       entryPoints: [path.join(root, 'server', 'index.ts')],
       bundle: true,
       platform: 'node',
       format: 'cjs',
       banner: {
-        js: 'const __importMetaUrl = "file://" + __filename;'
+        js: 'const __importMetaUrl = require("url").pathToFileURL(__filename).href;',
       },
       define: {
-        'import.meta.url': '__importMetaUrl'
+        'import.meta.url': '__importMetaUrl',
       },
+      plugins: [pgliteVectorPathPlugin],
       external: [
-        'better-sqlite3',
+        'pg-native',
         'keytar',
         'bcrypt',
         'jsdom',
         'punycode',
+        '@aws-sdk/client-s3',
         './vite.js',
-        './vite'
+        './vite',
       ],
-      outfile: path.join(root, 'dist', 'index.cjs'),
+      outfile: path.join(targetDistDir, 'index.cjs'),
     });
 
-    // Copy PGlite WASM binaries to dist/ so they can be resolved relative to the bundled index.cjs
+    // Copy PGlite runtime binaries (.wasm, .data) and vector.tar.gz into dist/
     const pgliteDistDir = path.join(root, 'node_modules', '@electric-sql', 'pglite', 'dist');
-    const targetDistDir = path.join(root, 'dist');
+    const requiredExtensions = ['vector.tar.gz'];
     if (fs.existsSync(pgliteDistDir)) {
       const files = fs.readdirSync(pgliteDistDir);
       for (const file of files) {
-        if (file.endsWith('.wasm') || file.endsWith('.data')) {
+        if (
+          file.endsWith('.wasm') ||
+          file.endsWith('.data') ||
+          requiredExtensions.includes(file)
+        ) {
           fs.copyFileSync(path.join(pgliteDistDir, file), path.join(targetDistDir, file));
-          console.log(`Copied PGlite asset to dist: ${file}`);
-        }
-        // Copy only required extension tarballs (e.g. vector.tar.gz) to project root.
-        // PGlite resolves extensions via new URL("../vector.tar.gz", bundleUrl)
-        // which from dist/index.cjs resolves to the project root (dist/../).
-        const requiredExtensions = ['vector.tar.gz'];
-        if (requiredExtensions.includes(file)) {
-          fs.copyFileSync(path.join(pgliteDistDir, file), path.join(root, file));
-          console.log(`Copied required PGlite extension tarball to root: ${file}`);
+          console.log(`[build-server] Copied PGlite asset to dist/${file}`);
         }
       }
     }
@@ -59,60 +94,60 @@ async function build() {
     const electronMain = path.join(root, 'electron', 'main.ts');
     const electronPreload = path.join(root, 'electron', 'preload.ts');
     if (fs.existsSync(electronMain)) {
-      console.log('Building Electron main process...');
+      console.log('[build-server] Building Electron main process...');
       await esbuild.build({
         entryPoints: [electronMain],
         bundle: true,
         platform: 'node',
         format: 'cjs',
         banner: {
-          js: 'const __importMetaUrl = "file://" + __filename;'
+          js: 'const __importMetaUrl = require("url").pathToFileURL(__filename).href;',
         },
         define: {
-          'import.meta.url': '__importMetaUrl'
+          'import.meta.url': '__importMetaUrl',
         },
         external: ['electron', 'electron-updater', 'keytar'],
-        outfile: path.join(root, 'dist', 'electron', 'main.js'),
+        outfile: path.join(targetDistDir, 'electron', 'main.js'),
       });
-      console.log('Built Electron main: dist/electron/main.js');
+      console.log('[build-server] Built Electron main: dist/electron/main.js');
     }
+
     if (fs.existsSync(electronPreload)) {
-      console.log('Building Electron preload script...');
+      console.log('[build-server] Building Electron preload script...');
       await esbuild.build({
         entryPoints: [electronPreload],
         bundle: true,
         platform: 'node',
         format: 'cjs',
         external: ['electron'],
-        outfile: path.join(root, 'dist', 'electron', 'preload.js'),
+        outfile: path.join(targetDistDir, 'electron', 'preload.js'),
       });
-      console.log('Built Electron preload: dist/electron/preload.js');
+      console.log('[build-server] Built Electron preload: dist/electron/preload.js');
     }
 
-    const sqliteMigrationsSource = path.join(root, 'server', 'migrations', 'sqlite');
-    const sqliteMigrationsTarget = path.join(root, 'dist', 'migrations', 'sqlite');
-    if (fs.existsSync(sqliteMigrationsSource)) {
-      fs.mkdirSync(path.dirname(sqliteMigrationsTarget), { recursive: true });
-      fs.cpSync(sqliteMigrationsSource, sqliteMigrationsTarget, { recursive: true });
-      console.log('Copied SQLite migrations to dist/migrations/sqlite');
-    } else {
-      console.warn('SQLite migrations folder not found, skipping copy step');
+    // Remove any stale legacy SQLite migrations from dist/migrations
+    const legacySqliteTarget = path.join(targetDistDir, 'migrations', 'sqlite');
+    if (fs.existsSync(legacySqliteTarget)) {
+      fs.rmSync(legacySqliteTarget, { recursive: true, force: true });
     }
 
-    // Copy PGlite migrations for local/desktop mode
-    const pgliteMigrationsSource = path.join(root, 'server', 'migrations', 'pglite');
-    const pgliteMigrationsTarget = path.join(root, 'dist', 'migrations', 'pglite');
-    if (fs.existsSync(pgliteMigrationsSource)) {
-      fs.mkdirSync(pgliteMigrationsTarget, { recursive: true });
-      fs.cpSync(pgliteMigrationsSource, pgliteMigrationsTarget, { recursive: true });
-      console.log('Copied PGlite migrations to dist/migrations/pglite');
-    } else {
-      console.warn('PGlite migrations folder not found, skipping copy step');
-    }
+    // Copy PostgreSQL migrations for cloud/container deployments
+    copyDirectory(
+      path.join(root, 'server', 'migrations', 'postgres'),
+      path.join(targetDistDir, 'migrations', 'postgres'),
+      'PostgreSQL migrations',
+    );
 
-    console.log('Backend server build successful: dist/index.cjs');
+    // Copy PGlite migrations for local/desktop deployments
+    copyDirectory(
+      path.join(root, 'server', 'migrations', 'pglite'),
+      path.join(targetDistDir, 'migrations', 'pglite'),
+      'PGlite migrations',
+    );
+
+    console.log('[build-server] Backend server build successful: dist/index.cjs');
   } catch (error) {
-    console.error('Backend server build failed:', error);
+    console.error('[build-server] Backend server build failed:', error);
     process.exit(1);
   }
 }

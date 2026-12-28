@@ -30,6 +30,7 @@ import {
 import { toast } from '@/hooks/use-toast';
 import { useRuntimeConfig } from '@/hooks/useRuntimeConfig';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 
 interface AIProvider {
   id: string;
@@ -111,7 +112,7 @@ export default function ApiKeysPage() {
     onError: (error, variables) => {
       toast({
         title: 'Error',
-        description: `Failed to save ${variables.provider} API key: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Failed to save ${variables.provider} API key: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -130,7 +131,7 @@ export default function ApiKeysPage() {
     onError: (error, provider) => {
       toast({
         title: 'Error',
-        description: `Failed to remove ${provider} API key: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Failed to remove ${provider} API key: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -157,7 +158,7 @@ export default function ApiKeysPage() {
     onError: (error, variables) => {
       toast({
         title: 'Error',
-        description: `Failed to test ${variables.provider} API key: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Failed to test ${variables.provider} API key: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -257,7 +258,7 @@ export default function ApiKeysPage() {
         <Alert className="mb-6" variant="destructive">
           <AlertTriangle className="h-4 w-4" />
           <AlertDescription>
-            Failed to load API key status: {configuredError instanceof Error ? configuredError.message : 'Unknown error'}. Retry after verifying local mode services are running.
+            Failed to load API key status: {getUserFriendlyErrorMessage(configuredError, 'Unable to check key status.')} Retry after verifying local mode services are running.
           </AlertDescription>
         </Alert>
       )}

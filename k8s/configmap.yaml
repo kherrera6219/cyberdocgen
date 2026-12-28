@@ -3,8 +3,16 @@ kind: ConfigMap
 metadata:
   name: cyberdocgen-config
   namespace: cyberdocgen
+  labels:
+    app: cyberdocgen
 data:
   NODE_ENV: "production"
+  DEPLOYMENT_MODE: "cloud"
+  LOCAL_SERVER: "true"
   LOG_LEVEL: "info"
-  RateLimitWindowMs: "900000" # 15 minutes
-  RateLimitMax: "1000"
+  ALLOWED_ORIGINS: "https://app.cyberdocgen.com"
+  BASE_URL: "https://app.cyberdocgen.com"
+  RATE_LIMIT_WINDOW_MS: "900000"
+  RATE_LIMIT_MAX: "1000"
+  STORAGE_BUCKET: "cyberdocgen-prod-documents"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces"

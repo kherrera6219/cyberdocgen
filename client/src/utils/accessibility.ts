@@ -251,14 +251,130 @@ function getLuminance(r: number, g: number, b: number): number {
   return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
 }
 
+const NAMED_RGB_COLORS: Record<string, [number, number, number]> = {
+  black: [0, 0, 0],
+  white: [255, 255, 255],
+  red: [255, 0, 0],
+  green: [0, 128, 0],
+  blue: [0, 0, 255],
+  yellow: [255, 255, 0],
+  gray: [128, 128, 128],
+  grey: [128, 128, 128],
+  orange: [255, 165, 0],
+  purple: [128, 0, 128],
+  navy: [0, 0, 128],
+  teal: [0, 128, 128],
+};
+
+function hslToRgb(h: number, sPercent: number, lPercent: number): [number, number, number] {
+  const hNorm = (((h % 360) + 360) % 360) / 360;
+  const s = Math.max(0, Math.min(100, sPercent)) / 100;
+  const l = Math.max(0, Math.min(100, lPercent)) / 100;
+
+  if (s === 0) {
+    const v = Math.round(l * 255);
+    return [v, v, v];
+  }
+
+  const hue2rgb = (p: number, q: number, t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [
+    Math.round(hue2rgb(p, q, hNorm + 1 / 3) * 255),
+    Math.round(hue2rgb(p, q, hNorm) * 255),
+    Math.round(hue2rgb(p, q, hNorm - 1 / 3) * 255),
+  ];
+}
+
+function parseColorToRgb(color: string): [number, number, number] | null {
+  if (!color || typeof color !== 'string') return null;
+  const normalized = color.trim().toLowerCase();
+
+  if (NAMED_RGB_COLORS[normalized]) {
+    return NAMED_RGB_COLORS[normalized];
+  }
+
+  // Hex: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
+  if (normalized.startsWith('#')) {
+    const hex = normalized.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      return Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b) ? null : [r, g, b];
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b) ? null : [r, g, b];
+    }
+    return null;
+  }
+
+  // rgb(r, g, b) / rgba(r, g, b, a) / rgb(r g b / a)
+  if (normalized.startsWith('rgb(') || normalized.startsWith('rgba(')) {
+    const inner = normalized.slice(normalized.indexOf('(') + 1, normalized.lastIndexOf(')'));
+    const parts = inner.split(/[\s,/]+/).filter(Boolean);
+    if (parts.length >= 3) {
+      const r = Number(parts[0]);
+      const g = Number(parts[1]);
+      const b = Number(parts[2]);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return [
+          Math.max(0, Math.min(255, Math.round(r))),
+          Math.max(0, Math.min(255, Math.round(g))),
+          Math.max(0, Math.min(255, Math.round(b))),
+        ];
+      }
+    }
+    return null;
+  }
+
+  // hsl(h, s%, l%) / hsla(h, s%, l%, a) / hsl(h s% l%)
+  if (normalized.startsWith('hsl(') || normalized.startsWith('hsla(')) {
+    const inner = normalized.slice(normalized.indexOf('(') + 1, normalized.lastIndexOf(')'));
+    const parts = inner.split(/[\s,/]+/).filter(Boolean);
+    if (parts.length >= 3 && parts[1].endsWith('%') && parts[2].endsWith('%')) {
+      const h = Number(parts[0]);
+      const s = Number(parts[1].slice(0, -1));
+      const l = Number(parts[2].slice(0, -1));
+      if (!Number.isNaN(h) && !Number.isNaN(s) && !Number.isNaN(l)) {
+        return hslToRgb(h, s, l);
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
 /**
- * Calculates contrast ratio between two colors
+ * Calculates WCAG 2.1 contrast ratio between two CSS colors (1 to 21)
  * @see https://www.w3.org/WAI/GL/wiki/Contrast_ratio
  */
 export function getContrastRatio(color1: string, color2: string): number {
-  // This is a simplified version - full implementation would parse CSS colors
-  // For production, consider using a library like 'wcag-contrast'
-  return 1;
+  const rgb1 = parseColorToRgb(color1);
+  const rgb2 = parseColorToRgb(color2);
+  if (!rgb1 || !rgb2) {
+    return 1;
+  }
+
+  const l1 = getLuminance(rgb1[0], rgb1[1], rgb1[2]);
+  const l2 = getLuminance(rgb2[0], rgb2[1], rgb2[2]);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+
+  return Number(((lighter + 0.05) / (darker + 0.05)).toFixed(2));
 }
 
 /**

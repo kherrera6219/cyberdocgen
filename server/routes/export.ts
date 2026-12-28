@@ -1,60 +1,96 @@
 import { Router, Response, NextFunction } from 'express';
-import { logger } from '../utils/logger';
+import crypto from 'crypto';
 import { storage } from '../storage';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import {
   exportDocumentRequestSchema,
   saveDocumentRequestSchema,
-  generateDocumentRequestSchema
+  generateDocumentRequestSchema,
 } from '../validation/requestSchemas';
-import { 
+import {
   secureHandler,
   validateInput,
   AppError,
-  NotFoundError
+  NotFoundError,
+  getClientIp,
 } from '../utils/errorHandling';
-import { 
-  type MultiTenantRequest, 
+import {
+  type MultiTenantRequest,
   requireOrganization,
-  getCompanyProfileWithOrgCheck 
+  getCompanyProfileWithOrgCheck,
 } from '../middleware/multiTenant';
 import { promptTemplateRegistry } from '../services/promptTemplateRegistry';
 import { aiUsageAccountingService } from '../services/aiUsageAccountingService';
 import { aiOutputClassificationService } from '../services/aiOutputClassificationService';
 import { aiMetadataAuditService } from '../services/aiMetadataAuditService';
 import { modelRoutingPolicyService } from '../services/modelRoutingPolicyService';
+import { aiGuardrailsService } from '../services/aiGuardrailsService';
 
 function getContentType(format: string): string {
   const contentTypes: Record<string, string> = {
-    'pdf': 'application/pdf',
-    'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'txt': 'text/plain',
-    'html': 'text/html',
-    'json': 'application/json',
-    'md': 'text/markdown'
+    pdf: 'application/pdf',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    txt: 'text/plain; charset=utf-8',
+    html: 'text/html; charset=utf-8',
+    json: 'application/json; charset=utf-8',
+    md: 'text/markdown; charset=utf-8',
   };
   return contentTypes[format.toLowerCase()] || 'application/octet-stream';
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeExportFilename(rawName: string, fallbackExt: string): string {
+  const base = rawName.split('/').pop()?.split('\\').pop() || `document.${fallbackExt}`;
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  return cleaned.slice(0, 180) || `document.${fallbackExt}`;
+}
+
 export function registerExportRoutes(router: Router) {
   /**
-   * Export document (public - users can export any content they provide)
+   * Export document (SEC-H09: requires authentication, HTML-escapes filename & content, sanitizes Content-Disposition)
    */
-  router.post('/export-document', validateInput(exportDocumentRequestSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { content, format, filename } = req.body;
+  router.post(
+    '/export-document',
+    isAuthenticated,
+    validateInput(exportDocumentRequestSchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const { content, format, filename } = req.body;
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const exportFilename = filename || `document-${timestamp}.${format}`;
-    
-    res.setHeader('Content-Type', getContentType(format));
-    res.setHeader('Content-Disposition', `attachment; filename="${exportFilename}"`);
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const rawFilename = filename || `document-${timestamp}.${format}`;
+      const exportFilename = sanitizeExportFilename(rawFilename, format);
 
-    if (format.toLowerCase() === 'html') {
-      const htmlContent = `
-<!DOCTYPE html>
-<html>
+      res.setHeader('Content-Type', getContentType(format));
+      res.setHeader('Content-Disposition', `attachment; filename="${exportFilename}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      if (format.toLowerCase() === 'html') {
+        const safeTitle = escapeHtml(filename || 'Compliance Document');
+        const safeRenderedBody = escapeHtml(content)
+          .split(/\r?\n/)
+          .map((line) => {
+            const headingMatch = line.match(/^#{1,6}\s+(.+)$/);
+            if (headingMatch) {
+              return `<h3>${headingMatch[1]}</h3>`;
+            }
+            return line;
+          })
+          .join('<br>\n');
+
+        const htmlContent = `<!DOCTYPE html>
+<html lang="en">
 <head>
-    <title>${filename || 'Compliance Document'}</title>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+    <title>${safeTitle}</title>
     <style>
         body { font-family: Arial, sans-serif; line-height: 1.6; margin: 40px; }
         h1, h2, h3 { color: #333; }
@@ -65,133 +101,145 @@ export function registerExportRoutes(router: Router) {
 </head>
 <body>
     <div class="header">
-        <h1>${filename || 'Compliance Document'}</h1>
-        <p>Generated on ${new Date().toLocaleDateString()}</p>
+        <h1>${safeTitle}</h1>
+        <p>Generated on ${escapeHtml(new Date().toLocaleDateString())}</p>
     </div>
     <div class="content">
-        ${content.replace(/\n/g, '<br>').replace(/#{1,6}\s(.+)/g, '<h3>$1</h3>')}
+        ${safeRenderedBody}
     </div>
     <div class="footer">
-        <p>Generated by ComplianceAI Platform</p>
+        <p>Generated by CyberDocGen Platform</p>
     </div>
 </body>
 </html>`;
-      res.send(htmlContent);
-    } else {
-      res.send(content);
-    }
-  }));
+        res.send(htmlContent);
+      } else {
+        res.send(content);
+      }
+    })
+  );
 
   /**
    * Save document to storage
    */
-  router.post('/save-document', isAuthenticated, requireOrganization, validateInput(saveDocumentRequestSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { title, content, framework, category, companyProfileId, createdBy } = req.body;
-    const organizationId = req.organizationId!;
-    const userId = getRequiredUserId(req);
+  router.post(
+    '/save-document',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(saveDocumentRequestSchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const { title, content, framework, category, companyProfileId } = req.body;
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
 
-    let finalCompanyProfileId = companyProfileId;
-    
-    if (!finalCompanyProfileId) {
-      // Create a default profile if none provided, but scoped to the user's organization
-      const systemProfile = await storage.createCompanyProfile({
+      let finalCompanyProfileId = companyProfileId;
+
+      if (!finalCompanyProfileId) {
+        const systemProfile = await storage.createCompanyProfile({
+          organizationId,
+          companyName: 'Company Profile',
+          industry: 'General',
+          companySize: 'Small',
+          headquarters: 'N/A',
+          dataClassification: 'internal',
+          businessApplications: 'Auto-generated profile for standalone documents',
+          createdBy: userId,
+        });
+        finalCompanyProfileId = systemProfile.id;
+      } else {
+        const { authorized } = await getCompanyProfileWithOrgCheck(finalCompanyProfileId, organizationId);
+        if (!authorized) {
+          throw new NotFoundError('Company profile not found');
+        }
+      }
+
+      const documentData = {
+        title,
+        content,
+        framework,
+        category: category || 'general',
+        status: 'draft' as const,
+        companyProfileId: finalCompanyProfileId,
+        createdBy: userId,
         organizationId,
-        companyName: 'Company Profile',
-        industry: 'General',
-        companySize: 'Small',
-        headquarters: 'N/A',
-        dataClassification: 'internal',
-        businessApplications: 'Auto-generated profile for standalone documents',
-        createdBy: userId
-      });
-      finalCompanyProfileId = systemProfile.id;
-    } else {
-      // Validate that the provided company profile belongs to the organization
-      const { authorized } = await getCompanyProfileWithOrgCheck(finalCompanyProfileId, organizationId);
-      if (!authorized) {
-        throw new NotFoundError("Company profile not found");
-      }
-    }
+      };
 
-    const documentData = {
-      title,
-      content,
-      framework,
-      category: category || 'general',
-      status: 'draft' as const,
-      companyProfileId: finalCompanyProfileId,
-      createdBy: userId,
-      organizationId // Ensure document is linked to org
-    };
-
-    const savedDocument = await storage.createDocument(documentData);
-    
-    res.json({
-      success: true,
-      data: savedDocument
-    });
-  }, { audit: { action: 'create', entityType: 'document' } }));
-
-  /**
-   * Generate document using AI
-   */
-  router.post('/generate-document', isAuthenticated, requireOrganization, validateInput(generateDocumentRequestSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { framework, companyProfile, documentType, templateId, variables } = req.body;
-    const userId = getRequiredUserId(req);
-    const organizationId = req.organizationId!;
-    
-    const { DocumentTemplateService } = await import('../services/documentTemplates');
-    
-    if (templateId && variables) {
-      const result = DocumentTemplateService.generateDocument(templateId, variables);
-      
-      if (!result.success) {
-        throw new AppError('Template validation failed', 400, 'TEMPLATE_ERROR', result.errors);
-      }
-
-      DocumentTemplateService.logTemplateUsage(templateId, framework);
+      const savedDocument = await storage.createDocument(documentData);
 
       res.json({
         success: true,
-        data: {
-          framework,
-          documentType,
-          content: result.content,
-          templateBased: true,
-          templateId
+        data: savedDocument,
+      });
+    }, { audit: { action: 'create', entityType: 'document' } })
+  );
+
+  /**
+   * Generate document using AI (CMP-C01: enforces pre- and post-generation AI guardrails)
+   */
+  router.post(
+    '/generate-document',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(generateDocumentRequestSchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const { framework, companyProfile, documentType, templateId, variables } = req.body;
+      const userId = getRequiredUserId(req);
+      const organizationId = req.organizationId!;
+      const requestId = req.requestId || crypto.randomUUID();
+      const ipAddress = getClientIp(req);
+
+      const { DocumentTemplateService } = await import('../services/documentTemplates');
+
+      if (templateId && variables) {
+        const result = DocumentTemplateService.generateDocument(templateId, variables);
+
+        if (!result.success) {
+          throw new AppError('Template validation failed', 400, 'TEMPLATE_ERROR', result.errors);
         }
+
+        DocumentTemplateService.logTemplateUsage(templateId, framework);
+
+        res.json({
+          success: true,
+          data: {
+            framework,
+            documentType,
+            content: result.content,
+            templateBased: true,
+            templateId,
+          },
+        });
+        return;
+      }
+
+      const { getOpenAIClient } = await import('../services/aiClients');
+      const openai = getOpenAIClient();
+      const routingDecision = modelRoutingPolicyService.route({
+        requestedModel: 'auto',
+        operation: 'export_generation',
+        framework,
+        templateCategory: documentType,
       });
-      return;
-    }
-    
-    const { getOpenAIClient } = await import('../services/aiClients');
-    const openai = getOpenAIClient();
-    const routingDecision = modelRoutingPolicyService.route({
-      requestedModel: 'auto',
-      operation: 'export_generation',
-      framework,
-      templateCategory: documentType,
-    });
-    const selectedModel = routingDecision.selectedModel;
-    const promptTemplate = promptTemplateRegistry.renderTemplate('export_generation', {
-      framework,
-      documentType,
-    });
-    const budgetCheck = await aiUsageAccountingService.checkBudget({
-      userId,
-      organizationId,
-      actionType: 'export_generation',
-      model: selectedModel,
-      prompt: promptTemplate.prompt,
-      expectedResponseTokens: 3000,
-    });
-    if (!budgetCheck.allowed) {
-      throw new AppError('AI usage budget exceeded for this organization', 429, 'AI_BUDGET_EXCEEDED', {
-        reason: budgetCheck.reason,
+      const selectedModel = routingDecision.selectedModel;
+      const promptTemplate = promptTemplateRegistry.renderTemplate('export_generation', {
+        framework,
+        documentType,
       });
-    }
-    
-    const systemPrompt = `You are a cybersecurity compliance expert. Generate a comprehensive ${documentType} document for ${framework} compliance framework for the company: ${companyProfile.name} (Industry: ${companyProfile.industry}, Size: ${companyProfile.size}).
+      const budgetCheck = await aiUsageAccountingService.checkBudget({
+        userId,
+        organizationId,
+        actionType: 'export_generation',
+        model: selectedModel,
+        prompt: promptTemplate.prompt,
+        expectedResponseTokens: 3000,
+      });
+      if (!budgetCheck.allowed) {
+        throw new AppError('AI usage budget exceeded for this organization', 429, 'AI_BUDGET_EXCEEDED', {
+          reason: budgetCheck.reason,
+        });
+      }
+
+      const systemPrompt = `You are a cybersecurity compliance expert. Generate a comprehensive ${documentType} document for ${framework} compliance framework for the company: ${companyProfile.name} (Industry: ${companyProfile.industry}, Size: ${companyProfile.size}).
 
 Create a professional, enterprise-ready document that meets the latest 2025 compliance standards. Include:
 1. Executive Summary
@@ -206,56 +254,105 @@ Create a professional, enterprise-ready document that meets the latest 2025 comp
 10. Related Documents
 
 Format with clear headings, numbered sections, and actionable guidance.`;
-    
-    const response = await openai.chat.completions.create({
-      model: "gpt-5.4",
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: `Generate a detailed ${documentType} document for ${framework} compliance.` }
-      ],
-      max_completion_tokens: 3000,
-    });
-    const generatedContent = response.choices[0].message.content || "";
-    const outputClassification = aiOutputClassificationService.classify(generatedContent);
-    const governanceUsage = await aiUsageAccountingService.recordUsage({
-      userId,
-      organizationId,
-      actionType: 'export_generation',
-      model: selectedModel,
-      prompt: `${systemPrompt}\n\nGenerate a detailed ${documentType} document for ${framework} compliance.`,
-      response: generatedContent,
-      purposeDescription: `Generate export-ready ${documentType} for ${framework}`,
-      dataUsed: ['company_profile', 'framework'],
-      aiContribution: 'full',
-      humanOversight: true,
-    });
-    await aiMetadataAuditService.record({
-      actionType: 'export_generation',
-      model: selectedModel,
-      userId,
-      organizationId,
-      requestId: (req as any).requestId,
-      promptTemplateKey: promptTemplate.key,
-      promptTemplateVersion: promptTemplate.version,
-      outputClassification,
-      usage: governanceUsage,
-      metadata: {
-        framework,
-        documentType,
-      },
-    });
+      const userPrompt = `Generate a detailed ${documentType} document for ${framework} compliance.`;
+      const combinedPrompt = `${systemPrompt}\n\n${userPrompt}`;
 
-    res.json({
-      success: true,
-      data: {
-        framework,
-        documentType,
-        content: generatedContent,
-        templateBased: false,
-        model: selectedModel,
-        usage: response.usage,
-        governanceUsage,
+      // CMP-C01: Pre-generation AI guardrails (prompt shield + PII/PHI redaction)
+      const preGuardrail = await aiGuardrailsService.checkGuardrails(combinedPrompt, null, {
+        userId,
+        organizationId,
+        requestId,
+        modelProvider: 'openai',
+        modelName: selectedModel,
+        ipAddress,
+      });
+      if (!preGuardrail.allowed) {
+        throw new AppError(
+          'Document generation request blocked by AI safety guardrails',
+          422,
+          'AI_GUARDRAIL_BLOCKED',
+          { severity: preGuardrail.severity, categories: preGuardrail.contentCategories }
+        );
       }
-    });
-  }, { audit: { action: 'create', entityType: 'generatedDocument' } }));
+
+      const safeUserPrompt = preGuardrail.sanitizedPrompt
+        ? `Generate a detailed ${documentType} document for ${framework} compliance.`
+        : userPrompt;
+
+      const response = await openai.chat.completions.create({
+        model: 'gpt-5.4',
+        messages: [
+          { role: 'system', content: preGuardrail.sanitizedPrompt ? preGuardrail.sanitizedPrompt.slice(0, systemPrompt.length + 256) : systemPrompt },
+          { role: 'user', content: safeUserPrompt },
+        ],
+        max_completion_tokens: 3000,
+      });
+      const rawGeneratedContent = response.choices[0].message.content || '';
+
+      // CMP-C01: Post-generation AI guardrails check
+      const postGuardrail = await aiGuardrailsService.checkGuardrails(
+        combinedPrompt,
+        rawGeneratedContent,
+        {
+          userId,
+          organizationId,
+          requestId,
+          modelProvider: 'openai',
+          modelName: selectedModel,
+          ipAddress,
+        }
+      );
+      if (!postGuardrail.allowed) {
+        throw new AppError(
+          'Generated document output blocked by AI safety guardrails',
+          422,
+          'AI_OUTPUT_BLOCKED',
+          { severity: postGuardrail.severity, categories: postGuardrail.contentCategories }
+        );
+      }
+
+      const generatedContent = postGuardrail.sanitizedResponse ?? rawGeneratedContent;
+      const outputClassification = aiOutputClassificationService.classify(generatedContent);
+      const governanceUsage = await aiUsageAccountingService.recordUsage({
+        userId,
+        organizationId,
+        actionType: 'export_generation',
+        model: selectedModel,
+        prompt: combinedPrompt,
+        response: generatedContent,
+        purposeDescription: `Generate export-ready ${documentType} for ${framework}`,
+        dataUsed: ['company_profile', 'framework'],
+        aiContribution: 'full',
+        humanOversight: true,
+      });
+      await aiMetadataAuditService.record({
+        actionType: 'export_generation',
+        model: selectedModel,
+        userId,
+        organizationId,
+        requestId,
+        promptTemplateKey: promptTemplate.key,
+        promptTemplateVersion: promptTemplate.version,
+        outputClassification,
+        usage: governanceUsage,
+        metadata: {
+          framework,
+          documentType,
+        },
+      });
+
+      res.json({
+        success: true,
+        data: {
+          framework,
+          documentType,
+          content: generatedContent,
+          templateBased: false,
+          model: selectedModel,
+          usage: response.usage,
+          governanceUsage,
+        },
+      });
+    }, { audit: { action: 'create', entityType: 'generatedDocument' } })
+  );
 }

@@ -3,6 +3,7 @@
  * Manages compliance deadlines, reminders, and overdue tracking
  */
 
+import { LRUCache } from "lru-cache";
 import { db } from "../db";
 import { logger } from "../utils/logger";
 import { storage } from "../storage";
@@ -66,15 +67,33 @@ export interface DeadlineUpdateRequest {
   assigneeId?: string;
 }
 
+const MAX_DEADLINES_CACHE = 500;
+const DEADLINES_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
 export class ComplianceDeadlineService {
-  private deadlines: Map<string, ComplianceDeadline> = new Map();
+  readonly storageMode = "memory-only-lru" as const;
+  private deadlines = new LRUCache<string, ComplianceDeadline>({
+    max: MAX_DEADLINES_CACHE,
+    ttl: DEADLINES_TTL_MS,
+  });
   private deadlineCounter = 0;
+  private memoryWarningLogged = false;
+
+  private warnMemoryFallbackOnce(): void {
+    if (!this.memoryWarningLogged) {
+      this.memoryWarningLogged = true;
+      logger.warn?.(
+        "[ComplianceDeadlineService] Operating in bounded in-memory LRU fallback mode (max 500 entries, 30d TTL); deadlines are not persisted across restarts."
+      );
+    }
+  }
 
   /**
    * Create a new compliance deadline
    */
   async createDeadline(request: DeadlineCreateRequest): Promise<ComplianceDeadline> {
     try {
+      this.warnMemoryFallbackOnce();
       const id = `deadline-${++this.deadlineCounter}-${Date.now()}`;
       const now = new Date();
 
@@ -336,7 +355,7 @@ export class ComplianceDeadlineService {
     const now = new Date();
     let updatedCount = 0;
 
-    for (const [id, deadline] of this.deadlines) {
+    for (const [id, deadline] of this.deadlines.entries()) {
       if (
         deadline.status !== "completed" &&
         deadline.status !== "overdue" &&
@@ -369,7 +388,7 @@ export class ComplianceDeadlineService {
     const now = new Date();
     const sentReminders: string[] = [];
 
-    for (const [id, deadline] of this.deadlines) {
+    for (const [id, deadline] of this.deadlines.entries()) {
       if (deadline.status === "completed") continue;
 
       for (const reminder of deadline.reminders) {

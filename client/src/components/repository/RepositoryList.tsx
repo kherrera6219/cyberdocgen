@@ -8,6 +8,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { formatRelativeTime } from '@/i18n';
 
 const getStatusIcon = (status: string) => {
   switch (status) {
@@ -45,11 +46,7 @@ const formatSize = (bytes: number) => {
 };
 
 const formatDate = (dateString: string) => {
-  const date = new Date(dateString);
-  return new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(
-    Math.round((date.getTime() - Date.now()) / (1000 * 60 * 60 * 24)),
-    'day'
-  );
+  return formatRelativeTime(dateString);
 };
 
 export interface RepositorySnapshot {

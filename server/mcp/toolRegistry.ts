@@ -1,12 +1,16 @@
-
+import { LRUCache } from 'lru-cache';
 import { Tool, ToolType, ToolResult, ToolContext } from './types';
 import { logger } from '../utils/logger';
 import { auditService, RiskLevel } from '../services/auditService';
-import { circuitBreakers } from '../utils/circuitBreaker';
+import { getOrCreateBreaker } from '../utils/circuitBreaker';
 
 class ToolRegistry {
   private tools: Map<string, Tool> = new Map();
-  private rateLimitTracking: Map<string, { count: number; resetTime: number }> = new Map();
+  // Bounded LRU cache prevents unbounded memory growth (CRM-07)
+  private rateLimitTracking = new LRUCache<string, { count: number; resetTime: number }>({
+    max: 5_000,
+    ttl: 60 * 60 * 1000,
+  });
 
   /**
    * Register a new tool
@@ -104,7 +108,7 @@ class ToolRegistry {
     }
 
     try {
-      // Execute with audit logging
+      // Execute with audit logging (record parameter keys only, never raw parameter values)
       await auditService.logEvent({
         action: 'execute_mcp_tool',
         userId: context.userId,
@@ -112,16 +116,14 @@ class ToolRegistry {
         resourceType: 'mcp_tool',
         resourceId: name,
         ipAddress: 'internal',
-        details: { parameters: params }
+        details: { parameterKeys: params && typeof params === 'object' ? Object.keys(params) : [] }
       });
 
       let result: ToolResult;
 
-      // Use circuit breaker for external tools
+      // Use isolated per-tool circuit breaker for external tools — NEVER fall back to circuitBreakers.openai (ARCH-03, EHR-04)
       if (tool.type === ToolType.EXTERNAL) {
-        // Find matching breaker or use a generic one
-        const breakerMap = new Map<string, typeof circuitBreakers.openai>(Object.entries(circuitBreakers));
-        const breaker = breakerMap.get(name) || circuitBreakers.openai; // Fallback to settings
+        const breaker = getOrCreateBreaker(`mcp:${name}`);
         result = await breaker.execute(() => tool.handler(params, context));
       } else {
         result = await tool.handler(params, context);
@@ -180,10 +182,14 @@ class ToolRegistry {
     const tracking = this.rateLimitTracking.get(key);
 
     if (!tracking || now > tracking.resetTime) {
-      this.rateLimitTracking.set(key, {
-        count: 1,
-        resetTime: now + rateLimit.windowMs
-      });
+      this.rateLimitTracking.set(
+        key,
+        {
+          count: 1,
+          resetTime: now + rateLimit.windowMs,
+        },
+        { ttl: Math.max(rateLimit.windowMs, 1000) }
+      );
       return true;
     }
 
@@ -192,6 +198,9 @@ class ToolRegistry {
     }
 
     tracking.count++;
+    this.rateLimitTracking.set(key, tracking, {
+      ttl: Math.max(tracking.resetTime - now, 1000),
+    });
     return true;
   }
 

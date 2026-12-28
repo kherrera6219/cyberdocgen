@@ -9,10 +9,65 @@ export interface AdobeSignRequest {
   message?: string;
 }
 
+const ADOBE_HTTP_TIMEOUT_MS = 15_000;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+const MAX_RETRY_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableAxiosError(error: any): boolean {
+  const status = error?.response?.status;
+  if (typeof status === 'number') {
+    return RETRYABLE_HTTP_STATUSES.has(status);
+  }
+  // Network/timeout errors have no HTTP response
+  return true;
+}
+
+function getRetryDelayMs(attempt: number): number {
+  const baseMs = process.env.NODE_ENV === 'test' ? 10 : 250;
+  const exponential = Math.min(5_000, baseMs * Math.pow(2, attempt));
+  const jitter = 0.5 + Math.random() * 0.5;
+  return Math.round(exponential * jitter);
+}
+
+async function executeWithRetry<T>(
+  operationName: string,
+  fn: () => Promise<T>,
+  maxRetries: number = MAX_RETRY_ATTEMPTS
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      lastError = error;
+      if (!isRetryableAxiosError(error) || attempt === maxRetries) {
+        throw error;
+      }
+
+      const delayMs = getRetryDelayMs(attempt);
+      logger.warn?.(`Adobe API ${operationName} failed transiently; retrying`, {
+        attempt: attempt + 1,
+        delayMs,
+        status: error?.response?.status,
+        error: error?.message,
+      });
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
+
 export class AdobeIntegrationService {
   private readonly baseUrl = 'https://api.adobe.io';
   private accessToken?: string;
   private tokenExpiresAt?: Date;
+  private tokenRefreshPromise: Promise<string> | null = null;
 
   private ensureEnabled(): void {
     if (process.env.ADOBE_INTEGRATION_ENABLED !== 'true') {
@@ -22,7 +77,7 @@ export class AdobeIntegrationService {
 
   /**
    * Get technical account token (Server-to-Server OAuth v3)
-   * This retrieves an access token corresponding to the Adobe IO project.
+   * Coalesces concurrent refresh calls onto a single in-flight promise.
    */
   private async getAccessToken(): Promise<string> {
     this.ensureEnabled();
@@ -31,25 +86,44 @@ export class AdobeIntegrationService {
       return this.accessToken;
     }
 
+    if (this.tokenRefreshPromise) {
+      return this.tokenRefreshPromise;
+    }
+
+    this.tokenRefreshPromise = this.fetchAccessToken().finally(() => {
+      this.tokenRefreshPromise = null;
+    });
+
+    return this.tokenRefreshPromise;
+  }
+
+  private async fetchAccessToken(): Promise<string> {
     try {
       const clientId = process.env.ADOBE_CLIENT_ID;
       const clientSecret = process.env.ADOBE_CLIENT_SECRET;
-      
+
       if (!clientId || !clientSecret) {
         throw new AppError('Adobe client ID and secret must be configured in environment', 503);
       }
 
       logger.info('Exchanging Adobe Server-to-Server OAuth credentials for token...');
-      const response = await axios.post('https://ims-na1.adobelogin.com/ims/token/v3', new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: clientId,
-        client_secret: clientSecret,
-        scope: 'openid,AdobeID,documentcloud_read,documentcloud_write'
-      }).toString(), {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        }
-      });
+      const response = await executeWithRetry('token_exchange', () =>
+        axios.post(
+          'https://ims-na1.adobelogin.com/ims/token/v3',
+          new URLSearchParams({
+            grant_type: 'client_credentials',
+            client_id: clientId,
+            client_secret: clientSecret,
+            scope: 'openid,AdobeID,documentcloud_read,documentcloud_write'
+          }).toString(),
+          {
+            timeout: ADOBE_HTTP_TIMEOUT_MS,
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded'
+            }
+          }
+        )
+      );
 
       this.accessToken = response.data.access_token;
       // Subtract 60 seconds from expiry for buffer
@@ -70,30 +144,35 @@ export class AdobeIntegrationService {
   async requestSignature(request: AdobeSignRequest): Promise<string> {
     try {
       const token = await this.getAccessToken();
-      
-      // Mock call to Adobe Sign API
-      logger.info('Adobe Sign request initiated', { 
-        documentId: request.documentId, 
-        recipient: request.recipientEmail 
+
+      logger.info('Adobe Sign request initiated', {
+        documentId: request.documentId,
+        recipient: request.recipientEmail
       });
 
-      // API call using the retrieved auth token
-      const response = await axios.post(`${this.baseUrl}/api/rest/v6/agreements`, {
-        fileInfos: [{ documentId: request.documentId }],
-        name: `Signature Request: ${request.documentId}`,
-        participantSetsInfo: [{
-          memberInfos: [{ email: request.recipientEmail }],
-          order: 1,
-          role: 'SIGNER'
-        }],
-        signatureType: 'ESIGN',
-        state: 'IN_PROCESS'
-      }, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        }
-      });
+      const response = await executeWithRetry('request_signature', () =>
+        axios.post(
+          `${this.baseUrl}/api/rest/v6/agreements`,
+          {
+            fileInfos: [{ documentId: request.documentId }],
+            name: `Signature Request: ${request.documentId}`,
+            participantSetsInfo: [{
+              memberInfos: [{ email: request.recipientEmail }],
+              order: 1,
+              role: 'SIGNER'
+            }],
+            signatureType: 'ESIGN',
+            state: 'IN_PROCESS'
+          },
+          {
+            timeout: ADOBE_HTTP_TIMEOUT_MS,
+            headers: {
+              'Authorization': `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            }
+          }
+        )
+      );
 
       return response.data.id;
     } catch (error: any) {
@@ -110,10 +189,9 @@ export class AdobeIntegrationService {
    */
   async exportToHighFidelityPDF(documentContent: string, title: string): Promise<Buffer> {
     try {
-      // In a real app, we'd send content to Adobe PDF Services
       logger.info('Adobe PDF Export initiated', { title });
-      
-      const token = await this.getAccessToken();
+
+      await this.getAccessToken();
       // Placeholder for generating a real PDF via Adobe Document Services
       // For now, return a mock PDF buffer that proves authentication succeeded
       return Buffer.from(`%PDF-1.4\n%Adobe Generated PDF Mock for ${title}\n`);

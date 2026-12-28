@@ -9,8 +9,13 @@ declare module "express-session" {
     tempUserName?: string;
     tempUserEmail?: string;
     mfaVerified?: boolean;
-    mfaVerifiedAt?: string;
+    mfaVerifiedAt?: string | Date;
     mfaEnabled?: boolean;
+    pendingSmsMfa?: {
+      phoneNumber: string;
+      verificationCode: string;
+      expiresAt: string | Date;
+    };
     csrfToken?: string;
     csrfUserId?: string;
     csrfCreatedAt?: number;

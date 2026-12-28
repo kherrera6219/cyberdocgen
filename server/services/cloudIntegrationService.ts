@@ -12,6 +12,59 @@ class CustomAuthProvider implements AuthenticationProvider {
   }
 }
 import { eq, and } from 'drizzle-orm';
+
+const CLOUD_HTTP_TIMEOUT_MS = 15_000;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+const MAX_RETRY_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableAxiosError(error: any): boolean {
+  const status = error?.response?.status;
+  if (typeof status === 'number') {
+    return RETRYABLE_HTTP_STATUSES.has(status);
+  }
+  return true;
+}
+
+function getRetryDelayMs(attempt: number): number {
+  const baseMs = process.env.NODE_ENV === 'test' ? 10 : 250;
+  const exponential = Math.min(5_000, baseMs * Math.pow(2, attempt));
+  const jitter = 0.5 + Math.random() * 0.5;
+  return Math.round(exponential * jitter);
+}
+
+async function axiosWithRetry<T>(
+  operationName: string,
+  fn: () => Promise<T>,
+  maxRetries: number = MAX_RETRY_ATTEMPTS
+): Promise<T> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      lastError = error;
+      if (!isRetryableAxiosError(error) || attempt === maxRetries) {
+        throw error;
+      }
+
+      const delayMs = getRetryDelayMs(attempt);
+      logger.warn?.(`Cloud integration HTTP call (${operationName}) failed transiently; retrying`, {
+        attempt: attempt + 1,
+        delayMs,
+        status: error?.response?.status,
+        error: error?.message,
+      });
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
 import { db } from '../db';
 import { cloudIntegrations, cloudFiles, oauthProviders } from '@shared/schema';
 import { encryptionService, DataClassification } from './encryption';
@@ -124,7 +177,8 @@ export class CloudIntegrationService {
 
     // Get user profile using the client directly
     const userInfoResponse = await oauth2Client.request({
-      url: 'https://www.googleapis.com/oauth2/v2/userinfo'
+      url: 'https://www.googleapis.com/oauth2/v2/userinfo',
+      timeout: CLOUD_HTTP_TIMEOUT_MS,
     });
     const userInfo = userInfoResponse.data as any;
 
@@ -173,25 +227,33 @@ export class CloudIntegrationService {
       throw new ServiceUnavailableError('Microsoft OAuth credentials not configured');
     }
 
-    // Exchange code for token
-    const tokenResponse = await axios.post(
-      `https://login.microsoftonline.com/common/oauth2/v2.0/token`,
-      new URLSearchParams({
-        client_id: credentials.clientId,
-        client_secret: credentials.clientSecret,
-        code,
-        redirect_uri: redirectUri,
-        grant_type: 'authorization_code',
-      }).toString(),
-      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
+    // Exchange code for token with explicit timeout and jittered exponential backoff
+    const tokenResponse = await axiosWithRetry('microsoft_oauth_token', () =>
+      axios.post(
+        `https://login.microsoftonline.com/common/oauth2/v2.0/token`,
+        new URLSearchParams({
+          client_id: credentials.clientId,
+          client_secret: credentials.clientSecret,
+          code,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        }).toString(),
+        {
+          timeout: CLOUD_HTTP_TIMEOUT_MS,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        }
+      )
     );
 
     const tokens = tokenResponse.data;
 
-    // Get user profile from Graph
-    const graphResponse = await axios.get('https://graph.microsoft.com/v1.0/me', {
-      headers: { Authorization: `Bearer ${tokens.access_token}` },
-    });
+    // Get user profile from Graph with explicit timeout and retry
+    const graphResponse = await axiosWithRetry('microsoft_graph_me', () =>
+      axios.get('https://graph.microsoft.com/v1.0/me', {
+        timeout: CLOUD_HTTP_TIMEOUT_MS,
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      })
+    );
 
     const userInfo = graphResponse.data;
 

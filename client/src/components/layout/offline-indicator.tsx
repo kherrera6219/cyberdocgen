@@ -10,15 +10,16 @@ export function OfflineIndicator({ className }: OfflineIndicatorProps) {
     <div
       role="status"
       aria-live="polite"
+      aria-atomic="true"
       className={cn(
-        "flex items-center gap-2 rounded-md border border-warning bg-warning/10 px-3 py-2 text-sm text-foreground shadow-sm",
-        className,
+        "flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-foreground shadow-sm",
+        className
       )}
     >
-      <WifiOff className="h-4 w-4" aria-hidden="true" />
-      <span className="font-medium">You are offline.</span>
+      <WifiOff className="h-4 w-4 text-destructive" aria-hidden="true" />
+      <span className="font-medium">You are currently offline.</span>
       <span className="text-muted-foreground">
-        Changes will sync automatically once your connection is back.
+        Some features may be unavailable until your connection is restored.
       </span>
     </div>
   );
