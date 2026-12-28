@@ -1,9 +1,29 @@
-import { Router } from 'express';
-import { isAuthenticated } from '../replitAuth';
-import { db } from '../db';
-import { documentApprovals } from '@shared/schema';
-import { eq, and, desc } from 'drizzle-orm';
-import { logger } from '../utils/logger';
+import { Router, Response, NextFunction } from 'express';
+import { z } from 'zod';
+import { isAuthenticated, getRequiredUserId } from '../replitAuth';
+import { storage } from '../storage';
+import { auditService, AuditAction, RiskLevel } from '../services/auditService';
+import {
+  requireOrganization,
+  requireOrganizationRole,
+  type MultiTenantRequest,
+} from '../middleware/multiTenant';
+import {
+  secureHandler,
+  validateInput,
+  validateQuery,
+  NotFoundError,
+  ValidationError,
+  getClientIp,
+} from '../utils/errorHandling';
+import { paginationQuerySchema, type PaginationQueryInput } from '../validation/requestSchemas';
+
+const approveControlSchema = z
+  .object({
+    approved: z.boolean(),
+    comments: z.string().max(5000).optional().nullable(),
+  })
+  .strict();
 
 export function registerControlsRoutes(app: Router) {
   const router = Router();
@@ -13,47 +33,51 @@ export function registerControlsRoutes(app: Router) {
    * /api/controls/approvals:
    *   get:
    *     tags: [Controls]
-   *     summary: List pending control approvals
+   *     summary: List pending control approvals for current organization
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     responses:
    *       200:
    *         description: List of pending approvals
    *       401:
    *         description: Unauthorized
    */
-  router.get('/approvals', isAuthenticated, async (req, res) => {
-    try {
-      const user = (req as any).user;
+  router.get(
+    '/approvals',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(paginationQuerySchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
+      const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
+      const offset = (page - 1) * query.limit;
 
-      // Get all document approvals (controls are treated as documents)
-      // Filter for pending approvals or get all based on user role
-      const approvalsList = await db
-        .select()
-        .from(documentApprovals)
-        .where(eq(documentApprovals.status, 'pending'))
-        .orderBy(desc(documentApprovals.createdAt))
-        .limit(100);
+      const approvalsList = await storage.getDocumentApprovals('pending', organizationId, {
+        limit: query.limit,
+        page,
+      });
 
       res.json({
         success: true,
         approvals: approvalsList,
-        count: approvalsList.length
+        count: approvalsList.length,
+        pagination: {
+          limit: query.limit,
+          offset,
+        },
       });
-    } catch (error) {
-      logger.error('Failed to list control approvals', { error: error instanceof Error ? error.message : String(error) });
-      res.status(500).json({ message: 'Failed to retrieve control approvals' });
-    }
-  });
+    })
+  );
 
   /**
    * @openapi
    * /api/controls/{id}/approve:
    *   post:
    *     tags: [Controls]
-   *     summary: Approve a control
+   *     summary: Approve or reject a control approval in current organization
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     parameters:
    *       - in: path
    *         name: id
@@ -62,46 +86,82 @@ export function registerControlsRoutes(app: Router) {
    *           type: string
    *     responses:
    *       200:
-   *         description: Control approved
+   *         description: Control approval processed
    *       401:
    *         description: Unauthorized
+   *       403:
+   *         description: Insufficient organization role
+   *       404:
+   *         description: Approval not found
    */
-  router.post('/:id/approve', isAuthenticated, async (req, res) => {
-    try {
-      const { id } = req.params;
-      const user = (req as any).user;
-      const { comments, approved } = req.body;
+  router.post(
+    '/:id/approve',
+    isAuthenticated,
+    requireOrganization,
+    requireOrganizationRole('owner', 'admin', 'compliance_officer'),
+    validateInput(approveControlSchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
+      const approvalId = String(req.params.id || '').trim();
 
-      const approvalId = String(id || '').trim();
       if (!approvalId) {
-        return res.status(400).json({ message: 'Invalid approval ID' });
+        throw new ValidationError('Invalid approval ID');
       }
 
-      // Update the approval status
-      const [updatedApproval] = await db
-        .update(documentApprovals)
-        .set({
-          status: approved ? 'approved' : 'rejected',
+      const { comments, approved } = req.body as z.infer<typeof approveControlSchema>;
+
+      const existingApproval = await storage.getDocumentApproval(approvalId, organizationId);
+      if (!existingApproval) {
+        throw new NotFoundError('Approval not found');
+      }
+
+      const newStatus = approved ? 'approved' : 'rejected';
+      const updatedApproval = await storage.updateDocumentApproval(
+        approvalId,
+        {
+          status: newStatus,
           approvedAt: new Date(),
-          comments: comments || null
-        })
-        .where(eq(documentApprovals.id, approvalId))
-        .returning();
+          comments: comments ?? null,
+        },
+        organizationId
+      );
 
       if (!updatedApproval) {
-        return res.status(404).json({ message: 'Approval not found' });
+        throw new NotFoundError('Approval not found');
       }
+
+      await auditService.logAction({
+        action: approved ? AuditAction.APPROVE : AuditAction.REJECT,
+        resourceType: 'control_approval',
+        resourceId: approvalId,
+        userId,
+        organizationId,
+        ipAddress: getClientIp(req),
+        userAgent: req.get('User-Agent'),
+        sessionId: req.sessionID,
+        riskLevel: RiskLevel.MEDIUM,
+        oldValues: {
+          status: existingApproval.status,
+          comments: existingApproval.comments,
+        },
+        newValues: {
+          status: updatedApproval.status,
+          comments: updatedApproval.comments,
+        },
+        metadata: {
+          documentId: existingApproval.documentId,
+          approverRole: existingApproval.approverRole,
+        },
+      });
 
       res.json({
         success: true,
         approval: updatedApproval,
-        message: `Control ${approved ? 'approved' : 'rejected'} successfully`
+        message: `Control ${approved ? 'approved' : 'rejected'} successfully`,
       });
-    } catch (error) {
-      logger.error('Failed to approve control', { error: error instanceof Error ? error.message : String(error) });
-      res.status(500).json({ message: 'Failed to process control approval' });
-    }
-  });
+    })
+  );
 
   app.use('/api/controls', router);
 }

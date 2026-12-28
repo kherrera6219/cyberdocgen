@@ -27,7 +27,7 @@ import {
   TrendingUp,
   AlertCircle
 } from "lucide-react";
-import type { User as UserType } from "@shared/schema";
+import type { User as UserType } from "@shared/types/schema";
 import { logger } from '../utils/logger';
 
 export function Home() {

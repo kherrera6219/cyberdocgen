@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 import {
   aiToolsNavItems,
   complianceNavItems,
@@ -23,7 +23,6 @@ interface NavLinkProps {
 }
 
 function getBadgeStyle(badge: string) {
-  // Numeric count badges (e.g. "12/14", "8/12", "0/18")
   if (badge.includes("/")) {
     const [num, total] = badge.split("/").map(Number);
     const percent = total > 0 ? (num / total) * 100 : 0;
@@ -36,12 +35,11 @@ function getBadgeStyle(badge: string) {
     return "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400 border border-gray-250 dark:border-gray-700 text-[10px] font-bold px-1.5 py-0.5 rounded-full";
   }
 
-  // AI / Twin / Gated / New feature badges
   const isAI = badge === "AI" || badge === "Twin";
   if (isAI) {
     return "bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider shadow-sm";
   }
-  
+
   if (badge === "New") {
     return "bg-accent/10 text-accent-foreground dark:text-accent border border-accent/20 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider shadow-sm";
   }
@@ -57,7 +55,8 @@ function NavLink({ item, isActive, isCollapsed }: NavLinkProps) {
   const content = (
     <Link
       href={item.href}
-      data-testid={`nav-link-${item.href.replace(/\//g, '-').slice(1) || 'home'}`}
+      data-testid={`nav-link-${item.href.replace(/\//g, "-").slice(1) || "home"}`}
+      aria-label={item.label}
       className={cn(
         "flex items-center rounded-lg transition-all duration-200 cursor-pointer hover:shadow-sm",
         isCollapsed ? "justify-center p-2.5" : "px-3 py-2 text-sm font-medium",
@@ -67,8 +66,10 @@ function NavLink({ item, isActive, isCollapsed }: NavLinkProps) {
       )}
       aria-current={isActive ? "page" : undefined}
     >
-      <item.icon className={cn("w-5 h-5", isCollapsed ? "" : "mr-3")} />
-      {!isCollapsed && (
+      <item.icon className={cn("w-5 h-5", isCollapsed ? "" : "mr-3")} aria-hidden="true" />
+      {isCollapsed ? (
+        <span className="sr-only">{item.label}</span>
+      ) : (
         <>
           <span className="truncate">{item.label}</span>
           {item.badge && (
@@ -84,16 +85,10 @@ function NavLink({ item, isActive, isCollapsed }: NavLinkProps) {
   if (isCollapsed) {
     return (
       <Tooltip>
-        <TooltipTrigger asChild>
-          {content}
-        </TooltipTrigger>
+        <TooltipTrigger asChild>{content}</TooltipTrigger>
         <TooltipContent side="right" className="flex items-center gap-2">
           <span className="font-semibold text-xs">{item.label}</span>
-          {item.badge && (
-            <span className={getBadgeStyle(item.badge)}>
-              {item.badge}
-            </span>
-          )}
+          {item.badge && <span className={getBadgeStyle(item.badge)}>{item.badge}</span>}
         </TooltipContent>
       </Tooltip>
     );
@@ -106,7 +101,6 @@ export default function Sidebar() {
   const [location] = useLocation();
   const { config } = useRuntimeConfig();
 
-  // Collapsible sidebar state backed by localStorage
   const [isCollapsed, setIsCollapsed] = useState(() => {
     if (typeof window !== "undefined") {
       return localStorage.getItem("sidebar_collapsed") === "true";
@@ -115,34 +109,49 @@ export default function Sidebar() {
   });
 
   const toggleCollapse = () => {
-    setIsCollapsed(prev => {
+    setIsCollapsed((prev) => {
       const next = !prev;
       localStorage.setItem("sidebar_collapsed", String(next));
       return next;
     });
   };
 
-  const { data: documentsResponse } = useQuery<Document[] | { success?: boolean; data?: Document[] }>({
+  const { data: documentsResponse } = useQuery<
+    Document[] | { success?: boolean; data?: Document[] }
+  >({
     queryKey: ["/api/documents"],
   });
 
   const documents = useMemo(() => {
     if (Array.isArray(documentsResponse)) return documentsResponse;
-    if (documentsResponse && Array.isArray(documentsResponse.data)) return documentsResponse.data;
+    if (documentsResponse && Array.isArray(documentsResponse.data)) {
+      return documentsResponse.data;
+    }
     return [];
   }, [documentsResponse]);
 
   const dynamicFrameworkNavItems = useMemo(() => {
-    return frameworkNavItems.map(item => {
+    return frameworkNavItems.map((item) => {
       let code = "";
       let total = 0;
-      if (item.href === "/iso27001-framework") { code = "ISO27001"; total = 14; }
-      else if (item.href === "/soc2-framework") { code = "SOC2"; total = 12; }
-      else if (item.href === "/fedramp-framework") { code = "FedRAMP"; total = 18; }
-      else if (item.href === "/nist-framework") { code = "NIST"; total = 23; }
+      if (item.href === "/iso27001-framework") {
+        code = "ISO27001";
+        total = 14;
+      } else if (item.href === "/soc2-framework") {
+        code = "SOC2";
+        total = 12;
+      } else if (item.href === "/fedramp-framework") {
+        code = "FedRAMP";
+        total = 18;
+      } else if (item.href === "/nist-framework") {
+        code = "NIST";
+        total = 23;
+      }
 
       if (code) {
-        const completedCount = documents.filter(doc => doc.framework === code && doc.status === "complete").length;
+        const completedCount = documents.filter(
+          (doc) => doc.framework === code && doc.status === "complete"
+        ).length;
         return {
           ...item,
           badge: `${completedCount}/${total}`,
@@ -163,7 +172,8 @@ export default function Sidebar() {
   });
 
   return (
-    <aside 
+    <aside
+      aria-label="Primary sidebar navigation"
       className={cn(
         "h-full bg-white dark:bg-gray-900 border-r border-gray-200 dark:border-gray-700 overflow-y-auto overflow-x-hidden transition-all duration-300 relative flex flex-col justify-between",
         isCollapsed ? "w-16" : "w-64"
@@ -171,78 +181,143 @@ export default function Sidebar() {
     >
       <div className="flex-1">
         {/* Toggle Collapse Header */}
-        <div className={cn("p-4 flex items-center pt-24", isCollapsed ? "justify-center" : "justify-between")}>
+        <div
+          className={cn(
+            "p-4 flex items-center pt-24",
+            isCollapsed ? "justify-center" : "justify-between"
+          )}
+        >
           {!isCollapsed && (
             <span className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest">
               Navigation
             </span>
           )}
-          <button 
+          <button
+            type="button"
             className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
             onClick={toggleCollapse}
             aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!isCollapsed}
           >
-            {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+            {isCollapsed ? (
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+            )}
           </button>
         </div>
 
-        <nav className="px-3 pb-6 space-y-4">
+        <nav aria-label="Main navigation" className="px-3 pb-6 space-y-4">
           {/* Main items */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">Main</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                Main
+              </h2>
+            )}
             <div className="space-y-1">
               {mainNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>
 
           {/* Compliance Frameworks */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">Frameworks</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                Frameworks
+              </h2>
+            )}
             <div className="space-y-1">
               {dynamicFrameworkNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>
 
           {/* Documents */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">Documents</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                Documents
+              </h2>
+            )}
             <div className="space-y-1">
               {documentNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>
 
           {/* AI Copilots */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">AI Copilots & Hub</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                AI Copilots & Hub
+              </h2>
+            )}
             <div className="space-y-1">
               {aiToolsNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>
 
           {/* Compliance Workflows */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">Compliance Workflows</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                Compliance Workflows
+              </h2>
+            )}
             <div className="space-y-1">
               {complianceNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>
 
           {/* Settings */}
           <div>
-            {!isCollapsed && <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">Settings</h2>}
+            {!isCollapsed && (
+              <h2 className="text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest px-3 mb-2">
+                Settings
+              </h2>
+            )}
             <div className="space-y-1">
               {visibleSettingsNavItems.map((item) => (
-                <NavLink key={item.href} item={item} isActive={isActive(item.href)} isCollapsed={isCollapsed} />
+                <NavLink
+                  key={item.href}
+                  item={item}
+                  isActive={isActive(item.href)}
+                  isCollapsed={isCollapsed}
+                />
               ))}
             </div>
           </div>

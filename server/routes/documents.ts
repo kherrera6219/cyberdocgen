@@ -1,55 +1,137 @@
 import { Router, Response, NextFunction } from 'express';
+import { z } from 'zod';
 import { storage } from '../storage';
 import { isAuthenticated, getRequiredUserId, getUserId } from '../replitAuth';
 import { logger } from '../utils/logger';
 import { insertDocumentSchema } from '@shared/schema';
 import { versionService } from '../services/versionService';
 import { encryptionService } from '../services/encryption';
+import { auditService, AuditAction, RiskLevel } from '../services/auditService';
+import { buildDocumentTemplateVariables, DocumentTemplateService } from '../services/documentTemplates';
+import { companyDataExtractionService } from '../services/companyDataExtractionService';
 import type { AIModel } from '../services/aiOrchestrator';
 import { cache } from '../middleware/production';
-import { 
-  type MultiTenantRequest, 
+import { idempotencyMiddleware } from '../middleware/idempotency';
+import {
+  type MultiTenantRequest,
   requireOrganization,
+  requireOrganizationRole,
   getDocumentWithOrgCheck,
-  getCompanyProfileWithOrgCheck
+  getCompanyProfileWithOrgCheck,
 } from '../middleware/multiTenant';
-import { 
-  secureHandler, 
-  validateInput, 
+import {
+  secureHandler,
+  validateInput,
+  validateQuery,
+  validateParams,
   ValidationError,
-  NotFoundError
+  NotFoundError,
+  getClientIp,
 } from '../utils/errorHandling';
+import { paginationQuerySchema } from '../validation/requestSchemas';
+
+const listDocumentsQuerySchema = paginationQuerySchema.extend({
+  companyProfileId: z.string().min(1).optional(),
+  framework: z.string().min(1).max(100).optional(),
+  includeContent: z.enum(['true', 'false']).optional(),
+});
+
+const restoreVersionParamsSchema = z.object({
+  id: z.string().min(1),
+  versionId: z.coerce.number().int().positive('versionId must be a positive integer'),
+});
+
+const compareVersionsParamsSchema = z.object({
+  id: z.string().min(1),
+  version1: z.coerce.number().int().positive('version1 must be a positive integer'),
+  version2: z.coerce.number().int().positive('version2 must be a positive integer'),
+});
+
+const createApprovalBodySchema = z.object({
+  approverRole: z
+    .enum(['ciso', 'compliance_officer', 'legal_counsel', 'ceo', 'manager'])
+    .optional()
+    .default('compliance_officer'),
+  assignedTo: z.string().min(1).optional().nullable(),
+  priority: z.enum(['low', 'medium', 'high', 'urgent']).optional().default('medium'),
+  comments: z.string().max(5000).optional().default(''),
+});
+
+const fromTemplateBodySchema = z.object({
+  framework: z.string().min(1, 'framework is required').max(100),
+  category: z.string().min(1, 'category is required').max(100),
+  title: z.string().min(1, 'title is required').max(255),
+  description: z.string().max(5000).optional(),
+  companyProfileId: z.string().min(1, 'companyProfileId is required'),
+});
+
+const updateDocumentBodySchema = insertDocumentSchema
+  .omit({
+    organizationId: true,
+    createdBy: true,
+  } as any)
+  .partial();
+
+function stripProtectedDocumentFields(body: Record<string, unknown>): Record<string, unknown> {
+  const sanitized = { ...body };
+  delete sanitized.id;
+  delete sanitized.organizationId;
+  delete sanitized.createdBy;
+  delete sanitized.createdAt;
+  delete sanitized.updatedAt;
+  return sanitized;
+}
 
 export async function registerDocumentsRoutes(router: Router) {
   const { requireMFA, enforceMFATimeout } = await import('../middleware/mfa');
 
-  router.get("/", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { companyProfileId, framework } = req.query;
-    const organizationId = req.organizationId!;
+  /**
+   * GET /api/documents (PS-C3 SQL tenant-scoped framework query, API-06 pagination)
+   */
+  router.get(
+    '/',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(listDocumentsQuerySchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const query = (req.validatedQuery ?? listDocumentsQuerySchema.parse(req.query)) as z.infer<
+        typeof listDocumentsQuerySchema
+      >;
+      const organizationId = req.organizationId!;
+      const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
+      const offset = (page - 1) * query.limit;
+      const pagination = { limit: query.limit, page };
+      const omitContent = query.includeContent !== 'true';
 
-    let documents;
-    if (companyProfileId) {
-      const { authorized } = await getCompanyProfileWithOrgCheck(
-        companyProfileId as string, 
-        organizationId
-      );
-      if (!authorized) {
-        throw new NotFoundError("Company profile not found");
+      let documents;
+      if (query.companyProfileId) {
+        const { authorized } = await getCompanyProfileWithOrgCheck(
+          query.companyProfileId,
+          organizationId
+        );
+        if (!authorized) {
+          throw new NotFoundError('Company profile not found');
+        }
+        documents = await storage.getDocumentsByCompanyProfile(query.companyProfileId, pagination);
+      } else if (query.framework) {
+        // PS-C3: Push tenant filtering & pagination into SQL (eliminates 1 + 2N N+1 storm & tenant starvation)
+        documents = await storage.getDocumentsByFramework(query.framework, organizationId, pagination, {
+          omitContent,
+        });
+      } else {
+        documents = await storage.getDocuments(organizationId, pagination, { omitContent });
       }
-      documents = await storage.getDocumentsByCompanyProfile(companyProfileId as string);
-    } else if (framework) {
-      const allDocs = await storage.getDocumentsByFramework(framework as string);
-      documents = [];
-      for (const doc of allDocs) {
-        const { authorized } = await getDocumentWithOrgCheck(doc.id, organizationId);
-        if (authorized) documents.push(doc);
-      }
-    } else {
-      documents = await storage.getDocuments(organizationId);
-    }
 
-    res.json({ success: true, data: documents });
-  }));
+      res.json({
+        success: true,
+        data: documents,
+        pagination: {
+          limit: query.limit,
+          offset,
+        },
+      });
+    })
+  );
 
   /**
    * @swagger
@@ -70,300 +152,388 @@ export async function registerDocumentsRoutes(router: Router) {
    *       401:
    *         description: Unauthorized
    */
-  router.get('/acknowledgments', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const userId = getRequiredUserId(req);
-    const documentId = req.query.documentId as string;
+  router.get(
+    '/acknowledgments',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(paginationQuerySchema.extend({ documentId: z.string().optional() })),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const userId = getRequiredUserId(req);
+      const query = (req.validatedQuery ?? req.query) as {
+        documentId?: string;
+        limit?: number;
+        offset?: number;
+        page?: number;
+      };
+      const limit = Number(query.limit) || 25;
+      const page = query.page ?? Math.floor((Number(query.offset) || 0) / limit) + 1;
 
-    let data;
-    if (documentId) {
-      // Validate document ownership
-      const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
+      let data;
+      if (query.documentId) {
+        const { document, authorized } = await getDocumentWithOrgCheck(
+          query.documentId,
+          req.organizationId!
+        );
+        if (!authorized || !document) {
+          throw new NotFoundError('Document not found');
+        }
+        data = await storage.getPolicyAcknowledgmentsByDocument(query.documentId, { limit, page });
+      } else {
+        data = await storage.getPolicyAcknowledgmentsByUser(userId, { limit, page });
+      }
+
+      res.json({ success: true, data });
+    })
+  );
+
+  router.get(
+    '/:id',
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const { document, authorized } = await getDocumentWithOrgCheck(
+        req.params.id,
+        req.organizationId!
+      );
+
       if (!authorized || !document) {
-        throw new NotFoundError("Document not found");
-      }
-      data = await storage.getPolicyAcknowledgmentsByDocument(documentId);
-    } else {
-      data = await storage.getPolicyAcknowledgmentsByUser(userId);
-    }
-
-    res.json({ success: true, data });
-  }));
-
-  router.get("/:id", isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { document, authorized } = await getDocumentWithOrgCheck(
-      req.params.id, 
-      req.organizationId!
-    );
-    
-    if (!authorized || !document) {
-      logger.warn('Document access denied - cross-tenant attempt', {
-        documentId: req.params.id,
-        organizationId: req.organizationId,
-        userId: getUserId(req),
-        ip: req.ip
-      });
-      throw new NotFoundError("Document not found");
-    }
-    res.json({ success: true, data: document });
-  }));
-
-  router.post("/", isAuthenticated, requireOrganization, requireMFA, enforceMFATimeout, validateInput(insertDocumentSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const validatedData = req.body;
-    
-    // Validate that companyProfileId belongs to the user's organization
-    if (validatedData.companyProfileId) {
-      const { authorized } = await getCompanyProfileWithOrgCheck(
-        validatedData.companyProfileId, 
-        req.organizationId!
-      );
-      if (!authorized) {
-        logger.warn('Document creation denied - cross-tenant company profile', {
-          companyProfileId: validatedData.companyProfileId,
-          organizationId: req.organizationId,
-          userId: getUserId(req),
-          ip: req.ip
-        });
-        throw new ValidationError("Invalid company profile");
-      }
-    }
-    
-    const document = await storage.createDocument(validatedData);
-    cache.invalidateByPattern('/api/documents');
-    res.status(201).json({ success: true, data: document });
-  }, { audit: { action: 'create', entityType: 'document' } }));
-
-  router.put("/:id", isAuthenticated, requireOrganization, requireMFA, enforceMFATimeout, validateInput(insertDocumentSchema.partial()), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(
-      req.params.id, 
-      req.organizationId!
-    );
-    
-    if (!authorized || !existingDoc) {
-      logger.warn('Document update denied - cross-tenant attempt', {
-        documentId: req.params.id,
-        organizationId: req.organizationId,
-        userId: getUserId(req),
-        ip: req.ip
-      });
-      throw new NotFoundError("Document not found");
-    }
-    
-    const validatedData = req.body;
-    
-    // Prevent cross-tenant document reassignment via companyProfileId change
-    if (validatedData.companyProfileId && validatedData.companyProfileId !== existingDoc.companyProfileId) {
-      const { authorized: newProfileAuthorized } = await getCompanyProfileWithOrgCheck(
-        validatedData.companyProfileId, 
-        req.organizationId!
-      );
-      if (!newProfileAuthorized) {
-        logger.warn('Document update denied - cross-tenant reassignment attempt', {
+        logger.warn('Document access denied - cross-tenant attempt', {
           documentId: req.params.id,
-          newCompanyProfileId: validatedData.companyProfileId,
           organizationId: req.organizationId,
           userId: getUserId(req),
-          ip: req.ip
+          ip: req.ip,
         });
-        throw new ValidationError("Invalid company profile");
+        throw new NotFoundError('Document not found');
       }
-    }
-    
-    const document = await storage.updateDocument(req.params.id, validatedData);
-    if (!document) {
-      throw new NotFoundError("Document not found");
-    }
-    
-    cache.invalidateByPattern('/api/documents');
-    res.json({ success: true, data: document });
-  }, { audit: { action: 'update', entityType: 'document' } }));
+      res.json({ success: true, data: document });
+    })
+  );
 
-  router.delete("/:id", isAuthenticated, requireOrganization, requireMFA, enforceMFATimeout, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(
-      req.params.id, 
-      req.organizationId!
-    );
-    
-    if (!authorized || !existingDoc) {
-      logger.warn('Document delete denied - cross-tenant attempt', {
-        documentId: req.params.id,
-        organizationId: req.organizationId,
-        userId: getUserId(req),
-        ip: req.ip
-      });
-      throw new NotFoundError("Document not found");
-    }
-    
-    const success = await storage.deleteDocument(req.params.id);
-    if (!success) {
-      throw new NotFoundError("Document not found");
-    }
-    
-    cache.invalidateByPattern('/api/documents');
-    res.status(204).end();
-  }, { audit: { action: 'delete', entityType: 'document' } }));
+  router.post(
+    '/',
+    isAuthenticated,
+    requireOrganization,
+    requireMFA,
+    enforceMFATimeout,
+    idempotencyMiddleware(),
+    validateInput(insertDocumentSchema),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const organizationId = req.organizationId!;
+        const userId = getRequiredUserId(req);
+        const validatedData = stripProtectedDocumentFields(req.body);
 
-  router.post('/upload-and-extract', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    // Note: This endpoint returns extracted data without persisting.
-    // Organization context is enforced for audit/logging purposes.
-    const extractedData = [
-      {
-        filename: "incorporation_docs.pdf",
-        companyName: "TechCorp Solutions Inc.",
-        incorporationDate: "2020-03-15",
-        businessType: "Corporation",
-        jurisdiction: "Delaware, USA",
-        registrationNumber: "2020-001234",
-        principals: [
-          { name: "John Smith", role: "CEO" },
-          { name: "Jane Doe", role: "CTO" }
-        ],
-        address: "123 Innovation Drive, San Francisco, CA 94105",
-        contactInfo: {
-          email: "info@techcorp.com",
-          phone: "+1-555-0123"
+        if (validatedData.companyProfileId) {
+          const { authorized } = await getCompanyProfileWithOrgCheck(
+            String(validatedData.companyProfileId),
+            organizationId
+          );
+          if (!authorized) {
+            logger.warn('Document creation denied - cross-tenant company profile', {
+              companyProfileId: validatedData.companyProfileId,
+              organizationId,
+              userId,
+              ip: req.ip,
+            });
+            throw new ValidationError('Invalid company profile');
+          }
+        }
+
+        const document = await storage.createDocument({
+          ...(validatedData as any),
+          organizationId,
+          createdBy: userId,
+        });
+        cache.invalidateByPattern('/api/documents');
+
+        await auditService.logAction({
+          action: AuditAction.CREATE,
+          resourceType: 'document',
+          resourceId: document.id,
+          userId,
+          organizationId,
+          ipAddress: getClientIp(req),
+          userAgent: req.get('User-Agent'),
+          sessionId: req.sessionID,
+          riskLevel: RiskLevel.LOW,
+          newValues: {
+            title: document.title,
+            framework: document.framework,
+            category: document.category,
+            status: document.status,
+          },
+        });
+
+        res.status(201).json({ success: true, data: document });
+      }
+    )
+  );
+
+  router.put(
+    '/:id',
+    isAuthenticated,
+    requireOrganization,
+    requireMFA,
+    enforceMFATimeout,
+    validateInput(updateDocumentBodySchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
+      const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(
+        req.params.id,
+        organizationId
+      );
+
+      if (!authorized || !existingDoc) {
+        logger.warn('Document update denied - cross-tenant attempt', {
+          documentId: req.params.id,
+          organizationId,
+          userId,
+          ip: req.ip,
+        });
+        throw new NotFoundError('Document not found');
+      }
+
+      const validatedData = stripProtectedDocumentFields(req.body);
+
+      if (
+        validatedData.companyProfileId &&
+        validatedData.companyProfileId !== existingDoc.companyProfileId
+      ) {
+        const { authorized: newProfileAuthorized } = await getCompanyProfileWithOrgCheck(
+          String(validatedData.companyProfileId),
+          organizationId
+        );
+        if (!newProfileAuthorized) {
+          logger.warn('Document update denied - cross-tenant reassignment attempt', {
+            documentId: req.params.id,
+            newCompanyProfileId: validatedData.companyProfileId,
+            organizationId,
+            userId,
+            ip: req.ip,
+          });
+          throw new ValidationError('Invalid company profile');
         }
       }
-    ];
 
-    res.json({ 
-      success: true, 
-      data: {
-        extractedData,
-        message: "Documents processed successfully" 
+      const document = await storage.updateDocument(req.params.id, validatedData as any);
+      if (!document) {
+        throw new NotFoundError('Document not found');
       }
-    });
-  }));
 
-  router.post('/generate', isAuthenticated, requireOrganization, requireMFA, enforceMFATimeout, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { framework, category, title, description, companyProfileId } = req.body;
-    
-    if (!framework || !category || !title) {
-      throw new ValidationError('Missing required fields');
-    }
+      cache.invalidateByPattern('/api/documents');
 
-    // Require valid companyProfileId for tenant isolation
-    if (!companyProfileId) {
-      throw new ValidationError("companyProfileId is required");
-    }
-
-    // Validate companyProfileId belongs to user's organization
-    const { authorized } = await getCompanyProfileWithOrgCheck(
-      companyProfileId, 
-      req.organizationId!
-    );
-    if (!authorized) {
-      logger.warn('Document generation denied - cross-tenant company profile', {
-        companyProfileId,
-        organizationId: req.organizationId,
-        userId: getUserId(req),
-        ip: req.ip
+      await auditService.logAction({
+        action: AuditAction.UPDATE,
+        resourceType: 'document',
+        resourceId: document.id,
+        userId,
+        organizationId,
+        ipAddress: getClientIp(req),
+        userAgent: req.get('User-Agent'),
+        sessionId: req.sessionID,
+        riskLevel: RiskLevel.MEDIUM,
+        oldValues: {
+          title: existingDoc.title,
+          status: existingDoc.status,
+          framework: existingDoc.framework,
+          category: existingDoc.category,
+          version: existingDoc.version,
+        },
+        newValues: {
+          title: document.title,
+          status: document.status,
+          framework: document.framework,
+          category: document.category,
+          version: document.version,
+        },
       });
-      throw new ValidationError("Invalid company profile");
-    }
 
-    // Fetch user's company profile
-    const companyProfile = await storage.getCompanyProfile(companyProfileId);
-    if (!companyProfile) {
-      throw new NotFoundError("Company profile not found");
-    }
+      res.json({ success: true, data: document });
+    })
+  );
 
-    // Try to find a matching modular template in DocumentTemplateService
-    const { DocumentTemplateService } = await import('../services/documentTemplates');
-    const templates = DocumentTemplateService.getTemplatesByFramework(framework);
-    
-    // Find best match by title, category, or fallback to first template
-    const template = templates.find(t => 
-      t.title.toLowerCase().includes(title.toLowerCase()) || 
-      title.toLowerCase().includes(t.title.toLowerCase())
-    ) || templates.find(t => t.category === category) || templates[0];
+  // RBAC (SEC-C14): restrict document deletion to owner/admin/editor organization roles
+  router.delete(
+    '/:id',
+    isAuthenticated,
+    requireOrganization,
+    requireOrganizationRole('owner', 'admin', 'editor'),
+    requireMFA,
+    enforceMFATimeout,
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
+      const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(
+        req.params.id,
+        organizationId
+      );
 
-    let generatedContent = '';
-    let selectedModel = 'offline-deterministic';
-
-    const infraString = Array.isArray(companyProfile.cloudInfrastructure) 
-      ? companyProfile.cloudInfrastructure.join(', ') 
-      : String(companyProfile.cloudInfrastructure || '');
-
-    const appsString = Array.isArray(companyProfile.businessApplications) 
-      ? companyProfile.businessApplications.join(', ') 
-      : String(companyProfile.businessApplications || '');
-
-    const variables: Record<string, any> = {
-      company_name: companyProfile.companyName,
-      companyName: companyProfile.companyName,
-      industry: companyProfile.industry,
-      company_size: companyProfile.companySize,
-      companySize: companyProfile.companySize,
-      primary_locations: companyProfile.headquarters || "Primary Corporate Headquarters",
-      headquarters: companyProfile.headquarters || "Primary Corporate Headquarters",
-      cloud_infrastructure: infraString || "Enterprise Cloud Environments",
-      cloudInfrastructure: infraString || "Enterprise Cloud Environments",
-      data_classification: companyProfile.dataClassification || "Confidential",
-      dataClassification: companyProfile.dataClassification || "Confidential",
-      business_applications: appsString || "Core Business Operations Systems",
-      businessApplications: appsString || "Core Business Operations Systems",
-      
-      // Dynamic dates and standard placeholders
-      approval_date: new Date().toISOString().split('T')[0],
-      approvalDate: new Date().toISOString().split('T')[0],
-      effective_date: new Date().toISOString().split('T')[0],
-      effectiveDate: new Date().toISOString().split('T')[0],
-      next_review_date: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      nextReviewDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      
-      approved_by: "Chief Information Security Officer (CISO)",
-      approvedBy: "Chief Information Security Officer (CISO)",
-      document_owner: "Director of Compliance & Information Security",
-      documentOwner: "Director of Compliance & Information Security",
-      version: "1.0.0",
-      
-      // Location/Infra helpers
-      data_centers: "AWS cloud hosting platform regions",
-      dataCenters: "AWS cloud hosting platform regions",
-      remote_locations: "Remote workforce securely connected via virtual private networking (VPN)",
-      remoteLocations: "Remote workforce securely connected via virtual private networking (VPN)",
-      business_units: "All operational divisions, software engineering, product management, and corporate services",
-      businessUnits: "All operational divisions, software engineering, product management, and corporate services",
-      departments: "Engineering, Security Operations, Human Resources, Legal, Customer Support",
-      third_party_services: "Critical cloud infrastructure and SaaS sub-processors identified in vendor registry",
-      thirdPartyServices: "Critical cloud infrastructure and SaaS sub-processors identified in vendor registry",
-      information_systems: "Production deployment systems, source code management tools, continuous integration platforms, employee workstations",
-      informationSystems: "Production deployment systems, source code management tools, continuous integration platforms, employee workstations",
-      networks: "Virtual Private Cloud (VPC) subnets, corporate firewall domains, secure gateway networks",
-      cloud_services: infraString || "Enterprise Cloud Services",
-      cloudServices: infraString || "Enterprise Cloud Services",
-      mobile_devices: "Corporate-managed laptops and mobile devices under active mobile device management (MDM) policies",
-      mobileDevices: "Corporate-managed laptops and mobile devices under active mobile device management (MDM) policies",
-      exclusions: "No exclusions have been defined. All components of the production application and customer support environment fall within the boundary of this program.",
-      legal_requirements: "General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), SOC 2 Trust Services Criteria, ISO/IEC 27001 standard controls, NIST SP 800-53 requirements.",
-      legalRequirements: "General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), SOC 2 Trust Services Criteria, ISO/IEC 27001 standard controls, NIST SP 800-53 requirements."
-    };
-
-    if (template) {
-      const genResult = DocumentTemplateService.generateDeterministicDocument({
-        templateId: template.id,
-        variables,
-        includeToc: true,
-        includeMetadata: true,
-        version: "1.0.0"
-      });
-      if (genResult.success && genResult.content) {
-        generatedContent = genResult.content;
+      if (!authorized || !existingDoc) {
+        logger.warn('Document delete denied - cross-tenant attempt', {
+          documentId: req.params.id,
+          organizationId,
+          userId,
+          ip: req.ip,
+        });
+        throw new NotFoundError('Document not found');
       }
-    }
 
-    // Fallback if template is not found or template generation fails
-    if (!generatedContent) {
-      selectedModel = 'offline-fallback';
-      generatedContent = `# ${title}
+      const success = await storage.deleteDocument(req.params.id);
+      if (!success) {
+        throw new NotFoundError('Document not found');
+      }
+
+      cache.invalidateByPattern('/api/documents');
+
+      await auditService.logAction({
+        action: AuditAction.DELETE,
+        resourceType: 'document',
+        resourceId: req.params.id,
+        userId,
+        organizationId,
+        ipAddress: getClientIp(req),
+        userAgent: req.get('User-Agent'),
+        sessionId: req.sessionID,
+        riskLevel: RiskLevel.HIGH,
+        oldValues: {
+          title: existingDoc.title,
+          status: existingDoc.status,
+          framework: existingDoc.framework,
+          category: existingDoc.category,
+        },
+      });
+
+      res.status(204).end();
+    })
+  );
+
+  /**
+   * POST /api/documents/upload-and-extract (API-10, CMP-L02: removed hardcoded mock TechCorp stub)
+   */
+  router.post(
+    '/upload-and-extract',
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const documentContent =
+        typeof req.body?.documentContent === 'string'
+          ? req.body.documentContent.trim()
+          : typeof req.body?.content === 'string'
+            ? req.body.content.trim()
+            : '';
+
+      if (!documentContent) {
+        res.status(501).json({
+          success: false,
+          error: {
+            code: 'NOT_IMPLEMENTED',
+            message:
+              'Document text extraction requires documentContent in the request body. Binary multipart upload is not enabled on this endpoint.',
+          },
+        });
+        return;
+      }
+
+      const documentType =
+        typeof req.body?.documentType === 'string' && req.body.documentType.trim()
+          ? req.body.documentType.trim()
+          : 'corporate_filing';
+      const filename =
+        typeof req.body?.filename === 'string' && req.body.filename.trim()
+          ? req.body.filename.trim()
+          : 'uploaded-document.txt';
+
+      const extracted = await companyDataExtractionService.extractFromDocument({
+        documentContent,
+        documentType,
+        filename,
+      });
+
+      res.json({
+        success: true,
+        data: {
+          extractedData: [extracted],
+          message: 'Document extracted successfully',
+        },
+      });
+    })
+  );
+
+  /**
+   * POST /api/documents/from-template (API-02: renamed from /generate so async generateDocumentsRouter is no longer shadowed!)
+   */
+  router.post(
+    '/from-template',
+    isAuthenticated,
+    requireOrganization,
+    requireMFA,
+    enforceMFATimeout,
+    idempotencyMiddleware(),
+    validateInput(fromTemplateBodySchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const organizationId = req.organizationId!;
+      const userId = getRequiredUserId(req);
+      const { framework, category, title, description, companyProfileId } = req.body as z.infer<
+        typeof fromTemplateBodySchema
+      >;
+
+      const { authorized } = await getCompanyProfileWithOrgCheck(companyProfileId, organizationId);
+      if (!authorized) {
+        logger.warn('Document generation denied - cross-tenant company profile', {
+          companyProfileId,
+          organizationId,
+          userId,
+          ip: req.ip,
+        });
+        throw new ValidationError('Invalid company profile');
+      }
+
+      const companyProfile = await storage.getCompanyProfile(companyProfileId);
+      if (!companyProfile) {
+        throw new NotFoundError('Company profile not found');
+      }
+
+      const templates = DocumentTemplateService.getTemplatesByFramework(framework);
+      const template =
+        templates.find(
+          (t) =>
+            t.title.toLowerCase().includes(title.toLowerCase()) ||
+            title.toLowerCase().includes(t.title.toLowerCase())
+        ) ||
+        templates.find((t) => t.category === category) ||
+        templates[0];
+
+      let generatedContent = '';
+      let selectedModel = 'offline-deterministic';
+
+      // QUAL-02: Reuse shared buildDocumentTemplateVariables mapper
+      const variables = buildDocumentTemplateVariables(companyProfile);
+
+      if (template) {
+        const genResult = DocumentTemplateService.generateDeterministicDocument({
+          templateId: template.id,
+          variables,
+          includeToc: true,
+          includeMetadata: true,
+          version: '1.0.0',
+        });
+        if (genResult.success && genResult.content) {
+          generatedContent = genResult.content;
+        }
+      }
+
+      if (!generatedContent) {
+        selectedModel = 'offline-fallback';
+        generatedContent = `# ${title}
 
 ## Executive Summary
-This comprehensive ${category} policy document establishes the regulatory compliance standards for ${companyProfile.companyName} to satisfy the ${framework} framework. 
+This comprehensive ${category} policy document establishes the regulatory compliance standards for ${variables.companyName} to satisfy the ${framework} framework.
 
 ${description ? `## 1. Scope & Objective\n${description}\n` : '## 1. Scope & Objective\nThis policy defines the management framework and technical controls required to support our security requirements.\n'}
 
 ## 2. Technical Control Guidelines
-In alignment with ${framework} guidelines, ${companyProfile.companyName} enforces strict security policies across all cloud environments, including ${infraString}. These controls apply to all critical corporate applications, specifically ${appsString}.
+In alignment with ${framework} guidelines, ${variables.companyName} enforces strict security policies across all cloud environments (${variables.cloudInfrastructure}) and critical corporate applications (${variables.businessApplications}).
 
 ## 3. Roles and Responsibilities
 - **Management Oversight**: Establishes information security budgets, approves risk tolerance levels, and reviews audit findings.
@@ -374,226 +544,374 @@ In alignment with ${framework} guidelines, ${companyProfile.companyName} enforce
 Regular compliance checks and gap analysis audits are conducted. Security reviews are scheduled at least annually.
 
 ---
-**Approved By:** Chief Information Security Officer (CISO)
-**Effective Date:** ${new Date().toISOString().split('T')[0]}
+**Approved By:** ${variables.approvedBy}
+**Effective Date:** ${variables.effectiveDate}
 **Framework Compliance:** ${framework}
 **Document Category:** ${category}`;
-    }
+      }
 
-    const document = await storage.createDocument({
-      companyProfileId,
-      createdBy: getUserId(req) || "system",
-      title,
-      description,
-      framework,
-      category,
-      content: generatedContent,
-      documentType: "text",
-      status: "draft",
-      aiGenerated: true,
-      aiModel: selectedModel,
-      generationPrompt: `Generate a ${category} document for ${framework} compliance`
-    });
-
-    res.json({ success: true, data: document });
-  }, { audit: { action: 'create', entityType: 'document' } }));
-
-  router.get('/:id/versions', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const documentId = req.params.id;
-    const userId = getUserId(req);
-    
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !document) {
-      logger.warn('Document versions access denied - cross-tenant attempt', {
-        documentId,
-        organizationId: req.organizationId,
-        userId,
-        ip: req.ip
+      const document = await storage.createDocument({
+        organizationId,
+        companyProfileId,
+        createdBy: userId,
+        title,
+        description,
+        framework,
+        category,
+        content: generatedContent,
+        documentType: 'text',
+        status: 'draft',
+        aiGenerated: true,
+        aiModel: selectedModel,
+        generationPrompt: `Generate a ${category} document for ${framework} compliance`,
       });
-      throw new NotFoundError("Document not found");
-    }
-    
-    const versions = await versionService.getVersionHistory(documentId);
-    
-    res.json({ success: true, data: versions });
-  }, { audit: { action: 'view', entityType: 'document', getEntityId: (req) => req.params.id } }));
 
-  router.post('/:id/versions', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { title, content, changes, changeType = "minor" } = req.body;
-    const documentId = req.params.id;
-    const userId = getRequiredUserId(req);
-    
-    if (!title || !content) {
-      throw new ValidationError("Title and content are required");
-    }
+      cache.invalidateByPattern('/api/documents');
 
-    // Validate document ownership
-    const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !existingDoc) {
-      logger.warn('Document version creation denied - cross-tenant attempt', {
-        documentId,
-        organizationId: req.organizationId,
+      await auditService.logAction({
+        action: AuditAction.CREATE,
+        resourceType: 'document',
+        resourceId: document.id,
         userId,
-        ip: req.ip
+        organizationId,
+        ipAddress: getClientIp(req),
+        userAgent: req.get('User-Agent'),
+        sessionId: req.sessionID,
+        riskLevel: RiskLevel.LOW,
+        newValues: {
+          title: document.title,
+          framework: document.framework,
+          category: document.category,
+          aiModel: selectedModel,
+        },
       });
-      throw new NotFoundError("Document not found");
-    }
 
-    const version = await versionService.createVersion({
-      documentId,
-      title,
-      content,
-      changes,
-      changeType,
-      createdBy: userId
-    });
+      res.status(201).json({ success: true, data: document });
+    })
+  );
 
-    res.json({ 
-      success: true, 
-      data: {
-        message: "Version created successfully",
-        version
+  router.get(
+    '/:id/versions',
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const documentId = req.params.id;
+        const userId = getUserId(req);
+
+        const { document, authorized } = await getDocumentWithOrgCheck(
+          documentId,
+          req.organizationId!
+        );
+        if (!authorized || !document) {
+          logger.warn('Document versions access denied - cross-tenant attempt', {
+            documentId,
+            organizationId: req.organizationId,
+            userId,
+            ip: req.ip,
+          });
+          throw new NotFoundError('Document not found');
+        }
+
+        const versions = await versionService.getVersionHistory(documentId);
+        res.json({ success: true, data: versions });
+      },
+      { audit: { action: 'view', entityType: 'document', getEntityId: (req) => req.params.id } }
+    )
+  );
+
+  router.post(
+    '/:id/versions',
+    isAuthenticated,
+    requireOrganization,
+    idempotencyMiddleware(),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const { title, content, changes, changeType = 'minor' } = req.body;
+        const documentId = req.params.id;
+        const userId = getRequiredUserId(req);
+
+        if (!title || !content) {
+          throw new ValidationError('Title and content are required');
+        }
+
+        const { document: existingDoc, authorized } = await getDocumentWithOrgCheck(
+          documentId,
+          req.organizationId!
+        );
+        if (!authorized || !existingDoc) {
+          logger.warn('Document version creation denied - cross-tenant attempt', {
+            documentId,
+            organizationId: req.organizationId,
+            userId,
+            ip: req.ip,
+          });
+          throw new NotFoundError('Document not found');
+        }
+
+        const version = await versionService.createVersion({
+          documentId,
+          title,
+          content,
+          changes,
+          changeType,
+          createdBy: userId,
+        });
+
+        res.status(201).json({
+          success: true,
+          data: {
+            message: 'Version created successfully',
+            version,
+          },
+        });
+      },
+      { audit: { action: 'create', entityType: 'document', getEntityId: (req) => req.params.id } }
+    )
+  );
+
+  // QUAL-10: strictly validate numeric versionId parameter (never pass NaN)
+  router.post(
+    '/:id/versions/:versionId/restore',
+    isAuthenticated,
+    requireOrganization,
+    validateParams(restoreVersionParamsSchema),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const params = (req.validatedParams ?? restoreVersionParamsSchema.parse(req.params)) as z.infer<
+          typeof restoreVersionParamsSchema
+        >;
+        const userId = getRequiredUserId(req);
+
+        const { document, authorized } = await getDocumentWithOrgCheck(
+          params.id,
+          req.organizationId!
+        );
+        if (!authorized || !document) {
+          logger.warn('Document version restore denied - cross-tenant attempt', {
+            documentId: params.id,
+            organizationId: req.organizationId,
+            userId,
+            ip: req.ip,
+          });
+          throw new NotFoundError('Document not found');
+        }
+
+        const restoredVersion = await versionService.restoreVersion(
+          params.id,
+          params.versionId,
+          userId
+        );
+
+        res.json({
+          success: true,
+          data: {
+            message: 'Document restored to selected version',
+            version: restoredVersion,
+          },
+        });
+      },
+      { audit: { action: 'update', entityType: 'document', getEntityId: (req) => req.params.id } }
+    )
+  );
+
+  // QUAL-10: strictly validate numeric version1 & version2 parameters (never pass NaN)
+  router.get(
+    '/:id/versions/:version1/compare/:version2',
+    isAuthenticated,
+    requireOrganization,
+    validateParams(compareVersionsParamsSchema),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const params = (req.validatedParams ?? compareVersionsParamsSchema.parse(req.params)) as z.infer<
+          typeof compareVersionsParamsSchema
+        >;
+
+        const { document, authorized } = await getDocumentWithOrgCheck(
+          params.id,
+          req.organizationId!
+        );
+        if (!authorized || !document) {
+          throw new NotFoundError('Document not found');
+        }
+
+        const comparison = await versionService.compareVersions(
+          params.id,
+          params.version1,
+          params.version2
+        );
+
+        res.json({ success: true, data: comparison });
+      },
+      { audit: { action: 'view', entityType: 'document', getEntityId: (req) => req.params.id } }
+    )
+  );
+
+  router.get(
+    '/:id/approvals',
+    isAuthenticated,
+    requireOrganization,
+    validateQuery(paginationQuerySchema),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const { document, authorized } = await getDocumentWithOrgCheck(
+        req.params.id,
+        req.organizationId!
+      );
+      if (!authorized || !document) {
+        throw new NotFoundError('Document not found');
       }
-    });
-  }, { audit: { action: 'create', entityType: 'document', getEntityId: (req) => req.params.id } }));
 
-  router.post('/:id/versions/:versionId/restore', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const documentId = req.params.id;
-    const versionId = req.params.versionId;
-    const userId = getRequiredUserId(req);
+      const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as {
+        limit: number;
+        offset: number;
+        page?: number;
+      };
+      const page = query.page ?? Math.floor(query.offset / query.limit) + 1;
 
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !document) {
-      logger.warn('Document version restore denied - cross-tenant attempt', {
-        documentId,
-        organizationId: req.organizationId,
-        userId,
-        ip: req.ip
+      const approvals = await storage.getDocumentApprovalsByDocumentId(req.params.id, {
+        limit: query.limit,
+        page,
       });
-      throw new NotFoundError("Document not found");
-    }
+      res.json({ success: true, data: approvals });
+    })
+  );
 
-    const restoredVersion = await versionService.restoreVersion(documentId, parseInt(versionId), userId);
+  // API-10: stop hardcoding assignedTo: "compliance-officer-1"; validate org member or null
+  router.post(
+    '/:id/approvals',
+    isAuthenticated,
+    requireOrganization,
+    idempotencyMiddleware(),
+    validateInput(createApprovalBodySchema),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const organizationId = req.organizationId!;
+        const { document, authorized } = await getDocumentWithOrgCheck(
+          req.params.id,
+          organizationId
+        );
+        if (!authorized || !document) {
+          throw new NotFoundError('Document not found');
+        }
 
-    res.json({ 
-      success: true, 
-      data: {
-        message: "Document restored to selected version",
-        version: restoredVersion
-      }
-    });
-  }, { audit: { action: 'update', entityType: 'document', getEntityId: (req) => req.params.id } }));
+        const userId = getRequiredUserId(req);
+        const { approverRole, assignedTo, priority, comments } = req.body as z.infer<
+          typeof createApprovalBodySchema
+        >;
 
-  router.get('/:id/versions/:version1/compare/:version2', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { id: documentId, version1, version2 } = req.params;
+        let validatedAssignedTo: string | null = null;
+        if (assignedTo) {
+          const orgUsers = await storage.getOrganizationUsers(organizationId, { limit: 100, page: 1 });
+          const isMember = orgUsers.some((m) => m.userId === assignedTo);
+          if (!isMember) {
+            throw new ValidationError('Assigned user is not a member of this organization');
+          }
+          validatedAssignedTo = assignedTo;
+        }
 
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !document) {
-      throw new NotFoundError("Document not found");
-    }
+        const approval = await storage.createDocumentApproval({
+          documentId: req.params.id,
+          organizationId,
+          versionId: null,
+          requestedBy: userId,
+          approverRole,
+          assignedTo: validatedAssignedTo,
+          status: 'pending',
+          comments: comments || 'Requesting review and compliance validation.',
+          priority,
+          dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        });
 
-    const comparison = await versionService.compareVersions(documentId, parseInt(version1), parseInt(version2));
+        res.locals.auditEntityId = approval.id;
+        res.status(201).json({
+          success: true,
+          data: {
+            message: 'Approval request submitted successfully',
+            approvalId: approval.id,
+          },
+        });
+      },
+      { audit: { action: 'create', entityType: 'approval', getEntityId: (req) => req.params.id } }
+    )
+  );
 
-    res.json({ success: true, data: comparison });
-  }, { audit: { action: 'view', entityType: 'document', getEntityId: (req) => req.params.id } }));
+  router.post(
+    '/generate-single',
+    isAuthenticated,
+    requireOrganization,
+    requireMFA,
+    enforceMFATimeout,
+    idempotencyMiddleware(),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const { aiOrchestrator } = await import('../services/aiOrchestrator');
+        const {
+          companyProfileId,
+          framework,
+          template,
+          model = 'auto',
+          includeQualityAnalysis = false,
+        } = req.body;
+        const userId = getRequiredUserId(req);
+        const organizationId = req.organizationId!;
 
-  router.get('/:id/approvals', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(req.params.id, req.organizationId!);
-    if (!authorized || !document) {
-      throw new NotFoundError("Document not found");
-    }
-    
-    const approvals = await storage.getDocumentApprovalsByDocumentId(req.params.id);
-    res.json({ success: true, data: approvals });
-  }));
+        if (!companyProfileId || !framework || !template) {
+          throw new ValidationError('Company profile ID, framework, and template are required');
+        }
 
-  router.post('/:id/approvals', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(req.params.id, req.organizationId!);
-    if (!authorized || !document) {
-      throw new NotFoundError("Document not found");
-    }
-    
-    const userId = getRequiredUserId(req);
-    const { approverRole = 'ciso', priority = 'medium', comments = '' } = req.body;
-    
-    const approval = await storage.createDocumentApproval({
-      documentId: req.params.id,
-      versionId: null,
-      requestedBy: userId,
-      approverRole: approverRole,
-      assignedTo: "compliance-officer-1",
-      status: "pending",
-      comments: comments || "Requesting review and compliance validation.",
-      priority: priority,
-      dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days from now
-    });
-    
-    res.json({ 
-      success: true, 
-      data: {
-        message: "Approval request submitted successfully",
-        approvalId: approval.id
-      }
-    });
-  }, { audit: { action: 'create', entityType: 'approval', getEntityId: (req) => req.params.id } }));
+        const { authorized } = await getCompanyProfileWithOrgCheck(companyProfileId, organizationId);
+        if (!authorized) {
+          throw new NotFoundError('Company profile not found');
+        }
 
-  router.post("/generate-single", isAuthenticated, requireOrganization, requireMFA, enforceMFATimeout, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { aiOrchestrator } = await import('../services/aiOrchestrator');
-    const { companyProfileId, framework, template, model = 'auto', includeQualityAnalysis = false } = req.body;
-    const userId = getRequiredUserId(req);
-    
-    if (!companyProfileId || !framework || !template) {
-      throw new ValidationError("Company profile ID, framework, and template are required");
-    }
+        const companyProfile = await storage.getCompanyProfile(companyProfileId);
+        if (!companyProfile) {
+          throw new NotFoundError('Company profile not found');
+        }
 
-    const { authorized } = await getCompanyProfileWithOrgCheck(companyProfileId, req.organizationId!);
-    if (!authorized) {
-      throw new NotFoundError("Company profile not found");
-    }
+        const result = await aiOrchestrator.generateDocument(template, companyProfile, framework, {
+          model: model as AIModel,
+          includeQualityAnalysis,
+          guardrailContext: {
+            userId,
+            organizationId,
+            ipAddress: getClientIp(req),
+          },
+        });
 
-    const companyProfile = await storage.getCompanyProfile(companyProfileId);
-    if (!companyProfile) {
-      throw new NotFoundError("Company profile not found");
-    }
+        const document = await storage.createDocument({
+          organizationId,
+          companyProfileId,
+          createdBy: userId,
+          title: template.title,
+          description: template.description,
+          framework,
+          category: template.category,
+          content: result.content,
+          status: 'draft',
+          aiGenerated: true,
+          aiModel: result.model,
+          generationPrompt: `Single document generation using ${result.model}`,
+        });
 
-    const result = await aiOrchestrator.generateDocument(
-      template,
-      companyProfile,
-      framework,
-      { model: model as AIModel, includeQualityAnalysis }
-    );
-
-    const document = await storage.createDocument({
-      companyProfileId,
-      createdBy: userId,
-      title: template.title,
-      description: template.description,
-      framework,
-      category: template.category,
-      content: result.content,
-      status: "draft",
-      aiGenerated: true,
-      aiModel: result.model,
-      generationPrompt: `Single document generation using ${result.model}`,
-    });
-
-    res.json({ 
-      success: true,
-      data: {
-        document, 
-        quality: result.qualityScore ? {
-          score: result.qualityScore,
-          feedback: result.feedback,
-          suggestions: result.suggestions
-        } : null
-      }
-    });
-  }, { audit: { action: 'create', entityType: 'document' } }));
+        res.locals.auditEntityId = document.id;
+        res.status(201).json({
+          success: true,
+          data: {
+            document,
+            quality: result.qualityScore
+              ? {
+                  score: result.qualityScore,
+                  feedback: result.feedback,
+                  suggestions: result.suggestions,
+                }
+              : null,
+          },
+        });
+      },
+      { audit: { action: 'create', entityType: 'document' } }
+    )
+  );
 
   /**
    * @openapi
@@ -602,7 +920,7 @@ Regular compliance checks and gap analysis audits are conducted. Security review
    *     tags: [Documents]
    *     summary: Get document change history
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     parameters:
    *       - in: path
    *         name: id
@@ -615,50 +933,56 @@ Regular compliance checks and gap analysis audits are conducted. Security review
    *       401:
    *         description: Unauthorized
    */
-  router.get('/:id/history', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const documentId = req.params.id;
+  router.get(
+    '/:id/history',
+    isAuthenticated,
+    requireOrganization,
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const documentId = req.params.id;
 
-    if (!documentId) {
-      throw new ValidationError('Invalid document ID');
-    }
+      if (!documentId) {
+        throw new ValidationError('Invalid document ID');
+      }
 
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !document) {
-      logger.warn('Document history access denied - cross-tenant attempt', {
+      const { document, authorized } = await getDocumentWithOrgCheck(
         documentId,
-        organizationId: req.organizationId,
-        userId: getUserId(req),
-        ip: req.ip
-      });
-      throw new NotFoundError("Document not found");
-    }
+        req.organizationId!
+      );
+      if (!authorized || !document) {
+        logger.warn('Document history access denied - cross-tenant attempt', {
+          documentId,
+          organizationId: req.organizationId,
+          userId: getUserId(req),
+          ip: req.ip,
+        });
+        throw new NotFoundError('Document not found');
+      }
 
-    // Query document versions history
-    const versions = await storage.getDocumentVersions(documentId);
+      const versions = await storage.getDocumentVersions(documentId);
 
-    if (!versions || versions.length === 0) {
+      if (!versions || versions.length === 0) {
+        res.json({
+          success: true,
+          data: {
+            documentId,
+            versions: [],
+            message: 'No version history found for this document',
+          },
+        });
+        return;
+      }
+
       res.json({
         success: true,
         data: {
           documentId,
-          versions: [],
-          message: 'No version history found for this document'
-        }
+          versions,
+          currentVersion: versions[0],
+          totalVersions: versions.length,
+        },
       });
-      return;
-    }
-
-    res.json({
-      success: true,
-      data: {
-        documentId,
-        versions,
-        currentVersion: versions[0], // Latest version
-        totalVersions: versions.length
-      }
-    });
-  }));
+    })
+  );
 
   /**
    * @swagger
@@ -682,50 +1006,60 @@ Regular compliance checks and gap analysis audits are conducted. Security review
    *       404:
    *         description: Document not found
    */
-  router.post('/:id/acknowledge', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const documentId = req.params.id;
-    const userId = getRequiredUserId(req);
-    const ipAddress = req.ip || '127.0.0.1';
+  router.post(
+    '/:id/acknowledge',
+    isAuthenticated,
+    requireOrganization,
+    idempotencyMiddleware(),
+    secureHandler(
+      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+        const documentId = req.params.id;
+        const userId = getRequiredUserId(req);
+        const organizationId = req.organizationId!;
+        const ipAddress = getClientIp(req);
 
-    // Validate document ownership
-    const { document, authorized } = await getDocumentWithOrgCheck(documentId, req.organizationId!);
-    if (!authorized || !document) {
-      logger.warn('Document acknowledgment access denied - cross-tenant attempt', {
-        documentId,
-        organizationId: req.organizationId,
-        userId,
-        ip: req.ip
-      });
-      throw new NotFoundError("Document not found");
-    }
+        const { document, authorized } = await getDocumentWithOrgCheck(documentId, organizationId);
+        if (!authorized || !document) {
+          logger.warn('Document acknowledgment access denied - cross-tenant attempt', {
+            documentId,
+            organizationId,
+            userId,
+            ip: req.ip,
+          });
+          throw new NotFoundError('Document not found');
+        }
 
-    // Check if already acknowledged
-    const existing = await storage.getPolicyAcknowledgment(userId, documentId);
-    if (existing) {
-      res.json({ success: true, data: existing, message: 'Policy already acknowledged' });
-      return;
-    }
+        const existing = await storage.getPolicyAcknowledgment(userId, documentId);
+        if (existing) {
+          res.json({ success: true, data: existing, message: 'Policy already acknowledged' });
+          return;
+        }
 
-    const signedAt = new Date().toISOString();
-    const signatureEnvelope = await encryptionService.generateSignatureEnvelope(
-      userId,
-      documentId,
-      signedAt,
-      ipAddress
-    );
+        const signedAt = new Date().toISOString();
+        const signatureEnvelope = await encryptionService.generateSignatureEnvelope(
+          userId,
+          documentId,
+          signedAt,
+          ipAddress
+        );
 
-    const ack = await storage.createPolicyAcknowledgment({
-      userId,
-      documentId,
-      signatureEnvelope,
-    });
+        const ack = await storage.createPolicyAcknowledgment({
+          organizationId,
+          userId,
+          documentId,
+          signatureEnvelope,
+        });
 
-    logger.info('Policy e-signed and cryptographically sealed', {
-      userId,
-      documentId,
-      envelopeHash: signatureEnvelope.hash,
-    });
+        logger.info('Policy e-signed and cryptographically sealed', {
+          userId,
+          documentId,
+          organizationId,
+          envelopeHash: signatureEnvelope.hash,
+        });
 
-    res.status(201).json({ success: true, data: ack });
-  }, { audit: { action: 'update', entityType: 'policy_acknowledgment' } }));
+        res.status(201).json({ success: true, data: ack });
+      },
+      { audit: { action: 'update', entityType: 'policy_acknowledgment' } }
+    )
+  );
 }

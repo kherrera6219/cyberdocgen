@@ -4,8 +4,18 @@ import { logger } from "../utils/logger";
 import { connectorConfigs, cloudIntegrations } from "@shared/schema";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
-import { encryptionService, DataClassification } from "./encryption";
+import {
+  encryptionService,
+  DataClassification,
+  type EncryptedData,
+} from "./encryption";
 import { metricsCollector } from "../monitoring/metrics";
+import {
+  safeFetch,
+  SSRFError,
+  type EgressControlOptions,
+} from "../middleware/egressControl";
+import { NotFoundError } from "../utils/errorHandling";
 import { z } from "zod";
 
 export type ConnectorType = "sharepoint" | "jira" | "notion";
@@ -24,9 +34,217 @@ export interface ConnectorItem {
 
 export interface ConnectorAdapter {
   type: ConnectorType;
-  connect(integrationId: string): Promise<boolean>;
+  connect(integrationId: string, orgId?: string): Promise<boolean>;
   listItems(config: any, path?: string): Promise<ConnectorItem[]>;
   fetchItem(item: ConnectorItem, config?: any): Promise<Buffer | string>;
+}
+
+const DEFAULT_CONNECTOR_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_RETRIES = 3;
+const BASE_RETRY_DELAY_MS = 250;
+const MAX_RETRY_DELAY_MS = 5_000;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+const NON_RETRYABLE_HTTP_STATUSES = new Set([400, 401, 403, 404]);
+
+const SENSITIVE_SCOPE_KEY_PATTERNS = [
+  "apitoken",
+  "accesstoken",
+  "bearertoken",
+  "notiontoken",
+  "token",
+  "secret",
+  "password",
+  "clientsecret",
+  "apikey",
+  "authorization",
+  "bearer",
+  "privatekey",
+  "credential",
+];
+
+function isSensitiveScopeKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return SENSITIVE_SCOPE_KEY_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+function isEncryptedFieldPayload(value: unknown): value is EncryptedData {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.encryptedValue === "string" &&
+    typeof candidate.iv === "string" &&
+    typeof candidate.authTag === "string" &&
+    typeof candidate.encryptionVersion === "number"
+  );
+}
+
+function sanitizeUpstreamErrorBody(rawBody: string): string {
+  if (!rawBody) {
+    return "";
+  }
+  const withoutControlChars = Array.from(rawBody, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || code === 127 ? " " : ch;
+  }).join("");
+
+  return withoutControlChars
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+    .replace(
+      /(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*["']?[^\s"',;}]+["']?/gi,
+      "$1=[REDACTED]"
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(response: globalThis.Response): number | null {
+  const retryAfter = response.headers?.get?.("retry-after");
+  if (!retryAfter) {
+    return null;
+  }
+  const seconds = Number(retryAfter);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+  }
+  const parsedDate = Date.parse(retryAfter);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.min(Math.max(0, parsedDate - Date.now()), MAX_RETRY_DELAY_MS);
+  }
+  return null;
+}
+
+function computeJitteredBackoffMs(attempt: number): number {
+  const exponential = Math.min(
+    MAX_RETRY_DELAY_MS,
+    BASE_RETRY_DELAY_MS * Math.pow(2, attempt)
+  );
+  // Equal jitter: [50%, 100%] of exponential delay
+  return Math.round(exponential * (0.5 + Math.random() * 0.5));
+}
+
+function isRetryableNetworkError(error: unknown): boolean {
+  if (error instanceof SSRFError) {
+    return false;
+  }
+  if (!(error instanceof Error)) {
+    return true;
+  }
+  if (error.name === "AbortError" || error.name === "TimeoutError") {
+    return true;
+  }
+  // Standard fetch TypeError (DNS/connection reset/network failure) or ECONNRESET/ETIMEDOUT/EAI_AGAIN
+  if (error instanceof TypeError) {
+    return true;
+  }
+  const code = (error as NodeJS.ErrnoException).code;
+  if (
+    code &&
+    [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ETIMEDOUT",
+      "EPIPE",
+      "EAI_AGAIN",
+      "ENETUNREACH",
+      "EHOSTUNREACH",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "UND_ERR_HEADERS_TIMEOUT",
+      "UND_ERR_SOCKET",
+    ].includes(code)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function safeFetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  options: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    egressOptions?: EgressControlOptions;
+  } = {}
+): Promise<globalThis.Response> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CONNECTOR_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const egressOptions: EgressControlOptions = {
+    strictMode: false,
+    ...options.egressOptions,
+  };
+
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await safeFetch(
+        url,
+        {
+          ...init,
+          signal: controller.signal,
+        },
+        egressOptions
+      );
+
+      clearTimeout(timeoutId);
+
+      const status = response.status;
+      if (
+        !response.ok &&
+        typeof status === "number" &&
+        !NON_RETRYABLE_HTTP_STATUSES.has(status) &&
+        RETRYABLE_HTTP_STATUSES.has(status) &&
+        attempt < maxRetries
+      ) {
+        const retryAfterMs = parseRetryAfterMs(response);
+        const delayMs = retryAfterMs ?? computeJitteredBackoffMs(attempt);
+        await response.body?.cancel?.().catch(() => undefined);
+        logger.warn("Connector request received transient status, retrying", {
+          status,
+          attempt: attempt + 1,
+          maxRetries,
+          delayMs,
+        });
+        await sleep(delayMs);
+        continue;
+      }
+
+      return response;
+    } catch (error) {
+      clearTimeout(timeoutId);
+      lastError = error;
+
+      if (!isRetryableNetworkError(error) || attempt >= maxRetries) {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw new Error(`Connector request timed out after ${timeoutMs}ms`);
+        }
+        throw error;
+      }
+
+      const delayMs = computeJitteredBackoffMs(attempt);
+      logger.warn("Connector request failed with transient error, retrying", {
+        attempt: attempt + 1,
+        maxRetries,
+        delayMs,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Connector request failed after retries");
 }
 
 const sharePointDriveResponseSchema = z
@@ -134,12 +352,15 @@ class SharePointAdapter implements ConnectorAdapter {
   type: ConnectorType = "sharepoint";
 
   constructor(
-    private readonly getAccessToken: (integrationId: string) => Promise<string>
+    private readonly getAccessToken: (
+      integrationId: string,
+      orgId?: string
+    ) => Promise<string>
   ) {}
 
-  async connect(integrationId: string): Promise<boolean> {
+  async connect(integrationId: string, orgId?: string): Promise<boolean> {
     try {
-      await this.getAccessToken(integrationId);
+      await this.getAccessToken(integrationId, orgId);
       return true;
     } catch (error) {
       logger.warn("SharePoint connector connect failed", {
@@ -153,6 +374,7 @@ class SharePointAdapter implements ConnectorAdapter {
   async listItems(config: any): Promise<ConnectorItem[]> {
     const siteId: string | undefined = config.siteId;
     const integrationId: string | undefined = config.integrationId;
+    const organizationId: string | undefined = config.organizationId;
     const folderPaths: string[] =
       Array.isArray(config.folderPaths) && config.folderPaths.length > 0
         ? config.folderPaths
@@ -175,7 +397,8 @@ class SharePointAdapter implements ConnectorAdapter {
       const data = await this.graphJson<SharePointDriveResponse>(
         integrationId,
         `${endpoint}?$top=200`,
-        sharePointDriveResponseSchema
+        sharePointDriveResponseSchema,
+        organizationId
       );
 
       for (const entry of data.value || []) {
@@ -196,6 +419,7 @@ class SharePointAdapter implements ConnectorAdapter {
           metadata: {
             source: "sharepoint",
             integrationId,
+            organizationId,
             siteId,
             folderPath: normalizedPath || "/",
           },
@@ -211,7 +435,7 @@ class SharePointAdapter implements ConnectorAdapter {
       const startedAt = Date.now();
       let requestTracked = false;
       try {
-        const downloadResponse = await fetch(item.downloadUrl);
+        const downloadResponse = await safeFetchWithRetry(item.downloadUrl);
         metricsCollector.trackConnectorRequest(
           this.type,
           Date.now() - startedAt,
@@ -220,6 +444,12 @@ class SharePointAdapter implements ConnectorAdapter {
         requestTracked = true;
 
         if (!downloadResponse.ok) {
+          const rawBody = await downloadResponse.text().catch(() => "");
+          logger.warn("SharePoint download failed", {
+            itemId: item.id,
+            status: downloadResponse.status,
+            upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+          });
           throw new Error(
             `SharePoint download failed (${downloadResponse.status}) for ${item.id}`
           );
@@ -228,13 +458,19 @@ class SharePointAdapter implements ConnectorAdapter {
         return Buffer.from(fileBytes);
       } catch (error) {
         if (!requestTracked) {
-          metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+          metricsCollector.trackConnectorRequest(
+            this.type,
+            Date.now() - startedAt,
+            false
+          );
         }
         throw error;
       }
     }
 
     const integrationId = config?.integrationId || item.metadata?.integrationId;
+    const organizationId =
+      config?.organizationId || item.metadata?.organizationId;
     const siteId = config?.siteId || item.metadata?.siteId;
     if (!integrationId || !siteId) {
       throw new Error(
@@ -242,11 +478,11 @@ class SharePointAdapter implements ConnectorAdapter {
       );
     }
 
-    const token = await this.getAccessToken(integrationId);
+    const token = await this.getAccessToken(integrationId, organizationId);
     const startedAt = Date.now();
     let requestTracked = false;
     try {
-      const response = await fetch(
+      const response = await safeFetchWithRetry(
         `https://graph.microsoft.com/v1.0/sites/${siteId}/drive/items/${item.id}/content`,
         {
           headers: {
@@ -263,6 +499,12 @@ class SharePointAdapter implements ConnectorAdapter {
       requestTracked = true;
 
       if (!response.ok) {
+        const rawBody = await response.text().catch(() => "");
+        logger.warn("SharePoint file content request failed", {
+          itemId: item.id,
+          status: response.status,
+          upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+        });
         throw new Error(
           `SharePoint file content request failed (${response.status}) for ${item.id}`
         );
@@ -272,7 +514,11 @@ class SharePointAdapter implements ConnectorAdapter {
       return Buffer.from(bytes);
     } catch (error) {
       if (!requestTracked) {
-        metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+        metricsCollector.trackConnectorRequest(
+          this.type,
+          Date.now() - startedAt,
+          false
+        );
       }
       throw error;
     }
@@ -281,19 +527,23 @@ class SharePointAdapter implements ConnectorAdapter {
   private async graphJson<T>(
     integrationId: string,
     path: string,
-    schema?: z.ZodType<T>
+    schema?: z.ZodType<T>,
+    orgId?: string
   ): Promise<T> {
-    const token = await this.getAccessToken(integrationId);
+    const token = await this.getAccessToken(integrationId, orgId);
     const startedAt = Date.now();
     let requestTracked = false;
 
     try {
-      const response = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-      });
+      const response = await safeFetchWithRetry(
+        `https://graph.microsoft.com/v1.0${path}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          },
+        }
+      );
 
       metricsCollector.trackConnectorRequest(
         this.type,
@@ -303,9 +553,13 @@ class SharePointAdapter implements ConnectorAdapter {
       requestTracked = true;
 
       if (!response.ok) {
-        const text = await response.text();
+        const rawBody = await response.text().catch(() => "");
+        logger.warn("SharePoint Graph request failed", {
+          status: response.status,
+          upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+        });
         throw new Error(
-          `SharePoint Graph request failed (${response.status}): ${text.slice(0, 300)}`
+          `SharePoint Graph request failed (status ${response.status})`
         );
       }
 
@@ -324,7 +578,11 @@ class SharePointAdapter implements ConnectorAdapter {
       return parsed.data;
     } catch (error) {
       if (!requestTracked) {
-        metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+        metricsCollector.trackConnectorRequest(
+          this.type,
+          Date.now() - startedAt,
+          false
+        );
       }
       throw error;
     }
@@ -342,7 +600,7 @@ class SharePointAdapter implements ConnectorAdapter {
 class JiraAdapter implements ConnectorAdapter {
   type: ConnectorType = "jira";
 
-  async connect(_integrationId: string): Promise<boolean> {
+  async connect(_integrationId: string, _orgId?: string): Promise<boolean> {
     return true;
   }
 
@@ -391,7 +649,7 @@ class JiraAdapter implements ConnectorAdapter {
     let requestTracked = false;
     let data: JiraSearchResponse;
     try {
-      const response = await fetch(url, {
+      const response = await safeFetchWithRetry(url, {
         headers: {
           Accept: "application/json",
           Authorization: authHeader,
@@ -405,10 +663,12 @@ class JiraAdapter implements ConnectorAdapter {
       requestTracked = true;
 
       if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(
-          `Jira search failed (${response.status}): ${errorText.slice(0, 300)}`
-        );
+        const rawBody = await response.text().catch(() => "");
+        logger.warn("Jira search request failed", {
+          status: response.status,
+          upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+        });
+        throw new Error(`Jira search failed (status ${response.status})`);
       }
 
       const payload = await response.json();
@@ -421,7 +681,11 @@ class JiraAdapter implements ConnectorAdapter {
       data = parsed.data;
     } catch (error) {
       if (!requestTracked) {
-        metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+        metricsCollector.trackConnectorRequest(
+          this.type,
+          Date.now() - startedAt,
+          false
+        );
       }
       throw error;
     }
@@ -470,7 +734,7 @@ class JiraAdapter implements ConnectorAdapter {
     const startedAt = Date.now();
     let requestTracked = false;
     try {
-      const response = await fetch(
+      const response = await safeFetchWithRetry(
         `${baseUrl}/rest/api/3/issue/${encodeURIComponent(
           issueKey
         )}?fields=summary,description`,
@@ -489,6 +753,12 @@ class JiraAdapter implements ConnectorAdapter {
       requestTracked = true;
 
       if (!response.ok) {
+        const rawBody = await response.text().catch(() => "");
+        logger.warn("Jira issue fetch failed", {
+          issueKey,
+          status: response.status,
+          upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+        });
         return item.name;
       }
 
@@ -506,9 +776,13 @@ class JiraAdapter implements ConnectorAdapter {
       const summary = data.fields?.summary || issueKey;
       const description = this.extractJiraText(data.fields?.description);
       return [summary, description].filter(Boolean).join("\n\n");
-    } catch (_error) {
+    } catch {
       if (!requestTracked) {
-        metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+        metricsCollector.trackConnectorRequest(
+          this.type,
+          Date.now() - startedAt,
+          false
+        );
       }
       return item.name;
     }
@@ -566,7 +840,7 @@ class JiraAdapter implements ConnectorAdapter {
 class NotionAdapter implements ConnectorAdapter {
   type: ConnectorType = "notion";
 
-  async connect(_integrationId: string): Promise<boolean> {
+  async connect(_integrationId: string, _orgId?: string): Promise<boolean> {
     return true;
   }
 
@@ -724,7 +998,7 @@ class NotionAdapter implements ConnectorAdapter {
     let requestTracked = false;
 
     try {
-      const response = await fetch(`https://api.notion.com${path}`, {
+      const response = await safeFetchWithRetry(`https://api.notion.com${path}`, {
         method,
         headers: {
           Authorization: `Bearer ${token}`,
@@ -743,9 +1017,13 @@ class NotionAdapter implements ConnectorAdapter {
       requestTracked = true;
 
       if (!response.ok) {
-        const text = await response.text();
+        const rawBody = await response.text().catch(() => "");
+        logger.warn("Notion API request failed", {
+          status: response.status,
+          upstreamSummary: sanitizeUpstreamErrorBody(rawBody),
+        });
         throw new Error(
-          `Notion API request failed (${response.status}): ${text.slice(0, 300)}`
+          `Notion API request failed (status ${response.status})`
         );
       }
 
@@ -764,7 +1042,11 @@ class NotionAdapter implements ConnectorAdapter {
       return parsed.data;
     } catch (error) {
       if (!requestTracked) {
-        metricsCollector.trackConnectorRequest(this.type, Date.now() - startedAt, false);
+        metricsCollector.trackConnectorRequest(
+          this.type,
+          Date.now() - startedAt,
+          false
+        );
       }
       throw error;
     }
@@ -801,6 +1083,24 @@ class ConnectorService {
     scopeConfig: any,
     ipAddress: string = "unknown"
   ) {
+    const [integration] = await db
+      .select({ id: cloudIntegrations.id })
+      .from(cloudIntegrations)
+      .where(
+        and(
+          eq(cloudIntegrations.id, integrationId),
+          eq(cloudIntegrations.organizationId, orgId)
+        )
+      );
+
+    if (!integration) {
+      throw new NotFoundError(
+        `Cloud integration ${integrationId} not found for organization`
+      );
+    }
+
+    const encryptedScopeConfig = await this.encryptScopeConfig(scopeConfig);
+
     const [config] = await db
       .insert(connectorConfigs)
       .values({
@@ -808,7 +1108,7 @@ class ConnectorService {
         organizationId: orgId,
         name,
         connectorType: type,
-        scopeConfig,
+        scopeConfig: encryptedScopeConfig,
         syncMode: "manual",
       })
       .returning();
@@ -826,18 +1126,71 @@ class ConnectorService {
     return this.sanitizeConfig(config);
   }
 
+  private async encryptScopeConfig(value: any): Promise<any> {
+    if (Array.isArray(value)) {
+      return Promise.all(value.map((item) => this.encryptScopeConfig(item)));
+    }
+    if (value && typeof value === "object") {
+      if (isEncryptedFieldPayload(value)) {
+        return value;
+      }
+      const entries = await Promise.all(
+        Object.entries(value).map(async ([key, fieldValue]) => {
+          if (
+            isSensitiveScopeKey(key) &&
+            typeof fieldValue === "string" &&
+            fieldValue.length > 0
+          ) {
+            const encrypted = await encryptionService.encryptSensitiveField(
+              fieldValue,
+              DataClassification.RESTRICTED
+            );
+            return [key, encrypted] as const;
+          }
+          if (fieldValue && typeof fieldValue === "object") {
+            return [key, await this.encryptScopeConfig(fieldValue)] as const;
+          }
+          return [key, fieldValue] as const;
+        })
+      );
+      return Object.fromEntries(entries);
+    }
+    return value;
+  }
+
+  private async decryptScopeConfig(value: any): Promise<any> {
+    if (Array.isArray(value)) {
+      return Promise.all(value.map((item) => this.decryptScopeConfig(item)));
+    }
+    if (value && typeof value === "object") {
+      const entries = await Promise.all(
+        Object.entries(value).map(async ([key, fieldValue]) => {
+          if (isSensitiveScopeKey(key)) {
+            if (isEncryptedFieldPayload(fieldValue)) {
+              const decrypted = await encryptionService.decryptSensitiveField(
+                fieldValue,
+                DataClassification.RESTRICTED
+              );
+              return [key, decrypted] as const;
+            }
+            // Backward-compatible: legacy plaintext secret values pass through
+            if (typeof fieldValue === "string") {
+              return [key, fieldValue] as const;
+            }
+          }
+          if (fieldValue && typeof fieldValue === "object") {
+            return [key, await this.decryptScopeConfig(fieldValue)] as const;
+          }
+          return [key, fieldValue] as const;
+        })
+      );
+      return Object.fromEntries(entries);
+    }
+    return value;
+  }
+
   private sanitizeConfig(config: any) {
     if (!config) return null;
-
-    const secretKeys = [
-      "token",
-      "password",
-      "clientsecret",
-      "apikey",
-      "secret",
-      "authorization",
-      "bearer",
-    ];
 
     const redact = (value: any): any => {
       if (Array.isArray(value)) {
@@ -845,7 +1198,7 @@ class ConnectorService {
       }
       if (value && typeof value === "object") {
         const redactedEntries = Object.entries(value).map(([key, fieldValue]) => {
-          if (secretKeys.some((secretKey) => key.toLowerCase().includes(secretKey))) {
+          if (isSensitiveScopeKey(key)) {
             return [key, "********"] as const;
           }
 
@@ -894,9 +1247,14 @@ class ConnectorService {
       throw new Error("Snapshot ID is required for import");
     }
 
+    const decryptedScopeConfig = config.scopeConfig
+      ? await this.decryptScopeConfig(config.scopeConfig)
+      : {};
+
     const executionConfig = {
-      ...(config.scopeConfig || {}),
+      ...(decryptedScopeConfig || {}),
       integrationId: config.integrationId,
+      organizationId: config.organizationId,
     };
 
     await auditService.logEvent({
@@ -988,15 +1346,27 @@ class ConnectorService {
   }
 
   private async getIntegrationAccessToken(
-    integrationId: string
+    integrationId: string,
+    orgId?: string
   ): Promise<string> {
+    const whereClause = orgId
+      ? and(
+          eq(cloudIntegrations.id, integrationId),
+          eq(cloudIntegrations.organizationId, orgId)
+        )
+      : eq(cloudIntegrations.id, integrationId);
+
     const [integration] = await db
       .select()
       .from(cloudIntegrations)
-      .where(eq(cloudIntegrations.id, integrationId));
+      .where(whereClause);
 
     if (!integration) {
-      throw new Error(`Cloud integration ${integrationId} not found`);
+      throw new NotFoundError(
+        orgId
+          ? `Cloud integration ${integrationId} not found for organization`
+          : `Cloud integration ${integrationId} not found`
+      );
     }
 
     const encryptedData =

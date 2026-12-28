@@ -1,75 +1,7 @@
-﻿import { AuditLog } from "@shared/schema";
-import { randomUUID } from "crypto";
-
-export function buildAuditSignableData(log: Pick<AuditLog, "userId" | "organizationId" | "action" | "resourceType" | "resourceId" | "timestamp">): string {
-  const timestamp = log.timestamp ? new Date(log.timestamp).toISOString() : new Date(0).toISOString();
-  return JSON.stringify({
-    userId: log.userId,
-    orgId: log.organizationId,
-    action: log.action,
-    resource: `${log.resourceType}:${log.resourceId}`,
-    timestamp,
-  });
-}
-
-export function coerceLocalDateValue(value: unknown): Date | null | undefined {
-  if (value === undefined || value === null) {
-    return value;
-  }
-  if (value instanceof Date) {
-    return value;
-  }
-  if (typeof value === 'string' || typeof value === 'number') {
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-  }
-  return null;
-}
-
-export function coerceLocalBooleanValue(value: unknown, fallback: boolean): number {
-  if (typeof value === 'boolean') {
-    return value ? 1 : 0;
-  }
-  if (typeof value === 'number') {
-    return value === 0 ? 0 : 1;
-  }
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (normalized === 'true' || normalized === '1') {
-      return 1;
-    }
-    if (normalized === 'false' || normalized === '0' || normalized.length === 0) {
-      return 0;
-    }
-  }
-  return fallback ? 1 : 0;
-}
-
-export function normalizeLocalUserWriteValues(input: Record<string, unknown>): Record<string, unknown> {
-  const now = new Date();
-  return {
-    ...input,
-    id: typeof input.id === 'string' && input.id.trim().length > 0 ? input.id : randomUUID(),
-    role: typeof input.role === 'string' && input.role.trim().length > 0 ? input.role : 'user',
-    accountStatus: typeof input.accountStatus === 'string' && input.accountStatus.trim().length > 0
-      ? input.accountStatus
-      : 'pending_verification',
-    isActive: coerceLocalBooleanValue(input.isActive, true),
-    emailVerified: coerceLocalBooleanValue(input.emailVerified, false),
-    phoneVerified: coerceLocalBooleanValue(input.phoneVerified, false),
-    twoFactorEnabled: coerceLocalBooleanValue(input.twoFactorEnabled, false),
-    passkeyEnabled: coerceLocalBooleanValue(input.passkeyEnabled, false),
-    failedLoginAttempts: typeof input.failedLoginAttempts === 'number' && Number.isFinite(input.failedLoginAttempts)
-      ? input.failedLoginAttempts
-      : 0,
-    profilePreferences: input.profilePreferences ?? null,
-    notificationSettings: input.notificationSettings ?? null,
-    lastLoginAt: coerceLocalDateValue(input.lastLoginAt) ?? null,
-    accountLockedUntil: coerceLocalDateValue(input.accountLockedUntil) ?? null,
-    createdAt: coerceLocalDateValue(input.createdAt) ?? now,
-    updatedAt: coerceLocalDateValue(input.updatedAt) ?? now,
-  };
-}
+﻿import crypto from "crypto";
+import { db } from "../db";
+import type { AuditLog } from "@shared/schema";
+import { stableStringify } from "../utils/dataIntegrity";
 
 export interface UserFilters {
   search?: string;
@@ -83,7 +15,7 @@ export interface PaginationParams {
   page?: number;
   limit?: number;
   sortBy?: string;
-  sortOrder?: 'asc' | 'desc';
+  sortOrder?: "asc" | "desc";
 }
 
 export interface PaginatedResult<T> {
@@ -94,5 +26,134 @@ export interface PaginatedResult<T> {
   totalPages: number;
 }
 
+export const DEFAULT_PAGE_LIMIT = 25;
+export const MAX_PAGE_LIMIT = 100;
 
+export function normalizePagination(
+  pagination?: PaginationParams,
+  defaults?: { limit?: number; maxLimit?: number }
+): { page: number; limit: number; offset: number } {
+  const maxLimit = defaults?.maxLimit ?? MAX_PAGE_LIMIT;
+  const defaultLimit = Math.min(defaults?.limit ?? DEFAULT_PAGE_LIMIT, maxLimit);
 
+  const rawPage = Number(pagination?.page);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+
+  const rawLimit = Number(pagination?.limit);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.min(Math.floor(rawLimit), maxLimit)
+      : defaultLimit;
+
+  return {
+    page,
+    limit,
+    offset: (page - 1) * limit,
+  };
+}
+
+export function isTestEnvironment(): boolean {
+  return process.env.NODE_ENV === "test" || process.env.VITEST === "true";
+}
+
+/**
+ * Canonical forensic payload signed by HMAC for tamper-evident audit logs (CMP-C03).
+ * Uses deterministic key sorting (`stableStringify`) so JSONB column roundtrips
+ * through PostgreSQL never cause false-positive signature mismatches.
+ */
+export function buildAuditSignableData(
+  log: Pick<
+    AuditLog,
+    | "id"
+    | "userId"
+    | "organizationId"
+    | "action"
+    | "resourceType"
+    | "resourceId"
+    | "oldValues"
+    | "newValues"
+    | "ipAddress"
+    | "userAgent"
+    | "riskLevel"
+    | "additionalContext"
+    | "timestamp"
+  >
+): string {
+  const timestamp = log.timestamp
+    ? new Date(log.timestamp).toISOString()
+    : new Date(0).toISOString();
+
+  return stableStringify({
+    id: log.id ?? null,
+    userId: log.userId ?? null,
+    organizationId: log.organizationId ?? null,
+    action: log.action,
+    resourceType: log.resourceType,
+    resourceId: log.resourceId ?? null,
+    oldValues: log.oldValues ?? null,
+    newValues: log.newValues ?? null,
+    ipAddress: log.ipAddress ?? null,
+    userAgent: log.userAgent ?? null,
+    riskLevel: log.riskLevel ?? "low",
+    additionalContext: log.additionalContext ?? null,
+    timestamp,
+  });
+}
+
+/**
+ * Constant-time string comparison for HMAC signatures and secrets (SEC-M02).
+ */
+export function safeCompareStrings(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (a == null && b == null) {
+    return true;
+  }
+  if (a == null || b == null) {
+    return false;
+  }
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Strip `passwordHash` before returning user objects to API consumers (SEC-H04).
+ */
+export type SafeUser<T extends { passwordHash?: unknown } = { passwordHash?: unknown }> = Omit<
+  T,
+  "passwordHash"
+>;
+
+export function sanitizeUser<T extends { passwordHash?: unknown }>(user: T): SafeUser<T> {
+  const { passwordHash: _omitted, ...safe } = user;
+  return safe;
+}
+
+/**
+ * Execute `fn` inside a database transaction whenever the dbClient supports `.transaction()`.
+ * Always runs inside a real PostgreSQL/PGlite transaction in runtime and integration tests,
+ * while remaining resilient to lightweight unit-test DB mocks that omit `.transaction`.
+ */
+export async function runInTransaction<T>(
+  dbClient: typeof db,
+  fn: (tx: typeof db) => Promise<T>
+): Promise<T> {
+  const candidate = dbClient as unknown as {
+    transaction?: (cb: (tx: typeof db) => Promise<T>) => Promise<T>;
+  };
+  if (typeof candidate.transaction === "function") {
+    return await candidate.transaction(async (tx) => fn(tx));
+  }
+  return await fn(dbClient);
+}
+
+/**
+ * Deterministically map a `(namespace, key)` pair to two signed 32-bit integers
+ * suitable for `pg_advisory_xact_lock(int4, int4)` / `pg_try_advisory_lock(int4, int4)`.
+ */
+export function computeAdvisoryLockPair(namespace: string, key: string): [number, number] {
+  const digest = crypto.createHash("sha256").update(`${namespace}:${key}`).digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}

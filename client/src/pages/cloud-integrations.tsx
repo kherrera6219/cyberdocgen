@@ -3,28 +3,29 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { 
-  Cloud, 
-  Plus, 
-  RefreshCw, 
-  FileText, 
-  Shield, 
-  Download, 
+import { ErrorCard } from '@/components/ui/loading-error-states';
+import {
+  Cloud,
+  Plus,
+  RefreshCw,
+  FileText,
+  Shield,
+  Download,
   Eye,
   Settings,
   Trash2,
   AlertCircle,
-  CheckCircle,
-  Clock,
   Folder,
   FileSpreadsheet,
   Users,
   Layout,
   PenTool,
-  Search
 } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
+import { openExternalUrl } from '@/lib/safeUrl';
+import { formatLocalDate } from '@/i18n';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 import { useLocation } from 'wouter';
@@ -68,18 +69,24 @@ export default function CloudIntegrations() {
   const [selectedFileType, setSelectedFileType] = useState<string>('all');
 
   // Get user's cloud integrations
-  const { data: integrationsData, isLoading: integrationsLoading } = useQuery<{ integrations: CloudIntegration[] }>({
+  const {
+    data: integrationsData,
+    isLoading: integrationsLoading,
+    isError: integrationsError,
+    error: integrationsErrorObj,
+    refetch: refetchIntegrations,
+  } = useQuery<{ integrations: CloudIntegration[] }>({
     queryKey: ['/api/cloud/integrations'],
   });
 
   // Get cloud files
   const { data: filesData } = useQuery<{ files: CloudFile[] }>({
-    queryKey: ['/api/cloud/files', { 
+    queryKey: ['/api/cloud/files', {
       provider: selectedProvider !== 'all' ? selectedProvider : undefined,
       fileType: selectedFileType !== 'all' ? selectedFileType : undefined,
     }],
   });
-  
+
   // Get SharePoint Sites
   const { data: sharepointData, isLoading: sharepointLoading } = useQuery<{ sites: any[] }>({
     queryKey: ['/api/cloud/microsoft/sharepoint/sites'],
@@ -105,10 +112,10 @@ export default function CloudIntegrations() {
       queryClient.invalidateQueries({ queryKey: ['/api/cloud/files'] });
       queryClient.invalidateQueries({ queryKey: ['/api/cloud/integrations'] });
     },
-    onError: (error: any) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Sync Failed',
-        description: error.message || 'Failed to sync files',
+        description: getUserFriendlyErrorMessage(error, 'Failed to sync files.'),
         variant: 'destructive',
       });
     },
@@ -127,10 +134,10 @@ export default function CloudIntegrations() {
       queryClient.invalidateQueries({ queryKey: ['/api/cloud/integrations'] });
       queryClient.invalidateQueries({ queryKey: ['/api/cloud/files'] });
     },
-    onError: (error: any) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Delete Failed',
-        description: error.message || 'Failed to remove integration',
+        description: getUserFriendlyErrorMessage(error, 'Failed to remove integration.'),
         variant: 'destructive',
       });
     },
@@ -138,7 +145,7 @@ export default function CloudIntegrations() {
 
   // Adobe Sign mutation
   const adobeSignMutation = useMutation({
-    mutationFn: async (data: { documentId: string, recipientEmail: string, recipientName: string }) => {
+    mutationFn: async (data: { documentId: string; recipientEmail: string; recipientName: string }) => {
       return apiRequest('/api/cloud/adobe/sign', 'POST', data);
     },
     onSuccess: (data) => {
@@ -147,10 +154,10 @@ export default function CloudIntegrations() {
         description: `Signature request sent via Adobe Sign. Agreement ID: ${data.data.agreementId}`,
       });
     },
-    onError: (error: any) => {
+    onError: (error: unknown) => {
       toast({
         title: 'Sign Request Failed',
-        description: error.message || 'Failed to send signature request',
+        description: getUserFriendlyErrorMessage(error, 'Failed to send signature request.'),
         variant: 'destructive',
       });
     },
@@ -170,28 +177,6 @@ export default function CloudIntegrations() {
     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  };
-
-  const getProviderIcon = (provider: string) => {
-    switch (provider) {
-      case 'google_drive':
-        return <Folder className="w-4 h-4" />;
-      case 'onedrive':
-        return <FileText className="w-4 h-4" />;
-      default:
-        return <Cloud className="w-4 h-4" />;
-    }
-  };
-
-  const getProviderName = (provider: string) => {
-    switch (provider) {
-      case 'google_drive':
-        return 'Google Drive';
-      case 'onedrive':
-        return 'Microsoft OneDrive';
-      default:
-        return provider;
-    }
   };
 
   const getSyncStatusColor = (status: string) => {
@@ -229,7 +214,7 @@ export default function CloudIntegrations() {
         <div className="mb-6 sm:mb-8">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div className="flex items-center gap-3">
-              <Cloud className="h-6 w-6 sm:h-8 sm:w-8 text-blue-600 dark:text-blue-400 flex-shrink-0" />
+              <Cloud className="h-6 w-6 sm:h-8 sm:w-8 text-blue-600 dark:text-blue-400 flex-shrink-0" aria-hidden="true" />
               <div>
                 <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold">Cloud Integrations</h1>
                 <p className="text-sm sm:text-base text-gray-600 dark:text-gray-300">
@@ -237,7 +222,7 @@ export default function CloudIntegrations() {
                 </p>
               </div>
             </div>
-            
+
             {user.role === 'admin' && (
               <Button
                 variant="outline"
@@ -245,7 +230,7 @@ export default function CloudIntegrations() {
                 onClick={() => setLocation('/admin')}
                 className="flex items-center gap-2 self-start sm:self-auto"
               >
-                <Settings className="h-4 w-4" />
+                <Settings className="h-4 w-4" aria-hidden="true" />
                 <span className="hidden sm:inline">Admin Settings</span>
                 <span className="sm:hidden">Admin</span>
               </Button>
@@ -253,13 +238,23 @@ export default function CloudIntegrations() {
           </div>
         </div>
 
+        {integrationsError && (
+          <div className="mb-6">
+            <ErrorCard
+              title="Failed to load cloud integrations"
+              message={getUserFriendlyErrorMessage(integrationsErrorObj, 'Unable to load cloud storage connections.')}
+              onRetry={() => refetchIntegrations()}
+            />
+          </div>
+        )}
+
         <div className="grid gap-6">
           {/* Connection Cards */}
           <div className="grid md:grid-cols-2 gap-6">
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <Folder className="h-5 w-5" /> Google Drive
+                  <Folder className="h-5 w-5" aria-hidden="true" /> Google Drive
                 </CardTitle>
                 <CardDescription>
                   Access and secure your Google Drive documents
@@ -295,7 +290,7 @@ export default function CloudIntegrations() {
                         disabled={syncFilesMutation.isPending}
                         className="flex items-center gap-1"
                       >
-                        <RefreshCw className="h-3 w-3" />
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
                         Sync Files
                       </Button>
                       <Button
@@ -310,7 +305,7 @@ export default function CloudIntegrations() {
                         disabled={deleteIntegrationMutation.isPending}
                         className="flex items-center gap-1 text-red-600 hover:text-red-700"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
                         Disconnect
                       </Button>
                     </div>
@@ -321,7 +316,7 @@ export default function CloudIntegrations() {
                       Connect your Google Drive to access and secure your documents
                     </p>
                     <Button onClick={handleConnectGoogle} className="flex items-center gap-2">
-                      <Plus className="h-4 w-4" />
+                      <Plus className="h-4 w-4" aria-hidden="true" />
                       Connect Google Drive
                     </Button>
                   </div>
@@ -332,7 +327,7 @@ export default function CloudIntegrations() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <FileText className="h-5 w-5" /> Microsoft OneDrive
+                  <FileText className="h-5 w-5" aria-hidden="true" /> Microsoft OneDrive
                 </CardTitle>
                 <CardDescription>
                   Access and secure your OneDrive documents
@@ -368,7 +363,7 @@ export default function CloudIntegrations() {
                         disabled={syncFilesMutation.isPending}
                         className="flex items-center gap-1"
                       >
-                        <RefreshCw className="h-3 w-3" />
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
                         Sync Files
                       </Button>
                       <Button
@@ -383,7 +378,7 @@ export default function CloudIntegrations() {
                         disabled={deleteIntegrationMutation.isPending}
                         className="flex items-center gap-1 text-red-600 hover:text-red-700"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
                         Disconnect
                       </Button>
                     </div>
@@ -394,7 +389,7 @@ export default function CloudIntegrations() {
                       Connect your Microsoft OneDrive to access and secure your documents
                     </p>
                     <Button onClick={handleConnectMicrosoft} className="flex items-center gap-2">
-                      <Plus className="h-4 w-4" />
+                      <Plus className="h-4 w-4" aria-hidden="true" />
                       Connect OneDrive
                     </Button>
                   </div>
@@ -409,7 +404,7 @@ export default function CloudIntegrations() {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
-                    <Layout className="h-5 w-5 text-blue-600" /> SharePoint Sites
+                    <Layout className="h-5 w-5 text-blue-600" aria-hidden="true" /> SharePoint Sites
                   </CardTitle>
                   <CardDescription>
                     Browse and sync files from SharePoint sites
@@ -417,17 +412,22 @@ export default function CloudIntegrations() {
                 </CardHeader>
                 <CardContent>
                   {sharepointLoading ? (
-                    <div className="flex justify-center p-4"><RefreshCw className="h-6 w-6 animate-spin" /></div>
+                    <div className="flex justify-center p-4"><RefreshCw className="h-6 w-6 animate-spin" aria-hidden="true" /></div>
                   ) : sharepointData?.sites && sharepointData.sites.length > 0 ? (
                     <div className="space-y-2">
                       {sharepointData.sites.map(site => (
                         <div key={site.id} className="flex items-center justify-between p-2 border rounded hover:bg-gray-50 dark:hover:bg-gray-800">
                           <div className="flex items-center gap-2">
-                            <Folder className="h-4 w-4 text-blue-500" />
+                            <Folder className="h-4 w-4 text-blue-500" aria-hidden="true" />
                             <span className="text-sm font-medium">{site.displayName}</span>
                           </div>
-                          <Button size="sm" variant="ghost" onClick={() => window.open(site.webUrl, '_blank')}>
-                            <Eye className="h-3 w-3" />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`Open ${site.displayName}`}
+                            onClick={() => openExternalUrl(site.webUrl)}
+                          >
+                            <Eye className="h-3 w-3" aria-hidden="true" />
                           </Button>
                         </div>
                       ))}
@@ -441,7 +441,7 @@ export default function CloudIntegrations() {
               <Card>
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
-                    <Users className="h-5 w-5 text-indigo-600" /> Microsoft Teams
+                    <Users className="h-5 w-5 text-indigo-600" aria-hidden="true" /> Microsoft Teams
                   </CardTitle>
                   <CardDescription>
                     View and manage Teams collaboration channels
@@ -449,13 +449,13 @@ export default function CloudIntegrations() {
                 </CardHeader>
                 <CardContent>
                   {teamsLoading ? (
-                    <div className="flex justify-center p-4"><RefreshCw className="h-6 w-6 animate-spin" /></div>
+                    <div className="flex justify-center p-4"><RefreshCw className="h-6 w-6 animate-spin" aria-hidden="true" /></div>
                   ) : teamsData?.teams && teamsData.teams.length > 0 ? (
                     <div className="space-y-2">
                       {teamsData.teams.map(team => (
                         <div key={team.id} className="flex items-center justify-between p-2 border rounded hover:bg-gray-50 dark:hover:bg-gray-800">
                           <div className="flex items-center gap-2">
-                            <Users className="h-4 w-4 text-indigo-500" />
+                            <Users className="h-4 w-4 text-indigo-500" aria-hidden="true" />
                             <span className="text-sm font-medium">{team.displayName}</span>
                           </div>
                           <Badge variant="outline" className="text-[10px]">Active</Badge>
@@ -475,7 +475,7 @@ export default function CloudIntegrations() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <FileText className="h-5 w-5" />
+                  <FileText className="h-5 w-5" aria-hidden="true" />
                   Cloud Files
                 </CardTitle>
                 <CardDescription>
@@ -486,11 +486,12 @@ export default function CloudIntegrations() {
                 {/* Filters */}
                 <div className="flex flex-wrap gap-4 mb-6">
                   <div className="flex items-center gap-2">
-                    <label className="text-sm font-medium">Provider:</label>
+                    <label htmlFor="cloud-provider-filter" className="text-sm font-medium">Provider:</label>
                     <select
+                      id="cloud-provider-filter"
                       value={selectedProvider}
                       onChange={(e) => setSelectedProvider(e.target.value)}
-                      className="px-3 py-1 border border-gray-300 rounded text-sm"
+                      className="px-3 py-1 border border-gray-300 dark:border-gray-700 dark:bg-gray-900 rounded text-sm"
                       title="Filter by cloud provider"
                     >
                       <option value="all">All Providers</option>
@@ -498,13 +499,14 @@ export default function CloudIntegrations() {
                       <option value="onedrive">OneDrive</option>
                     </select>
                   </div>
-                  
+
                   <div className="flex items-center gap-2">
-                    <label className="text-sm font-medium">Type:</label>
+                    <label htmlFor="cloud-file-type-filter" className="text-sm font-medium">Type:</label>
                     <select
+                      id="cloud-file-type-filter"
                       value={selectedFileType}
                       onChange={(e) => setSelectedFileType(e.target.value)}
-                      className="px-3 py-1 border border-gray-300 rounded text-sm"
+                      className="px-3 py-1 border border-gray-300 dark:border-gray-700 dark:bg-gray-900 rounded text-sm"
                       title="Filter by file type"
                     >
                       <option value="all">All Files</option>
@@ -522,16 +524,16 @@ export default function CloudIntegrations() {
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-3">
                           <div className="w-10 h-10 bg-gray-100 dark:bg-gray-800 rounded-lg flex items-center justify-center">
-                            {file.fileType === 'pdf' ? <FileText className="h-5 w-5 text-red-500" /> : 
-                             file.fileType === 'docx' ? <FileText className="h-5 w-5 text-blue-500" /> : 
-                             file.fileType === 'xlsx' ? <FileSpreadsheet className="h-5 w-5 text-green-500" /> : <Folder className="h-5 w-5 text-yellow-500" />}
+                            {file.fileType === 'pdf' ? <FileText className="h-5 w-5 text-red-500" aria-hidden="true" /> :
+                             file.fileType === 'docx' ? <FileText className="h-5 w-5 text-blue-500" aria-hidden="true" /> :
+                             file.fileType === 'xlsx' ? <FileSpreadsheet className="h-5 w-5 text-green-500" aria-hidden="true" /> : <Folder className="h-5 w-5 text-yellow-500" aria-hidden="true" />}
                           </div>
                           <div>
                             <h3 className="font-semibold">{file.fileName}</h3>
                             <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
                               <span>{formatFileSize(file.fileSize)}</span>
                               <span>•</span>
-                              <span>Modified {new Date(file.lastModified).toLocaleDateString()}</span>
+                              <span>Modified {formatLocalDate(file.lastModified)}</span>
                             </div>
                             <div className="flex items-center gap-2 mt-1">
                               <Badge variant={getSecurityLevelColor(file.securityLevel)}>
@@ -539,39 +541,39 @@ export default function CloudIntegrations() {
                               </Badge>
                               {file.isSecurityLocked && (
                                 <Badge variant="secondary">
-                                  <Shield className="h-3 w-3 mr-1" />
+                                  <Shield className="h-3 w-3 mr-1" aria-hidden="true" />
                                   Secured
                                 </Badge>
                               )}
                             </div>
                           </div>
                         </div>
-                        
+
                         <div className="flex items-center gap-2">
                           {file.webViewUrl && (
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => window.open(file.webViewUrl, '_blank')}
+                              onClick={() => openExternalUrl(file.webViewUrl)}
                               className="flex items-center gap-1"
                             >
-                              <Eye className="h-3 w-3" />
+                              <Eye className="h-3 w-3" aria-hidden="true" />
                               View
                             </Button>
                           )}
-                          
+
                           {file.permissions.canDownload && file.downloadUrl && (
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => window.open(file.downloadUrl, '_blank')}
+                              onClick={() => openExternalUrl(file.downloadUrl)}
                               className="flex items-center gap-1"
                             >
-                              <Download className="h-3 w-3" />
+                              <Download className="h-3 w-3" aria-hidden="true" />
                               Download
                             </Button>
                           )}
-                          
+
                           {file.fileType === 'pdf' && (
                             <div className="flex items-center gap-2">
                               <Button
@@ -583,14 +585,14 @@ export default function CloudIntegrations() {
                                     adobeSignMutation.mutate({
                                       documentId: file.id,
                                       recipientEmail: email,
-                                      recipientName: email.split('@')[0]
+                                      recipientName: email.split('@')[0],
                                     });
                                   }
                                 }}
                                 disabled={adobeSignMutation.isPending}
                                 className="flex items-center gap-1 text-purple-600 border-purple-200 hover:bg-purple-50"
                               >
-                                <PenTool className="h-3 w-3" />
+                                <PenTool className="h-3 w-3" aria-hidden="true" />
                                 Sign
                               </Button>
                               <Button
@@ -598,7 +600,7 @@ export default function CloudIntegrations() {
                                 variant="outline"
                                 className="flex items-center gap-1"
                               >
-                                <Shield className="h-3 w-3" />
+                                <Shield className="h-3 w-3" aria-hidden="true" />
                                 Secure
                               </Button>
                             </div>
@@ -616,17 +618,17 @@ export default function CloudIntegrations() {
           {!integrationsLoading && (!integrationsData?.integrations || integrationsData.integrations.length === 0) && (
             <Card>
               <CardContent className="text-center py-12">
-                <Cloud className="h-16 w-16 mx-auto text-gray-400 mb-4" />
+                <Cloud className="h-16 w-16 mx-auto text-gray-400 mb-4" aria-hidden="true" />
                 <h3 className="text-lg font-semibold mb-2">No Cloud Integrations</h3>
                 <p className="text-gray-600 dark:text-gray-300 mb-6">
                   Connect your Google Drive or Microsoft OneDrive to get started
                 </p>
                 <div className="flex justify-center gap-4">
                   <Button onClick={handleConnectGoogle} className="flex items-center gap-2">
-                    <Folder className="h-4 w-4" /> Connect Google Drive
+                    <Folder className="h-4 w-4" aria-hidden="true" /> Connect Google Drive
                   </Button>
                   <Button onClick={handleConnectMicrosoft} variant="outline" className="flex items-center gap-2">
-                    <FileText className="h-4 w-4" /> Connect OneDrive
+                    <FileText className="h-4 w-4" aria-hidden="true" /> Connect OneDrive
                   </Button>
                 </div>
               </CardContent>
@@ -636,7 +638,7 @@ export default function CloudIntegrations() {
           {/* Admin Notice - shown to admins when integrations may not be configured */}
           {user.role === 'admin' && integrationsData?.integrations?.length === 0 && (
             <Alert>
-              <AlertCircle className="h-4 w-4" />
+              <AlertCircle className="h-4 w-4" aria-hidden="true" />
               <AlertDescription>
                 Cloud integrations require OAuth credentials to be configured.
                 <Button

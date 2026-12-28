@@ -1,6 +1,6 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { FileText, CheckCircle } from "lucide-react";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 
 interface RecentDocumentsProps {
   documents: Document[];

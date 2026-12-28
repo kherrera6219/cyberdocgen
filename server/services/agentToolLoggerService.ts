@@ -1,10 +1,27 @@
 import crypto from "crypto";
 import { storage } from "../storage";
 import { logger } from "../utils/logger";
-
-const LEDGER_HMAC_SECRET = process.env.AUDIT_LOG_SECRET || "grc-tamper-proof-ledger-ephemeral-key";
+import { resolveAuditLogSecret } from "../utils/auditSignature";
 
 export class AgentToolLoggerService {
+  /**
+   * Build the canonical signable payload for an agent tool execution record.
+   */
+  private buildHmacPayload(params: {
+    organizationId: string;
+    agentId: string;
+    agentName: string;
+    toolName: string;
+    inputs: any;
+    outputs: any;
+    status: string;
+    durationMs: number;
+  }): string {
+    const inputsStr = JSON.stringify(params.inputs || {});
+    const outputsStr = JSON.stringify(params.outputs || {});
+    return `${params.organizationId}:${params.agentId}:${params.agentName}:${params.toolName}:${inputsStr}:${outputsStr}:${params.status}:${params.durationMs}`;
+  }
+
   /**
    * Log an automated agent tool execution in our tamper-proof compliance ledger
    */
@@ -20,12 +37,10 @@ export class AgentToolLoggerService {
     ipAddress?: string;
   }) {
     try {
-      const inputsStr = JSON.stringify(params.inputs || {});
-      const outputsStr = JSON.stringify(params.outputs || {});
-      
-      // Calculate HMAC-SHA256 integrity seal
-      const hmacPayload = `${params.organizationId}:${params.agentId}:${params.agentName}:${params.toolName}:${inputsStr}:${outputsStr}:${params.status}:${params.durationMs}`;
-      const hmacSeal = crypto.createHmac("sha256", LEDGER_HMAC_SECRET)
+      // Lazily resolve AUDIT_LOG_SECRET via resolveAuditLogSecret() (CFG-02: fails closed in cloud prod, no hardcoded fallback).
+      const hmacPayload = this.buildHmacPayload(params);
+      const hmacSeal = crypto
+        .createHmac("sha256", resolveAuditLogSecret())
         .update(hmacPayload)
         .digest("hex");
 
@@ -56,17 +71,27 @@ export class AgentToolLoggerService {
   }
 
   /**
-   * Verify the integrity of a tool log record
+   * Verify the integrity of a tool log record using timing-safe comparison
    */
   verifyLogIntegrity(log: any): boolean {
     try {
-      const inputsStr = JSON.stringify(log.inputs || {});
-      const outputsStr = JSON.stringify(log.outputs || {});
-      const hmacPayload = `${log.organizationId}:${log.agentId}:${log.agentName}:${log.toolName}:${inputsStr}:${outputsStr}:${log.status}:${log.durationMs}`;
-      const calculatedSeal = crypto.createHmac("sha256", LEDGER_HMAC_SECRET)
+      if (!log || typeof log.hmacSeal !== "string" || log.hmacSeal.length === 0) {
+        return false;
+      }
+
+      const hmacPayload = this.buildHmacPayload(log);
+      const calculatedSeal = crypto
+        .createHmac("sha256", resolveAuditLogSecret())
         .update(hmacPayload)
         .digest("hex");
-      return calculatedSeal === log.hmacSeal;
+
+      const expectedBuf = Buffer.from(calculatedSeal, "utf8");
+      const actualBuf = Buffer.from(log.hmacSeal, "utf8");
+      if (expectedBuf.length !== actualBuf.length) {
+        return false;
+      }
+
+      return crypto.timingSafeEqual(expectedBuf, actualBuf);
     } catch {
       return false;
     }

@@ -10,7 +10,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Shield, Mail, MapPin, MessageSquare, Send, Clock, CheckCircle } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { PublicFooter, PublicHeader } from "@/components/layout/PublicHeader";
-import { getCsrfTokenFromCookie } from "@/lib/queryClient";
+import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
 
 export default function Contact() {
   const { toast } = useToast();
@@ -21,44 +22,29 @@ export default function Contact() {
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setIsSubmitting(true);
-    
+
     const formData = new FormData(e.currentTarget);
     const data = {
       firstName: formData.get("firstName") as string,
       lastName: formData.get("lastName") as string,
       email: formData.get("email") as string,
       company: formData.get("company") as string,
-      subject: subject,
+      subject,
       message: formData.get("message") as string,
     };
-    
-    try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const csrfToken = getCsrfTokenFromCookie();
-      if (csrfToken) {
-        headers["X-CSRF-Token"] = csrfToken;
-      }
 
-      const response = await fetch("/api/contact-messages", {
-        method: "POST",
-        headers,
-        credentials: "include",
-        body: JSON.stringify(data),
-      });
-      
-      if (!response.ok) {
-        throw new Error("Failed to submit form");
-      }
-      
+    try {
+      await apiRequest("/api/contact-messages", "POST", data);
+
       setSubmitted(true);
       toast({
         title: "Message sent",
         description: "We'll get back to you within 24 hours.",
       });
-    } catch (error) {
+    } catch (error: unknown) {
       toast({
         title: "Error",
-        description: "Failed to send message. Please try again.",
+        description: getUserFriendlyErrorMessage(error, "Failed to send message. Please try again."),
         variant: "destructive",
       });
     } finally {
@@ -96,12 +82,12 @@ export default function Contact() {
             {/* Contact Info */}
             <div className="lg:col-span-1">
               <h2 className="text-2xl font-bold text-foreground mb-6">Contact Information</h2>
-              
+
               {/* Company Card */}
               <Card className="border-0 bg-gradient-to-br from-blue-50 to-purple-50 dark:from-gray-800 dark:to-gray-700 shadow-sm mb-6">
                 <CardContent className="pt-6">
                   <div className="flex items-center gap-3 mb-4">
-                    <Shield className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+                    <Shield className="h-8 w-8 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                     <div>
                       <p className="font-bold text-foreground">Lucentry.AI</p>
                       <p className="text-sm text-muted-foreground">CyberDocGen</p>
@@ -114,7 +100,7 @@ export default function Contact() {
                 {contactInfo.map((item, index) => (
                   <div key={index} className="flex items-start gap-4">
                     <div className="p-3 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
-                      <item.icon className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+                      <item.icon className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                     </div>
                     <div>
                       <p className="font-medium text-foreground">{item.title}</p>
@@ -134,11 +120,11 @@ export default function Contact() {
                 <h3 className="text-lg font-semibold text-foreground mb-4">Quick Links</h3>
                 <div className="space-y-3">
                   <Link href="/pricing" className="flex items-center gap-2 text-muted-foreground hover:text-blue-600 dark:hover:text-blue-400">
-                    <MessageSquare className="h-4 w-4" />
+                    <MessageSquare className="h-4 w-4" aria-hidden="true" />
                     <span>View Pricing Plans</span>
                   </Link>
                   <Link href="/features" className="flex items-center gap-2 text-muted-foreground hover:text-blue-600 dark:hover:text-blue-400">
-                    <MessageSquare className="h-4 w-4" />
+                    <MessageSquare className="h-4 w-4" aria-hidden="true" />
                     <span>Explore Features</span>
                   </Link>
                 </div>
@@ -158,7 +144,7 @@ export default function Contact() {
                   {submitted ? (
                     <div className="text-center py-12">
                       <div className="mx-auto mb-4 p-4 bg-green-100 dark:bg-green-900/30 rounded-full w-fit">
-                        <CheckCircle className="h-12 w-12 text-green-600 dark:text-green-400" />
+                        <CheckCircle className="h-12 w-12 text-green-600 dark:text-green-400" aria-hidden="true" />
                       </div>
                       <h3 className="text-xl font-semibold text-foreground mb-2">Message Sent!</h3>
                       <p className="text-muted-foreground mb-6">
@@ -210,10 +196,10 @@ export default function Contact() {
 
                       <div className="space-y-2">
                         <Label htmlFor="message">Message</Label>
-                        <Textarea 
+                        <Textarea
                           id="message"
                           name="message"
-                          required 
+                          required
                           placeholder="Tell us more about your compliance needs..."
                           className="min-h-[150px]"
                           data-testid="input-message"
@@ -226,7 +212,7 @@ export default function Contact() {
                         ) : (
                           <>
                             Send Message
-                            <Send className="ml-2 h-4 w-4" />
+                            <Send className="ml-2 h-4 w-4" aria-hidden="true" />
                           </>
                         )}
                       </Button>
@@ -243,4 +229,3 @@ export default function Contact() {
     </div>
   );
 }
-

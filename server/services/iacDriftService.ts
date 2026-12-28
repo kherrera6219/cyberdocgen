@@ -1,9 +1,10 @@
 /**
  * Living SSP & IaC / Terraform Drift Detection Engine
- * 
- * Ingests Terraform HCL and State files, extracts security posture,
- * checks for divergence against active control claims, and produces
- * automated documentation patches with AI diffs.
+ *
+ * Ingests Terraform HCL and State files, strips sensitive secret attributes
+ * immediately upon parse, extracts security posture, checks for divergence
+ * against active control claims, and produces automated documentation patches
+ * with AI diffs.
  */
 
 import { logger } from "../utils/logger";
@@ -45,9 +46,56 @@ export interface DriftAnalysisReport {
   complianceScore: number; // 0 - 100
 }
 
+const SENSITIVE_KEY_PATTERNS = [
+  "password",
+  "secret",
+  "private_key",
+  "token",
+  "key_material",
+  "access_key",
+  "secret_key",
+  "connection_string",
+  "client_secret",
+  "api_key",
+  "auth_token",
+  "certificate_key",
+  "signing_key",
+  "master_password",
+] as const;
+
+const MAX_SANITIZE_DEPTH = 50;
+
+function isSensitiveAttributeKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return SENSITIVE_KEY_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+/**
+ * Recursively strips sensitive keys from parsed Terraform state / HCL attributes
+ * so plaintext cloud credentials are never retained in memory, returned, or persisted.
+ */
+function stripSensitiveAttributes<T>(value: T, depth: number = 0): T {
+  if (depth > MAX_SANITIZE_DEPTH || value === null || typeof value !== "object") {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveAttributes(item, depth + 1)) as unknown as T;
+  }
+
+  const sanitized: Record<string, any> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (isSensitiveAttributeKey(key)) {
+      continue;
+    }
+    sanitized[key] = stripSensitiveAttributes(val, depth + 1);
+  }
+  return sanitized as T;
+}
+
 export class IacDriftService {
   /**
-   * Parse Terraform JSON state format (.tfstate)
+   * Parse Terraform JSON state format (.tfstate) while immediately stripping sensitive keys
    */
   parseTerraformState(stateJsonString: string): ParsedCloudResource[] {
     try {
@@ -70,13 +118,15 @@ export class IacDriftService {
         if (Array.isArray(res.instances)) {
           for (let i = 0; i < res.instances.length; i++) {
             const inst = res.instances[i];
-            const attrs = inst.attributes || {};
+            const rawAttrs = inst?.attributes && typeof inst.attributes === "object" ? inst.attributes : {};
+            const sanitizedAttrs = stripSensitiveAttributes<Record<string, any>>(rawAttrs);
+
             resources.push({
-              id: attrs.id || attrs.arn || `${type}.${name}[${i}]`,
+              id: sanitizedAttrs.id || sanitizedAttrs.arn || `${type}.${name}[${i}]`,
               type,
               name,
               provider,
-              attributes: attrs,
+              attributes: sanitizedAttrs,
             });
           }
         }
@@ -104,14 +154,14 @@ export class IacDriftService {
 
       const attributes: Record<string, any> = {};
 
-      // Basic regex attribute extraction
+      // Basic regex attribute extraction (skip sensitive keys immediately)
       const lines = body.split("\n");
       for (const line of lines) {
         const parts = line.split("=");
         if (parts.length >= 2) {
           const key = parts[0].trim();
           const val = parts.slice(1).join("=").trim().replace(/[",]/g, "");
-          if (key && val) {
+          if (key && val && !isSensitiveAttributeKey(key)) {
             attributes[key] = val;
           }
         }

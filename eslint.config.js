@@ -32,10 +32,10 @@ export default [js.configs.recommended, {
   rules: {
     ...typescript.configs.recommended.rules,
     ...reactHooks.configs.recommended.rules,
-    '@typescript-eslint/no-unused-vars': 'off',
+    '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
     '@typescript-eslint/no-explicit-any': 'off',
     '@typescript-eslint/no-unnecessary-type-assertion': 'off',
-    'security/detect-object-injection': 'off',
+    'security/detect-object-injection': 'warn',
     'security/detect-non-literal-regexp': 'warn',
     'security/detect-unsafe-regex': 'warn',
     'no-console': 'off',
@@ -44,6 +44,23 @@ export default [js.configs.recommended, {
     'no-duplicate-imports': 'warn',
     'no-unused-expressions': 'warn',
     'no-undef': 'off',
+  },
+}, {
+  files: ['server/routes/**/*.ts'],
+  rules: {
+    // Progressive architectural boundary (ARCH-06): keep as warn until Wave 2/3 completes repository migration.
+    'no-restricted-imports': ['warn', {
+      paths: [
+        {
+          name: '../db',
+          message: 'Route modules should delegate data access to repositories/services instead of importing ../db directly (ARCH-06).',
+        },
+        {
+          name: '../../db',
+          message: 'Route modules should delegate data access to repositories/services instead of importing ../../db directly (ARCH-06).',
+        },
+      ],
+    }],
   },
 }, {
   files: ['client/**/*.{ts,tsx}'],
@@ -66,7 +83,9 @@ export default [js.configs.recommended, {
     'client/public/sw.js',
     'client/src/stories/**',
     '.storybook/**',
-    'scratch/**'
+    'scratch/**',
+    'uploads/**',
+    '.pgdata-test-*/**'
   ],
 }, {
   files: ['public/sw.js'],

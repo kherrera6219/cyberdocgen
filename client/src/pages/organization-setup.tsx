@@ -12,14 +12,18 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import { Building, Users, Plus, Settings, Globe, Mail } from "lucide-react";
-import { insertOrganizationSchema, type Organization } from "@shared/schema";
+import type { Organization } from "@shared/types/schema";
 import { z } from "zod";
 
-
-
-const formSchema = insertOrganizationSchema.extend({
+const formSchema = z.object({
+  name: z.string().min(1, "Organization name is required"),
   slug: z.string().min(3).max(50).regex(/^[a-z0-9-]+$/, "Slug can only contain lowercase letters, numbers, and hyphens"),
+  description: z.string().nullable().optional(),
+  website: z.string().nullable().optional(),
+  contactEmail: z.string().nullable().optional(),
 });
 
 type FormData = z.infer<typeof formSchema>;
@@ -40,7 +44,7 @@ export function OrganizationSetup() {
     },
   });
 
-  const { data: rawOrgs, isLoading } = useQuery<any>({
+  const { data: rawOrgs, isLoading, isError, error, refetch } = useQuery<any>({
     queryKey: ["/api/organizations"],
   });
 
@@ -63,10 +67,10 @@ export function OrganizationSetup() {
       setIsCreating(false);
       form.reset();
     },
-    onError: () => {
+    onError: (err: unknown) => {
       toast({
         title: "Error",
-        description: "Failed to create organization. Please try again.",
+        description: getUserFriendlyErrorMessage(err, "Failed to create organization. Please try again."),
         variant: "destructive",
       });
     },
@@ -99,6 +103,19 @@ export function OrganizationSetup() {
           <h2 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">Loading Organizations...</h2>
           <p className="text-gray-600 dark:text-gray-300">Please wait while we fetch your information.</p>
         </div>
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-3xl font-bold text-gray-900 dark:text-white">Organizations</h1>
+        <ErrorCard
+          title="Failed to load organizations"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch your organizations.")}
+          onRetry={() => refetch()}
+        />
       </div>
     );
   }

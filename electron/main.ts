@@ -1,31 +1,85 @@
 /**
  * Electron Main Process
- * Sprint 2-3: Desktop Integration, Hardening & Auto-Updates
+ * Enterprise Hardened Desktop Runtime, IPC Sandbox & Crash Recovery
  *
  * Security features:
- * - Content Security Policy
- * - IPC validation
- * - Localhost binding verification
- * - Path traversal prevention
+ * - Strict Content Security Policy (with form-action 'self')
+ * - Per-launch random LOCAL_IPC_TOKEN injected via session webRequest
+ * - OS-backed safeStorage local backend secrets (ENCRYPTION_KEY, DATA_INTEGRITY_SECRET, AUDIT_LOG_SECRET)
+ * - Isolated exports-only file IPC sandbox with size, extension, symlink, and protected-dir checks
+ * - Strict URL origin enforcement on will-navigate
+ * - DevTools disabled in packaged production builds
  *
- * Desktop features:
- * - Window state persistence
- * - Native menus and shortcuts
- * - System tray integration
- * - Auto-update mechanism (Sprint 3)
+ * Reliability features:
+ * - Electron crashReporter + process-level uncaughtException/unhandledRejection handlers
+ * - Renderer (render-process-gone) and child process (child-process-gone) recovery
+ * - Bounded exponential-backoff backend auto-restart (max 3 retries)
+ * - Graceful backend shutdown with 5s PGlite drain before fallback termination
+ * - Legacy userData migration from `rest-express` -> `cyberdocgen`
  */
 
-import { app, BrowserWindow, shell, Menu, Tray, nativeImage, ipcMain, dialog, utilityProcess, type IpcMainInvokeEvent } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  crashReporter,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  safeStorage,
+  session,
+  shell,
+  Tray,
+  utilityProcess,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import electronUpdater from 'electron-updater';
 const { autoUpdater } = electronUpdater;
+import crypto from 'crypto';
+import fs from 'fs';
+import { createServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import fs from 'fs';
 import { startupLogger } from './startup-logger.js';
 import { resolveLocalBackendSecrets } from './local-backend-secrets.js';
+import type { ElectronAppInfo, ElectronBackendStatus } from '../shared/types/electron.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const CANONICAL_APP_NAME = 'cyberdocgen';
+const LEGACY_APP_NAME = 'rest-express';
+const LEGACY_MIGRATION_MARKER = '.migrated-from-rest-express';
+const EXPORTS_SUBDIR = 'exports';
+const MAX_IPC_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+const DENIED_USER_DATA_DIRS = new Set(['security', 'pgdata', 'settings', 'logs']);
+const ALLOWED_IPC_FILE_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.csv',
+  '.html',
+  '.htm',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.rego',
+  '.tf',
+  '.oscal',
+]);
+const BACKUP_FILE_FILTERS: Electron.FileFilter[] = [
+  { name: 'CyberDocGen Backups (*.tar.gz, *.pgbackup)', extensions: ['tar.gz', 'pgbackup', 'gz'] },
+  { name: 'All Files', extensions: ['*'] },
+];
+
+const MAX_BACKEND_RESTART_ATTEMPTS = 3;
+const BACKEND_RESTART_BASE_DELAY_MS = 1000;
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 5000;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -33,15 +87,149 @@ let serverProcess: Electron.UtilityProcess | null = null;
 let serverProcessExited = false;
 let serverProcessExitCode: number | null = null;
 let serverStartupTimeoutHandle: NodeJS.Timeout | null = null;
+let autoUpdaterInitialTimeout: NodeJS.Timeout | null = null;
+let autoUpdaterInterval: NodeJS.Timeout | null = null;
+let backendRestartTimer: NodeJS.Timeout | null = null;
 
-// Configure local mode environment variables for the backend
-// This must be done before the backend server starts
 let currentServerPort = 5231;
+let localIpcToken: string | null = null;
+let backendReady = false;
+let backendRestartAttempts = 0;
+let isQuitting = false;
+let isShutdownInProgress = false;
+let isShutdownComplete = false;
+let isHandlingFatalException = false;
+let sessionSecurityConfigured = false;
 
-startupLogger.info('Local mode configured', {
-  userDataPath: app.getPath('userData'),
-  initialPort: currentServerPort
-});
+/**
+ * CFG-14: Standardize userData directory on `cyberdocgen` and perform a safe,
+ * one-time copy migration if existing data lives under legacy `rest-express`.
+ * Must run before `app.whenReady()`.
+ */
+function configureCanonicalUserDataPath(): void {
+  try {
+    const appDataRoot = app.getPath('appData');
+    const canonicalUserData = path.join(appDataRoot, CANONICAL_APP_NAME);
+    const legacyUserData = path.join(appDataRoot, LEGACY_APP_NAME);
+
+    if (app.getName() !== CANONICAL_APP_NAME) {
+      app.setName(CANONICAL_APP_NAME);
+    }
+    if (path.resolve(app.getPath('userData')) !== path.resolve(canonicalUserData)) {
+      app.setPath('userData', canonicalUserData);
+    }
+
+    const markerPath = path.join(canonicalUserData, LEGACY_MIGRATION_MARKER);
+    const hasLegacyDir = fs.existsSync(legacyUserData);
+    const hasCanonicalData =
+      fs.existsSync(path.join(canonicalUserData, 'pgdata'))
+      || fs.existsSync(path.join(canonicalUserData, 'security'))
+      || fs.existsSync(markerPath);
+
+    if (hasLegacyDir && !hasCanonicalData) {
+      fs.mkdirSync(canonicalUserData, { recursive: true });
+      const itemsToMigrate = ['pgdata', 'security', 'settings', 'storage', 'exports', 'window-state.json'];
+      const migratedItems: string[] = [];
+
+      for (const item of itemsToMigrate) {
+        const sourcePath = path.join(legacyUserData, item);
+        const destPath = path.join(canonicalUserData, item);
+        if (fs.existsSync(sourcePath) && !fs.existsSync(destPath)) {
+          fs.cpSync(sourcePath, destPath, { recursive: true });
+          migratedItems.push(item);
+        }
+      }
+
+      fs.writeFileSync(
+        markerPath,
+        JSON.stringify(
+          {
+            migratedAt: new Date().toISOString(),
+            from: legacyUserData,
+            items: migratedItems,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+  } catch (error) {
+    console.error('[Electron] Legacy userData path migration warning:', error);
+  }
+}
+
+/**
+ * EHR-02: Initialize Electron local crashReporter (no external upload in local-first mode)
+ * and register process-level crash handlers.
+ */
+function initializeCrashHandling(): void {
+  try {
+    crashReporter.start({
+      productName: 'CyberDocGen',
+      companyName: 'CyberDocGen',
+      uploadToServer: false,
+      compress: true,
+    });
+  } catch (error) {
+    console.error('[Electron] Failed to start crashReporter:', error);
+  }
+
+  process.on('uncaughtException', (error: Error) => {
+    startupLogger.error('Uncaught exception in Electron main process', {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+    });
+
+    if (isHandlingFatalException) {
+      return;
+    }
+    isHandlingFatalException = true;
+    isQuitting = true;
+
+    void (async () => {
+      try {
+        if (app.isReady()) {
+          dialog.showErrorBox(
+            'Unexpected Error',
+            `CyberDocGen encountered a fatal error and needs to close.\n\nDetail: ${error.message}\nLog file: ${startupLogger.getLogPath()}`,
+          );
+        }
+        cleanupTimers();
+        await stopServerGracefully(GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+        removePidFile();
+        await startupLogger.close();
+      } catch {
+        // Best-effort cleanup before fail-fast exit
+      } finally {
+        process.exit(1);
+      }
+    })();
+  });
+
+  process.on('unhandledRejection', (reason: unknown) => {
+    startupLogger.error('Unhandled promise rejection in Electron main process', {
+      reason: reason instanceof Error
+        ? { name: reason.name, message: reason.message, stack: reason.stack }
+        : String(reason),
+    });
+  });
+
+  app.on('child-process-gone', (_event, details) => {
+    startupLogger.error('Electron child process exited unexpectedly', {
+      type: details.type,
+      reason: details.reason,
+      exitCode: details.exitCode,
+      name: details.name,
+      serviceName: details.serviceName,
+    });
+  });
+}
+
+// Configure canonical userData path & crash handling before anything accesses userData
+configureCanonicalUserDataPath();
+initializeCrashHandling();
 
 // Window state persistence
 interface WindowState {
@@ -62,6 +250,10 @@ function getWindowStatePath(): string {
   return path.join(app.getPath('userData'), 'window-state.json');
 }
 
+function getExportsRootPath(): string {
+  return path.resolve(app.getPath('userData'), EXPORTS_SUBDIR);
+}
+
 function loadWindowState(): WindowState {
   try {
     const statePath = getWindowStatePath();
@@ -70,7 +262,7 @@ function loadWindowState(): WindowState {
       return { ...defaultWindowState, ...JSON.parse(data) };
     }
   } catch (error) {
-    console.error('[Electron] Failed to load window state:', error);
+    startupLogger.warn('Failed to load window state', { error: String(error) });
   }
   return defaultWindowState;
 }
@@ -78,26 +270,11 @@ function loadWindowState(): WindowState {
 function saveWindowState(state: WindowState): void {
   try {
     const statePath = getWindowStatePath();
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
   } catch (error) {
-    console.error('[Electron] Failed to save window state:', error);
+    startupLogger.warn('Failed to save window state', { error: String(error) });
   }
-}
-
-/**
- * Path validation to prevent directory traversal attacks
- */
-function isPathSafe(requestedPath: string): boolean {
-  if (typeof requestedPath !== 'string' || requestedPath.trim().length === 0) {
-    return false;
-  }
-
-  const resolved = path.resolve(requestedPath);
-  const allowed = path.resolve(app.getPath('userData'));
-  const relative = path.relative(allowed, resolved);
-
-  // Prevent prefix-bypass paths like "...\\CyberDocGen2\\..."
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
 function isPathWithinRoot(rootPath: string, targetPath: string): boolean {
@@ -105,29 +282,60 @@ function isPathWithinRoot(rootPath: string, targetPath: string): boolean {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-async function resolveSafePath(requestedPath: string): Promise<string> {
-  if (!isPathSafe(requestedPath)) {
+function isStrictDescendantOfRoot(rootPath: string, targetPath: string): boolean {
+  const relative = path.relative(rootPath, targetPath);
+  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/**
+ * SEC-C13 / API-09: Confine renderer file IPC strictly to `<userData>/exports/`,
+ * explicitly denying `security/`, `pgdata/`, `settings/`, `logs/`, symlinks, and
+ * unsafe file extensions.
+ */
+async function resolveSafeExportPath(requestedPath: string, forWrite: boolean): Promise<string> {
+  if (typeof requestedPath !== 'string' || requestedPath.trim().length === 0 || requestedPath.includes('\0')) {
     throw new Error('Invalid file path: access denied');
   }
 
-  const allowedRoot = path.resolve(app.getPath('userData'));
-  const resolvedPath = path.resolve(requestedPath);
-  const existingPath = fs.existsSync(resolvedPath) ? resolvedPath : path.dirname(resolvedPath);
+  const userDataRoot = path.resolve(app.getPath('userData'));
+  const exportsRoot = getExportsRootPath();
+  await fs.promises.mkdir(exportsRoot, { recursive: true });
 
-  let canonicalExistingPath: string;
-  try {
-    canonicalExistingPath = await fs.promises.realpath(existingPath);
-  } catch {
-    throw new Error('Invalid file path: target directory does not exist');
+  const resolvedPath = path.isAbsolute(requestedPath)
+    ? path.resolve(requestedPath)
+    : path.resolve(exportsRoot, requestedPath);
+
+  // Explicitly deny sensitive userData subdirectories
+  const relFromUserData = path.relative(userDataRoot, resolvedPath);
+  const firstUserDataSegment = relFromUserData.split(path.sep).filter(Boolean)[0]?.toLowerCase();
+  if (firstUserDataSegment && DENIED_USER_DATA_DIRS.has(firstUserDataSegment)) {
+    throw new Error(`Invalid file path: access to protected directory '${firstUserDataSegment}' is denied`);
   }
 
-  if (!isPathWithinRoot(allowedRoot, canonicalExistingPath)) {
-    throw new Error('Invalid file path: symbolic link escapes allowed directory');
+  // Enforce strict confinement inside `<userData>/exports`
+  if (!isStrictDescendantOfRoot(exportsRoot, resolvedPath)) {
+    throw new Error('Invalid file path: access is restricted to the exports directory');
   }
 
-  const relativePath = path.relative(allowedRoot, resolvedPath);
-  let currentPath = allowedRoot;
-  for (const segment of relativePath.split(path.sep).filter(Boolean)) {
+  const relativeFromExports = path.relative(exportsRoot, resolvedPath);
+  const segments = relativeFromExports.split(path.sep).filter(Boolean);
+  for (const segment of segments) {
+    if (DENIED_USER_DATA_DIRS.has(segment.toLowerCase())) {
+      throw new Error('Invalid file path: protected directory segment is not allowed');
+    }
+  }
+
+  // Enforce safe file extension allowlist
+  const ext = path.extname(resolvedPath).toLowerCase();
+  if (!ext || !ALLOWED_IPC_FILE_EXTENSIONS.has(ext)) {
+    throw new Error(`Invalid file path: file extension '${ext || '(none)'}' is not permitted`);
+  }
+
+  // Verify realpath and reject any symbolic links along the path
+  const canonicalExportsRoot = await fs.promises.realpath(exportsRoot);
+
+  let currentPath = exportsRoot;
+  for (const segment of segments) {
     currentPath = path.join(currentPath, segment);
     try {
       const entryStats = await fs.promises.lstat(currentPath);
@@ -143,11 +351,45 @@ async function resolveSafePath(requestedPath: string): Promise<string> {
     }
   }
 
+  // Check nearest existing ancestor via realpath
+  let existingAncestor = resolvedPath;
+  while (existingAncestor !== exportsRoot && !fs.existsSync(existingAncestor)) {
+    const parent = path.dirname(existingAncestor);
+    if (parent === existingAncestor) {
+      break;
+    }
+    existingAncestor = parent;
+  }
+
+  if (!forWrite && !fs.existsSync(resolvedPath)) {
+    throw new Error('Invalid file path: file does not exist');
+  }
+
+  let canonicalExistingPath: string;
+  try {
+    canonicalExistingPath = await fs.promises.realpath(existingAncestor);
+  } catch {
+    throw new Error('Invalid file path: target directory does not exist');
+  }
+
+  if (!isPathWithinRoot(canonicalExportsRoot, canonicalExistingPath)) {
+    throw new Error('Invalid file path: symbolic link escapes exports directory');
+  }
+
+  if (forWrite) {
+    const parentDir = path.dirname(resolvedPath);
+    await fs.promises.mkdir(parentDir, { recursive: true });
+    const canonicalParent = await fs.promises.realpath(parentDir);
+    if (!isPathWithinRoot(canonicalExportsRoot, canonicalParent)) {
+      throw new Error('Invalid file path: parent directory escapes exports directory');
+    }
+  }
+
   return resolvedPath;
 }
 
-function ensureTrustedIpcSender(event: IpcMainInvokeEvent): void {
-  if (!mainWindow) {
+function ensureTrustedIpcSender(event: IpcMainInvokeEvent | IpcMainEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     throw new Error('Main window is not available');
   }
 
@@ -157,66 +399,299 @@ function ensureTrustedIpcSender(event: IpcMainInvokeEvent): void {
   }
 }
 
-/**
- * Start the backend server as a child process
- */
-async function startServer() {
-  // Start new logging session
-  startupLogger.startSession();
-  startupLogger.info('=== STARTING SERVER STARTUP SEQUENCE ===');
+function sendBackendStatus(status: ElectronBackendStatus): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('backend-status', status);
+  }
+}
 
-  if (!app.isPackaged && process.env.NODE_ENV === 'development') {
-    startupLogger.info('Development mode detected (not packaged), skipping server spawn');
+function removePidFile(): void {
+  try {
+    const pidPath = path.join(app.getPath('userData'), 'server.pid');
+    if (fs.existsSync(pidPath)) {
+      fs.unlinkSync(pidPath);
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+function cleanupTimers(): void {
+  if (serverStartupTimeoutHandle) {
+    clearTimeout(serverStartupTimeoutHandle);
+    serverStartupTimeoutHandle = null;
+  }
+  if (autoUpdaterInitialTimeout) {
+    clearTimeout(autoUpdaterInitialTimeout);
+    autoUpdaterInitialTimeout = null;
+  }
+  if (autoUpdaterInterval) {
+    clearInterval(autoUpdaterInterval);
+    autoUpdaterInterval = null;
+  }
+  if (backendRestartTimer) {
+    clearTimeout(backendRestartTimer);
+    backendRestartTimer = null;
+  }
+}
+
+/**
+ * Configure session-wide security policies:
+ * - SEC-L05: CSP with `form-action 'self'` and tightened `img-src`
+ * - SEC-H14 / CFG-10: Attach per-launch `x-local-ipc-token` only to the exact local backend origin
+ */
+function setupSessionSecurity(): void {
+  if (sessionSecurityConfigured) {
+    return;
+  }
+  sessionSecurityConfigured = true;
+
+  const isDev = !app.isPackaged && process.env.NODE_ENV === 'development';
+
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['http://127.0.0.1:*/*'] },
+    (details, callback) => {
+      const requestHeaders = { ...details.requestHeaders };
+      if (localIpcToken) {
+        try {
+          const parsedUrl = new URL(details.url);
+          if (parsedUrl.origin === `http://127.0.0.1:${currentServerPort}`) {
+            requestHeaders['x-local-ipc-token'] = localIpcToken;
+          }
+        } catch {
+          // Malformed URL — never attach token
+        }
+      }
+      callback({ requestHeaders });
+    },
+  );
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const cspDirectives = isDev
+      ? [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+          "style-src 'self' 'unsafe-inline'",
+          `connect-src 'self' http://127.0.0.1:${currentServerPort} http://localhost:5000 ws://localhost:5000`,
+          "img-src 'self' data: blob:",
+          "font-src 'self' data:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+          "frame-ancestors 'none'",
+        ]
+      : [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline'",
+          `connect-src 'self' http://127.0.0.1:${currentServerPort}`,
+          "img-src 'self' data: blob:",
+          "font-src 'self' data:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+          "frame-ancestors 'none'",
+        ];
+
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [cspDirectives.join('; ')],
+      },
+    });
+  });
+}
+
+/**
+ * Schedule bounded exponential-backoff backend auto-restart (max 3 retries)
+ * if `serverProcess` terminates unexpectedly after startup.
+ */
+function handleUnexpectedBackendExit(exitCode: number | null): void {
+  if (isQuitting) {
     return;
   }
 
-  // Phase 2.1: Orphaned Process Cleanup
+  if (backendRestartAttempts >= MAX_BACKEND_RESTART_ATTEMPTS) {
+    startupLogger.error('Backend server exceeded maximum restart attempts', {
+      attempts: backendRestartAttempts,
+      maxAttempts: MAX_BACKEND_RESTART_ATTEMPTS,
+      exitCode,
+    });
+    sendBackendStatus({
+      status: 'failed',
+      exitCode,
+      attempt: backendRestartAttempts,
+      maxAttempts: MAX_BACKEND_RESTART_ATTEMPTS,
+      message: 'Backend server stopped repeatedly and could not be automatically recovered.',
+    });
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void dialog
+        .showMessageBox(mainWindow, {
+          type: 'error',
+          title: 'Backend Service Stopped',
+          message: 'The local CyberDocGen backend service stopped unexpectedly.',
+          detail: `Automatic recovery failed after ${MAX_BACKEND_RESTART_ATTEMPTS} attempts (last exit code: ${exitCode ?? 'unknown'}).\n\nLog file: ${startupLogger.getLogPath()}`,
+          buttons: ['Retry Backend', 'Quit'],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        .then(async (result) => {
+          if (result.response === 0 && !isQuitting) {
+            backendRestartAttempts = 0;
+            await restartBackendNow();
+          } else {
+            app.quit();
+          }
+        })
+        .catch((err) => {
+          startupLogger.error('Failed to display backend recovery dialog', { error: String(err) });
+        });
+    }
+    return;
+  }
+
+  backendRestartAttempts += 1;
+  const attempt = backendRestartAttempts;
+  const delayMs = BACKEND_RESTART_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+
+  startupLogger.warn('Scheduling automatic backend restart after unexpected exit', {
+    attempt,
+    maxAttempts: MAX_BACKEND_RESTART_ATTEMPTS,
+    delayMs,
+    exitCode,
+  });
+
+  sendBackendStatus({
+    status: 'crashed',
+    exitCode,
+    attempt,
+    maxAttempts: MAX_BACKEND_RESTART_ATTEMPTS,
+    message: `Backend stopped unexpectedly. Restarting in ${Math.round(delayMs / 1000)}s (attempt ${attempt}/${MAX_BACKEND_RESTART_ATTEMPTS})...`,
+  });
+
+  if (backendRestartTimer) {
+    clearTimeout(backendRestartTimer);
+  }
+
+  backendRestartTimer = setTimeout(() => {
+    backendRestartTimer = null;
+    if (!isQuitting) {
+      void restartBackendNow();
+    }
+  }, delayMs);
+}
+
+async function restartBackendNow(): Promise<void> {
+  if (isQuitting) {
+    return;
+  }
+
+  const previousPort = currentServerPort;
+  sendBackendStatus({
+    status: 'restarting',
+    attempt: backendRestartAttempts,
+    maxAttempts: MAX_BACKEND_RESTART_ATTEMPTS,
+  });
+
+  const started = await startServer(true);
+  if (!started) {
+    handleUnexpectedBackendExit(serverProcessExitCode);
+    return;
+  }
+
+  const baseUrl = `http://127.0.0.1:${currentServerPort}`;
+  try {
+    await waitForBackend(baseUrl);
+    backendReady = true;
+    backendRestartAttempts = 0;
+    sendBackendStatus({ status: 'ready', port: currentServerPort });
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (currentServerPort !== previousPort) {
+        await mainWindow.loadURL(baseUrl);
+      } else {
+        mainWindow.webContents.reload();
+      }
+    }
+  } catch (err) {
+    startupLogger.error('Restarted backend failed readiness check', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    handleUnexpectedBackendExit(serverProcessExitCode);
+  }
+}
+
+/**
+ * Start the backend server as a child UtilityProcess.
+ */
+async function startServer(isRestart = false): Promise<boolean> {
+  if (!isRestart) {
+    startupLogger.startSession();
+    startupLogger.info('=== STARTING SERVER STARTUP SEQUENCE ===');
+  } else {
+    startupLogger.info('=== RESTARTING BACKEND SERVER ===', {
+      attempt: backendRestartAttempts,
+    });
+  }
+
+  if (!app.isPackaged && process.env.NODE_ENV === 'development') {
+    startupLogger.info('Development mode detected (not packaged), skipping server spawn');
+    return true;
+  }
+
   cleanupOrphanedProcesses();
   serverProcessExited = false;
   serverProcessExitCode = null;
+  backendReady = false;
 
   try {
-    startupLogger.info('Starting server in production mode');
+    startupLogger.info('Starting server in production local mode');
 
-    // Phase 2.2: Find available port before starting
     try {
-      currentServerPort = await findAvailablePort(5231);
+      currentServerPort = await findAvailablePort(isRestart ? currentServerPort : 5231);
       startupLogger.info(`Using port ${currentServerPort}`);
     } catch (e) {
       startupLogger.error('Failed to find an available port', { error: String(e) });
-      dialog.showErrorBox('Startup Error', 'Could not find an available port to start the backend server.');
-      return;
+      if (!isRestart) {
+        dialog.showErrorBox('Startup Error', 'Could not find an available port to start the backend server.');
+      }
+      return false;
     }
 
-    // In production, prefer the ASAR server bundle so dependency resolution
-    // can access the full packaged node_modules graph.
     const unpackedServerPath = path.join(process.resourcesPath, 'app.asar.unpacked', 'dist', 'index.cjs');
     const asarServerPath = path.join(app.getAppPath(), 'dist', 'index.cjs');
     const serverPath = app.isPackaged
       ? (fs.existsSync(asarServerPath) ? asarServerPath : unpackedServerPath)
       : path.join(__dirname, '../../dist/index.cjs');
-    
+
     startupLogger.info('Server path resolution', {
       serverPath,
       unpackedServerPath,
       asarServerPath,
-      __dirname,
       appPath: app.getAppPath(),
-      nodeEnv: process.env.NODE_ENV
+      nodeEnv: process.env.NODE_ENV,
     });
 
-    // Verify server file exists (fs.existsSync works inside ASAR in Electron)
     if (!fs.existsSync(serverPath)) {
       startupLogger.error('CRITICAL: Server file missing', { serverPath });
-      dialog.showErrorBox('Startup Error', 'Critical component missing: Backend server file not found.');
-      return;
+      if (!isRestart) {
+        dialog.showErrorBox('Startup Error', 'Critical component missing: Backend server file not found.');
+      }
+      return false;
     }
 
-    startupLogger.info('Server file exists, preparing to fork via utilityProcess');
-
-    // Prepare environment variables
+    // SEC-C13 / CFG-04 / CMP-C03: Resolve durable OS-backed secrets (fail closed)
     const userDataPath = app.getPath('userData');
-    const localBackendSecrets = resolveLocalBackendSecrets(userDataPath, startupLogger);
+    const localBackendSecrets = resolveLocalBackendSecrets(userDataPath, startupLogger, {
+      safeStorage,
+      requireSafeStorage: true,
+    });
+
+    // SEC-H14 / CFG-10: Generate a fresh cryptographically random per-launch IPC token
+    if (!localIpcToken) {
+      localIpcToken = crypto.randomBytes(32).toString('hex');
+    }
 
     const serverEnv: NodeJS.ProcessEnv = {
       ...process.env,
@@ -224,118 +699,219 @@ async function startServer() {
       HOST: '127.0.0.1',
       NODE_ENV: 'production',
       DEPLOYMENT_MODE: 'local',
+      LOCAL_SERVER: 'true',
       LOCAL_DATA_PATH: userDataPath,
       ENCRYPTION_KEY: localBackendSecrets.encryptionKey,
       DATA_INTEGRITY_SECRET: localBackendSecrets.dataIntegritySecret,
+      AUDIT_LOG_SECRET: localBackendSecrets.auditLogSecret,
+      LOCAL_IPC_TOKEN: localIpcToken,
     };
-    const packagedMigrationsPath = path.join(app.getAppPath(), 'dist', 'migrations', 'sqlite');
-    if (fs.existsSync(packagedMigrationsPath)) {
-      serverEnv.LOCAL_MIGRATIONS_PATH = packagedMigrationsPath;
-    }
-    const packagedTemplateDbPath = path.join(app.getAppPath(), 'local-data', 'cyberdocgen.db');
-    if (fs.existsSync(packagedTemplateDbPath)) {
-      serverEnv.LOCAL_TEMPLATE_DB_PATH = packagedTemplateDbPath;
+
+    // ARCH-02 / OPS-06 / EHR-12 / SEC-L04: Point strictly to PGlite migrations (never SQLite)
+    const packagedPgliteMigrationsPath = path.join(app.getAppPath(), 'dist', 'migrations', 'pglite');
+    const localPgliteMigrationsPath = path.join(__dirname, '../../dist/migrations/pglite');
+    if (fs.existsSync(packagedPgliteMigrationsPath)) {
+      serverEnv.LOCAL_MIGRATIONS_PATH = packagedPgliteMigrationsPath;
+    } else if (fs.existsSync(localPgliteMigrationsPath)) {
+      serverEnv.LOCAL_MIGRATIONS_PATH = localPgliteMigrationsPath;
     }
 
-    startupLogger.info('Environment variables for server', {
+    startupLogger.info('Environment variables prepared for local backend', {
       PORT: serverEnv.PORT,
       HOST: serverEnv.HOST,
       NODE_ENV: serverEnv.NODE_ENV,
       DEPLOYMENT_MODE: serverEnv.DEPLOYMENT_MODE,
       LOCAL_DATA_PATH: serverEnv.LOCAL_DATA_PATH,
-      LOCAL_MIGRATIONS_PATH: serverEnv.LOCAL_MIGRATIONS_PATH || '(not configured)',
-      LOCAL_TEMPLATE_DB_PATH: serverEnv.LOCAL_TEMPLATE_DB_PATH || '(not configured)',
+      LOCAL_MIGRATIONS_PATH: serverEnv.LOCAL_MIGRATIONS_PATH || '(default)',
       LOCAL_BACKEND_SECRETS_SOURCE: localBackendSecrets.source,
-      LOCAL_BACKEND_SECRETS_PATH: localBackendSecrets.path,
+      LOCAL_IPC_TOKEN_CONFIGURED: true,
+      AUDIT_LOG_SECRET_CONFIGURED: true,
     });
 
-    // Fork the server process using utilityProcess
     startupLogger.info('Forking server process via utilityProcess...');
-    
-    serverProcess = utilityProcess.fork(serverPath, [], {
+    const spawnedProcess = utilityProcess.fork(serverPath, [], {
       env: serverEnv,
       stdio: 'pipe',
     });
+    serverProcess = spawnedProcess;
 
-    startupLogger.info('UtilityProcess fork initiated', {pid: serverProcess.pid});
-    
-    // Write PID for orphan tracking
-    if (serverProcess.pid) {
+    startupLogger.info('UtilityProcess fork initiated', { pid: spawnedProcess.pid });
+
+    if (spawnedProcess.pid) {
       try {
-        const pidPath = path.join(app.getPath('userData'), 'server.pid');
-        fs.writeFileSync(pidPath, serverProcess.pid.toString());
+        const pidPath = path.join(userDataPath, 'server.pid');
+        fs.writeFileSync(pidPath, spawnedProcess.pid.toString(), { mode: 0o600 });
       } catch (e) {
         startupLogger.error('Failed to write PID file', { error: String(e) });
       }
     }
 
-    // Handle process events
-    // utilityProcess uses standard event emitter API
-    
-    serverProcess.on('exit', (code: number) => {
-      serverProcessExited = true;
-      serverProcessExitCode = typeof code === 'number' ? code : null;
-      startupLogger.error('Server process exited', {
-        exitCode: code,
-        timestamp: new Date().toISOString()
+    spawnedProcess.on('exit', (code: number) => {
+      const normalizedCode = typeof code === 'number' ? code : null;
+      const isCurrentProcess = serverProcess === spawnedProcess;
+
+      if (isCurrentProcess) {
+        serverProcess = null;
+        serverProcessExited = true;
+        serverProcessExitCode = normalizedCode;
+        if (serverStartupTimeoutHandle) {
+          clearTimeout(serverStartupTimeoutHandle);
+          serverStartupTimeoutHandle = null;
+        }
+        removePidFile();
+      }
+
+      if (isQuitting) {
+        startupLogger.info('Backend server process exited during application shutdown', {
+          exitCode: normalizedCode,
+        });
+        return;
+      }
+
+      startupLogger.error('Backend server process exited unexpectedly', {
+        exitCode: normalizedCode,
+        wasReady: backendReady,
       });
+
+      if (isCurrentProcess && backendReady) {
+        backendReady = false;
+        handleUnexpectedBackendExit(normalizedCode);
+      }
     });
 
-    // Capture stdout from server
-    if (serverProcess.stdout) {
-      serverProcess.stdout.on('data', (data: Buffer) => {
+    if (spawnedProcess.stdout) {
+      spawnedProcess.stdout.on('data', (data: Buffer) => {
         startupLogger.serverOutput(data.toString());
       });
     }
 
-    // Capture stderr from server
-    if (serverProcess.stderr) {
-      serverProcess.stderr.on('data', (data: Buffer) => {
+    if (spawnedProcess.stderr) {
+      spawnedProcess.stderr.on('data', (data: Buffer) => {
         startupLogger.serverError(data.toString());
       });
     }
 
-    // Set timeout to detect if server hangs
+    if (serverStartupTimeoutHandle) {
+      clearTimeout(serverStartupTimeoutHandle);
+    }
     serverStartupTimeoutHandle = setTimeout(() => {
-      startupLogger.warn('Server startup timeout - server did not start within 30 seconds', {
-        pid: serverProcess?.pid
+      startupLogger.warn('Server startup timeout - server did not become ready within 30 seconds', {
+        pid: spawnedProcess.pid,
       });
     }, 30000);
 
-    // Clear timeout if server exits
-    serverProcess.on('exit', () => {
-      if (serverStartupTimeoutHandle) {
-        clearTimeout(serverStartupTimeoutHandle);
-        serverStartupTimeoutHandle = null;
-      }
-    });
-
     startupLogger.info('Server startup sequence initiated successfully', {
       logPath: startupLogger.getLogPath(),
-      port: currentServerPort
+      port: currentServerPort,
     });
 
+    return true;
   } catch (error) {
     const errorDetails = {
       message: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
-      type: error instanceof Error ? error.constructor.name : typeof error
+      type: error instanceof Error ? error.constructor.name : typeof error,
     };
 
     startupLogger.error('CRITICAL: Exception during server startup', errorDetails);
-    
-    dialog.showErrorBox(
-      'Startup Error', 
-      `Failed to start backend server: ${errorDetails.message}\n\nLog file: ${startupLogger.getLogPath()}`
-    );
+
+    if (!isRestart) {
+      dialog.showErrorBox(
+        'Startup Error',
+        `Failed to start backend server: ${errorDetails.message}\n\nLog file: ${startupLogger.getLogPath()}`,
+      );
+    }
+    return false;
   }
+}
+
+/**
+ * EHR-09 / OPS-13: Gracefully shut down backend process so PGlite flushes cleanly
+ * before falling back to forced termination after timeoutMs (default 5s).
+ */
+async function stopServerGracefully(timeoutMs = GRACEFUL_SHUTDOWN_TIMEOUT_MS): Promise<void> {
+  const proc = serverProcess;
+  if (!proc) {
+    return;
+  }
+
+  const pid = proc.pid;
+  startupLogger.info('Initiating graceful backend server shutdown', { pid, timeoutMs });
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let forceKillTimer: NodeJS.Timeout | null = null;
+    let postKillTimer: NodeJS.Timeout | null = null;
+
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+      if (postKillTimer) {
+        clearTimeout(postKillTimer);
+        postKillTimer = null;
+      }
+      if (serverProcess === proc) {
+        serverProcess = null;
+      }
+      resolve();
+    };
+
+    proc.once('exit', () => {
+      finish();
+    });
+
+    // Signal graceful shutdown over Electron UtilityProcess IPC port
+    try {
+      proc.postMessage({ type: 'shutdown' });
+    } catch {
+      // UtilityProcess port may already be closed
+    }
+
+    // On POSIX, send SIGTERM so Node's SIGTERM handler drains HTTP and closes PGlite cleanly.
+    // On Windows, process.kill(pid, 'SIGTERM') invokes TerminateProcess immediately, so we rely
+    // on the IPC shutdown message and bounded grace period before falling back to proc.kill().
+    if (pid && process.platform !== 'win32') {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // Process may already have exited
+      }
+    }
+
+    forceKillTimer = setTimeout(() => {
+      startupLogger.warn('Backend graceful shutdown timed out; forcing process termination', {
+        pid,
+        timeoutMs,
+      });
+      try {
+        proc.kill();
+      } catch {
+        // Ignore if already terminated
+      }
+      if (pid && process.platform !== 'win32') {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Ignore if already exited
+        }
+      }
+      postKillTimer = setTimeout(finish, 250);
+    }, timeoutMs);
+  });
 }
 
 /**
  * Create the main application window
  */
-function createWindow() {
+function createWindow(): void {
   const windowState = loadWindowState();
+  const isDev = !app.isPackaged && process.env.NODE_ENV === 'development';
 
   mainWindow = new BrowserWindow({
     x: windowState.x,
@@ -350,16 +926,16 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       preload: path.join(__dirname, 'preload.js'),
-      // Security: Content Security Policy
       webSecurity: true,
       allowRunningInsecureContent: false,
+      // SEC-H14: Disable DevTools in packaged production builds
+      devTools: !app.isPackaged,
     },
     icon: path.join(__dirname, '../../public/favicon.ico'),
-    show: false, // Show after ready-to-show for smoother UX
-    frame: false, // Custom frameless window
+    show: false,
+    frame: false,
   });
 
-  // Show window when ready to prevent flickering
   mainWindow.once('ready-to-show', () => {
     if (windowState.isMaximized) {
       mainWindow?.maximize();
@@ -367,82 +943,106 @@ function createWindow() {
     mainWindow?.show();
   });
 
-  const isDev = process.env.NODE_ENV === 'development';
-
-  // Set Content Security Policy
-  mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-    const cspDirectives = isDev
-      ? [
-          "default-src 'self'",
-          "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-          "style-src 'self' 'unsafe-inline'",
-          `connect-src 'self' http://127.0.0.1:${currentServerPort} http://localhost:5000 ws://localhost:5000`,
-          "img-src 'self' data: file:",
-          "font-src 'self' data:",
-          "object-src 'none'",
-          "base-uri 'self'",
-          "frame-ancestors 'none'",
-        ]
-      : [
-          "default-src 'self'",
-          "script-src 'self'",
-          "style-src 'self' 'unsafe-inline'",
-          `connect-src 'self' http://127.0.0.1:${currentServerPort}`,
-          "img-src 'self' data: file:",
-          "font-src 'self' data:",
-          "object-src 'none'",
-          "base-uri 'self'",
-          "frame-ancestors 'none'",
-        ];
-
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [cspDirectives.join('; ')]
-      }
-    });
-  });
-
   const url = isDev ? 'http://localhost:5000' : `http://127.0.0.1:${currentServerPort}`;
 
-  // In production, wait for backend health check
   if (!isDev) {
-    waitForBackend(url).then(() => {
-      mainWindow?.loadURL(url).catch(e => {
-        console.error('[Electron] Failed to load URL:', e);
+    waitForBackend(url)
+      .then(() => {
+        backendReady = true;
+        backendRestartAttempts = 0;
+        sendBackendStatus({ status: 'ready', port: currentServerPort });
+        return mainWindow?.loadURL(url);
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        startupLogger.error('Backend readiness check failed', { error: message });
+        if (!isQuitting) {
+          dialog.showErrorBox('Startup Error', `The application backend failed to start. Detail: ${message}`);
+        }
       });
-    }).catch(err => {
-      startupLogger.error('Backend readiness check failed', { error: err.message });
-      dialog.showErrorBox('Startup Error', `The application backend failed to start. Detail: ${err.message}`);
-    });
   } else {
-    mainWindow.loadURL(url);
-  }
-
-  // Open DevTools in development
-  if (isDev) {
+    void mainWindow.loadURL(url);
     mainWindow.webContents.openDevTools();
   }
 
-  // Security: Open external links in default browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      shell.openExternal(url);
+  // EHR-02: Recover from renderer process crashes
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    startupLogger.error('Renderer process gone', {
+      reason: details.reason,
+      exitCode: details.exitCode,
+    });
+
+    if (isQuitting || details.reason === 'clean-exit') {
+      return;
+    }
+
+    const targetWindow = mainWindow;
+    if (!targetWindow || targetWindow.isDestroyed()) {
+      return;
+    }
+
+    void dialog
+      .showMessageBox(targetWindow, {
+        type: 'error',
+        title: 'Renderer Crashed',
+        message: 'The CyberDocGen window stopped responding unexpectedly.',
+        detail: `Reason: ${details.reason} (exit code: ${details.exitCode}). Would you like to reload the window?`,
+        buttons: ['Reload Window', 'Quit'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      .then((result) => {
+        if (result.response === 0 && !isQuitting) {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.reload();
+          } else {
+            createWindow();
+          }
+        } else {
+          app.quit();
+        }
+      })
+      .catch((err) => {
+        startupLogger.error('Failed to display renderer recovery dialog', { error: String(err) });
+      });
+  });
+
+  // Security: Open external HTTP(S) links in system browser only
+  mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        void shell.openExternal(parsed.toString());
+      }
+    } catch {
+      startupLogger.warn('Blocked malformed external window URL');
     }
     return { action: 'deny' };
   });
 
-  // Security: Prevent navigation away from allowed URLs
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith('http://127.0.0.1') && !url.startsWith('http://localhost')) {
+  // SEC-H14: Strict origin comparison on will-navigate (prevents prefix bypass like localhost.evil.com)
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    try {
+      const parsed = new URL(navigationUrl);
+      const allowedOrigin = isDev
+        ? 'http://localhost:5000'
+        : `http://127.0.0.1:${currentServerPort}`;
+
+      if (parsed.origin !== allowedOrigin) {
+        event.preventDefault();
+        startupLogger.warn('Blocked navigation to untrusted origin', {
+          attemptedOrigin: parsed.origin,
+          allowedOrigin,
+        });
+      }
+    } catch {
       event.preventDefault();
-      console.warn('[Electron] Blocked navigation to:', url);
+      startupLogger.warn('Blocked navigation to malformed URL');
     }
   });
 
-  // Save window state on close
   mainWindow.on('close', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       const bounds = mainWindow.getBounds();
       saveWindowState({
         x: bounds.x,
@@ -459,10 +1059,27 @@ function createWindow() {
   });
 }
 
+function getDefaultBackupFilename(): string {
+  return `cyberdocgen-backup-${new Date().toISOString().split('T')[0]}.tar.gz`;
+}
+
 /**
  * Create native application menu
  */
-function createMenu() {
+function createMenu(): void {
+  const viewSubmenu: Electron.MenuItemConstructorOptions[] = [
+    { role: 'reload' },
+    { role: 'forceReload' },
+    // SEC-H14: Omit toggleDevTools in packaged production builds
+    ...(!app.isPackaged ? [{ role: 'toggleDevTools' as const }] : []),
+    { type: 'separator' },
+    { role: 'resetZoom' },
+    { role: 'zoomIn' },
+    { role: 'zoomOut' },
+    { type: 'separator' },
+    { role: 'togglefullscreen' },
+  ];
+
   const template: Electron.MenuItemConstructorOptions[] = [
     {
       label: 'File',
@@ -472,7 +1089,7 @@ function createMenu() {
           accelerator: 'CmdOrCtrl+N',
           click: () => {
             mainWindow?.webContents.send('menu-new-document');
-          }
+          },
         },
         { type: 'separator' },
         {
@@ -480,7 +1097,7 @@ function createMenu() {
           accelerator: 'CmdOrCtrl+,',
           click: () => {
             mainWindow?.webContents.send('menu-settings');
-          }
+          },
         },
         { type: 'separator' },
         {
@@ -488,9 +1105,9 @@ function createMenu() {
           accelerator: 'Alt+F4',
           click: () => {
             app.quit();
-          }
-        }
-      ]
+          },
+        },
+      ],
     },
     {
       label: 'Edit',
@@ -501,22 +1118,12 @@ function createMenu() {
         { role: 'cut' },
         { role: 'copy' },
         { role: 'paste' },
-        { role: 'selectAll' }
-      ]
+        { role: 'selectAll' },
+      ],
     },
     {
       label: 'View',
-      submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools' },
-        { type: 'separator' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
-        { type: 'separator' },
-        { role: 'togglefullscreen' }
-      ]
+      submenu: viewSubmenu,
     },
     {
       label: 'Database',
@@ -524,45 +1131,41 @@ function createMenu() {
         {
           label: 'Backup Database',
           click: async () => {
-            const result = await dialog.showSaveDialog(mainWindow!, {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const result = await dialog.showSaveDialog(mainWindow, {
               title: 'Save Database Backup',
-              defaultPath: `cyberdocgen-backup-${new Date().toISOString().split('T')[0]}.db`,
-              filters: [
-                { name: 'Database Files', extensions: ['db'] },
-                { name: 'All Files', extensions: ['*'] }
-              ]
+              defaultPath: getDefaultBackupFilename(),
+              filters: BACKUP_FILE_FILTERS,
             });
 
             if (!result.canceled && result.filePath) {
-              mainWindow?.webContents.send('menu-backup-database', result.filePath);
+              mainWindow.webContents.send('menu-backup-database', result.filePath);
             }
-          }
+          },
         },
         {
           label: 'Restore Database',
           click: async () => {
-            const result = await dialog.showOpenDialog(mainWindow!, {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const result = await dialog.showOpenDialog(mainWindow, {
               title: 'Restore Database Backup',
-              filters: [
-                { name: 'Database Files', extensions: ['db'] },
-                { name: 'All Files', extensions: ['*'] }
-              ],
-              properties: ['openFile']
+              filters: BACKUP_FILE_FILTERS,
+              properties: ['openFile'],
             });
 
             if (!result.canceled && result.filePaths.length > 0) {
-              mainWindow?.webContents.send('menu-restore-database', result.filePaths[0]);
+              mainWindow.webContents.send('menu-restore-database', result.filePaths[0]);
             }
-          }
+          },
         },
         { type: 'separator' },
         {
           label: 'Database Information',
           click: () => {
             mainWindow?.webContents.send('menu-database-info');
-          }
-        }
-      ]
+          },
+        },
+      ],
     },
     {
       label: 'Help',
@@ -570,30 +1173,31 @@ function createMenu() {
         {
           label: 'Documentation',
           click: () => {
-            shell.openExternal('https://docs.cyberdocgen.com');
-          }
+            void shell.openExternal('https://docs.cyberdocgen.com');
+          },
         },
         {
           label: 'Report Issue',
           click: () => {
-            shell.openExternal('https://github.com/cyberdocgen/cyberdocgen/issues');
-          }
+            void shell.openExternal('https://github.com/cyberdocgen/cyberdocgen/issues');
+          },
         },
         { type: 'separator' },
         {
           label: 'About CyberDocGen',
           click: () => {
-            dialog.showMessageBox(mainWindow!, {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            void dialog.showMessageBox(mainWindow, {
               type: 'info',
               title: 'About CyberDocGen',
               message: 'CyberDocGen',
               detail: `Version: ${app.getVersion()}\nElectron: ${process.versions.electron}\nChrome: ${process.versions.chrome}\nNode: ${process.versions.node}\n\nLocal Mode - All data stored securely on your computer.`,
-              buttons: ['OK']
+              buttons: ['OK'],
             });
-          }
-        }
-      ]
-    }
+          },
+        },
+      ],
+    },
   ];
 
   const menu = Menu.buildFromTemplate(template);
@@ -603,8 +1207,7 @@ function createMenu() {
 /**
  * Create system tray
  */
-function createTray() {
-  // Create icon for tray (using a simple colored square as fallback)
+function createTray(): void {
   const icon = nativeImage.createEmpty();
 
   tray = new Tray(icon);
@@ -614,28 +1217,27 @@ function createTray() {
     {
       label: 'Open CyberDocGen',
       click: () => {
-        if (mainWindow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.show();
           mainWindow.focus();
         } else {
           createWindow();
         }
-      }
+      },
     },
     { type: 'separator' },
     {
       label: 'Quit',
       click: () => {
         app.quit();
-      }
-    }
+      },
+    },
   ]);
 
   tray.setContextMenu(contextMenu);
 
-  // Show/hide window on tray click
   tray.on('click', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isVisible()) {
         mainWindow.hide();
       } else {
@@ -649,60 +1251,74 @@ function createTray() {
 /**
  * Setup secure IPC handlers
  */
-function setupIpcHandlers() {
-  // Read file with path validation
-  ipcMain.handle('read-file', async (event, filePath: string) => {
+function setupIpcHandlers(): void {
+  // SEC-C13 / API-09: Confined to `<userData>/exports/` with size & extension limits
+  ipcMain.handle('read-file', async (event, filePath: string): Promise<string> => {
     ensureTrustedIpcSender(event);
-    const safePath = await resolveSafePath(filePath);
+    const safePath = await resolveSafeExportPath(filePath, false);
+    const stats = await fs.promises.stat(safePath);
+    if (!stats.isFile()) {
+      throw new Error('Invalid file path: target is not a regular file');
+    }
+    if (stats.size > MAX_IPC_FILE_BYTES) {
+      throw new Error('File exceeds maximum allowed read size of 25 MB');
+    }
     return fs.promises.readFile(safePath, 'utf8');
   });
 
-  // Write file with path validation
-  ipcMain.handle('write-file', async (event, filePath: string, data: string) => {
+  ipcMain.handle('write-file', async (event, filePath: string, data: string): Promise<void> => {
     ensureTrustedIpcSender(event);
-    const safePath = await resolveSafePath(filePath);
-    return fs.promises.writeFile(safePath, data, 'utf8');
+    if (typeof data !== 'string') {
+      throw new Error('Invalid file payload: expected UTF-8 string');
+    }
+    const byteLength = Buffer.byteLength(data, 'utf8');
+    if (byteLength > MAX_IPC_FILE_BYTES) {
+      throw new Error('File write exceeds maximum allowed size of 25 MB');
+    }
+    const safePath = await resolveSafeExportPath(filePath, true);
+    await fs.promises.writeFile(safePath, data, 'utf8');
   });
 
-  // Get app info
-  ipcMain.handle('get-app-info', (event) => {
+  ipcMain.handle('get-app-info', (event): ElectronAppInfo => {
     ensureTrustedIpcSender(event);
     return {
       version: app.getVersion(),
       userDataPath: app.getPath('userData'),
+      exportsPath: getExportsRootPath(),
       platform: process.platform,
     };
   });
 
-  ipcMain.handle('select-backup-destination', async (event, defaultPath?: string) => {
+  // API-14: PGlite archive backup/restore dialogs (.tar.gz / .pgbackup)
+  ipcMain.handle('select-backup-destination', async (event, defaultPath?: string): Promise<string | null> => {
     ensureTrustedIpcSender(event);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return null;
+    }
 
     const suggestedPath =
       typeof defaultPath === 'string' && defaultPath.trim().length > 0
         ? defaultPath
-        : `cyberdocgen-backup-${new Date().toISOString().split('T')[0]}.db`;
+        : getDefaultBackupFilename();
 
-    const result = await dialog.showSaveDialog(mainWindow!, {
+    const result = await dialog.showSaveDialog(mainWindow, {
       title: 'Save Database Backup',
       defaultPath: suggestedPath,
-      filters: [
-        { name: 'Database Files', extensions: ['db'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
+      filters: BACKUP_FILE_FILTERS,
     });
 
     return result.canceled ? null : result.filePath ?? null;
   });
 
-  ipcMain.handle('select-restore-source', async (event) => {
+  ipcMain.handle('select-restore-source', async (event): Promise<string | null> => {
     ensureTrustedIpcSender(event);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return null;
+    }
 
-    const result = await dialog.showOpenDialog(mainWindow!, {
+    const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Restore Database Backup',
-      filters: [
-        { name: 'Database Files', extensions: ['db'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
+      filters: BACKUP_FILE_FILTERS,
       properties: ['openFile'],
     });
 
@@ -713,23 +1329,23 @@ function setupIpcHandlers() {
     return result.filePaths[0];
   });
 
-  // Window controls
-  ipcMain.on('window-minimize', (event) => {
-    ensureTrustedIpcSender(event as any);
+  // API-09: Properly typed IpcMainEvent sender verification (no `event as any`)
+  ipcMain.on('window-minimize', (event: IpcMainEvent) => {
+    ensureTrustedIpcSender(event);
     mainWindow?.minimize();
   });
 
-  ipcMain.on('window-maximize', (event) => {
-    ensureTrustedIpcSender(event as any);
+  ipcMain.on('window-maximize', (event: IpcMainEvent) => {
+    ensureTrustedIpcSender(event);
     if (mainWindow?.isMaximized()) {
-      mainWindow?.unmaximize();
+      mainWindow.unmaximize();
     } else {
       mainWindow?.maximize();
     }
   });
 
-  ipcMain.on('window-close', (event) => {
-    ensureTrustedIpcSender(event as any);
+  ipcMain.on('window-close', (event: IpcMainEvent) => {
+    ensureTrustedIpcSender(event);
     mainWindow?.close();
   });
 }
@@ -741,10 +1357,9 @@ function isWindowsStoreBuild(): boolean {
 }
 
 /**
- * Setup auto-updater (Sprint 3)
- * Handles automatic application updates
+ * Setup auto-updater with error handling and clean timer management (EHR-02, CRM-08, OPS-13).
  */
-function setupAutoUpdater() {
+function setupAutoUpdater(): void {
   if (isWindowsStoreBuild()) {
     startupLogger.info(
       'Auto-updater disabled for Microsoft Store packages (updates are delivered by Microsoft Store).',
@@ -758,27 +1373,33 @@ function setupAutoUpdater() {
     return;
   }
 
-  // Configure auto-updater
   autoUpdater.logger = {
     info: (m: string) => startupLogger.info(`[AutoUpdater] ${m}`),
     warn: (m: string) => startupLogger.warn(`[AutoUpdater] ${m}`),
     error: (m: string) => startupLogger.error(`[AutoUpdater] ${m}`),
-    debug: (m: string) => startupLogger.info(`[AutoUpdater] ${m}`),
-  } as any;
+    debug: (m: string) => startupLogger.debug(`[AutoUpdater] ${m}`),
+  };
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
-  // Check for updates on startup (after 5 seconds)
-  setTimeout(() => {
-    autoUpdater.checkForUpdatesAndNotify();
+  const checkForUpdatesSafely = () => {
+    if (isQuitting) return;
+    void autoUpdater.checkForUpdatesAndNotify().catch((error: unknown) => {
+      startupLogger.warn('AutoUpdater check failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+
+  autoUpdaterInitialTimeout = setTimeout(() => {
+    autoUpdaterInitialTimeout = null;
+    checkForUpdatesSafely();
   }, 5000);
 
-  // Check for updates every 4 hours
-  setInterval(() => {
-    autoUpdater.checkForUpdatesAndNotify();
+  autoUpdaterInterval = setInterval(() => {
+    checkForUpdatesSafely();
   }, 4 * 60 * 60 * 1000);
 
-  // Handle update events
   autoUpdater.on('checking-for-update', () => {
     startupLogger.info('Checking for updates...');
   });
@@ -801,20 +1422,30 @@ function setupAutoUpdater() {
     startupLogger.info(`Update downloaded: ${info.version}`);
     mainWindow?.webContents.send('update-downloaded', info);
 
-    // Prompt user to restart
-    dialog.showMessageBox(mainWindow!, {
-      type: 'info',
-      title: 'Update Ready',
-      message: 'A new version has been downloaded',
-      detail: `Version ${info.version} will be installed when you restart the application. Restart now?`,
-      buttons: ['Restart Now', 'Later'],
-      defaultId: 0,
-      cancelId: 1,
-    }).then(result => {
-      if (result.response === 0) {
-        autoUpdater.quitAndInstall();
-      }
-    });
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+
+    void dialog
+      .showMessageBox(mainWindow, {
+        type: 'info',
+        title: 'Update Ready',
+        message: 'A new version has been downloaded',
+        detail: `Version ${info.version} will be installed when you restart the application. Restart now?`,
+        buttons: ['Restart Now', 'Later'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      .then((result) => {
+        if (result.response === 0) {
+          autoUpdater.quitAndInstall();
+        }
+      })
+      .catch((error: unknown) => {
+        startupLogger.warn('Failed to show update-downloaded dialog', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
   });
 
   autoUpdater.on('error', (error) => {
@@ -826,7 +1457,14 @@ function setupAutoUpdater() {
 /**
  * Application lifecycle
  */
-app.whenReady().then(async () => {
+void app.whenReady().then(async () => {
+  startupLogger.info('Local mode configured', {
+    userDataPath: app.getPath('userData'),
+    exportsPath: getExportsRootPath(),
+    initialPort: currentServerPort,
+  });
+
+  setupSessionSecurity();
   await startServer();
   createWindow();
   createMenu();
@@ -838,67 +1476,77 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-  // On macOS, keep app running in dock
   if (process.platform !== 'darwin') {
     app.quit();
   }
 });
 
 app.on('activate', () => {
-  // On macOS, recreate window when dock icon is clicked
   if (mainWindow === null) {
     createWindow();
   }
 });
 
-// Graceful shutdown
-app.on('before-quit', () => {
-  startupLogger.info('Application shutting down');
-  
-  // Clean up PID file
-  try {
-    const pidPath = path.join(app.getPath('userData'), 'server.pid');
-    if (fs.existsSync(pidPath)) {
-      fs.unlinkSync(pidPath);
-    }
-  } catch {
-    // Ignore cleanup errors for silent exit
+// EHR-09 / CRM-08 / OPS-13: Coordinated async graceful shutdown
+app.on('before-quit', (event) => {
+  if (isShutdownComplete) {
+    return;
   }
 
-  if (serverProcess) {
-    const pid = serverProcess.pid;
-    startupLogger.info(`Killing backend server process: ${pid}`);
-    serverProcess.kill();
-    serverProcess = null;
+  event.preventDefault();
+  isQuitting = true;
+
+  if (isShutdownInProgress) {
+    return;
   }
+  isShutdownInProgress = true;
+
+  void (async () => {
+    try {
+      startupLogger.info('Application shutting down');
+      cleanupTimers();
+      await stopServerGracefully(GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+      removePidFile();
+      if (tray && !tray.isDestroyed()) {
+        tray.destroy();
+        tray = null;
+      }
+      await startupLogger.close();
+    } catch (error) {
+      console.error('[Electron] Error during graceful shutdown:', error);
+    } finally {
+      isShutdownComplete = true;
+      app.quit();
+    }
+  })();
 });
 
 /**
- * Cleanup orphaned backend processes from previous crashes
+ * Cleanup orphaned backend PID files from previous crashes
  */
-function cleanupOrphanedProcesses() {
+function cleanupOrphanedProcesses(): void {
   const pidPath = path.join(app.getPath('userData'), 'server.pid');
   if (fs.existsSync(pidPath)) {
     try {
       const data = fs.readFileSync(pidPath, 'utf8').trim();
       const oldPid = parseInt(data, 10);
-      if (oldPid && !isNaN(oldPid)) {
+      if (oldPid && !Number.isNaN(oldPid)) {
         try {
-          process.kill(oldPid, 0); // Check if process exists
+          process.kill(oldPid, 0);
           startupLogger.warn(
             `Potential orphan server process detected: ${oldPid}. ` +
-            'Skipping forced termination to avoid PID-reuse killing of unrelated processes.',
+              'Skipping forced termination to avoid PID-reuse killing of unrelated processes.',
           );
         } catch {
-          // Process does not exist, which is fine
+          // Process does not exist
         }
       }
     } catch (error) {
       startupLogger.error('Error cleaning up orphans', { error: String(error) });
     }
-    
-    try { 
-      fs.unlinkSync(pidPath); 
+
+    try {
+      fs.unlinkSync(pidPath);
     } catch (rmErr) {
       startupLogger.warn('Failed to remove stale PID file', { error: String(rmErr) });
     }
@@ -908,8 +1556,6 @@ function cleanupOrphanedProcesses() {
 /**
  * Find an available port starting from basePort
  */
-import { createServer } from 'http';
-
 async function findAvailablePort(basePort: number, maxAttempts = 10): Promise<number> {
   for (let i = 0; i < maxAttempts; i++) {
     const port = basePort + i;
@@ -934,10 +1580,19 @@ async function findAvailablePort(basePort: number, maxAttempts = 10): Promise<nu
  */
 async function waitForBackend(baseUrl: string, maxAttempts = 30): Promise<void> {
   startupLogger.info(`Polling backend readiness at ${baseUrl}/health...`);
-  
+
+  const headers: Record<string, string> = {};
+  if (localIpcToken) {
+    headers['x-local-ipc-token'] = localIpcToken;
+  }
+
   for (let i = 0; i < maxAttempts; i++) {
+    if (isQuitting) {
+      throw new Error('Application is shutting down');
+    }
+
     try {
-      const response = await fetch(`${baseUrl}/health`);
+      const response = await fetch(`${baseUrl}/health`, { headers });
       if (response.ok) {
         if (serverStartupTimeoutHandle) {
           clearTimeout(serverStartupTimeoutHandle);
@@ -946,21 +1601,18 @@ async function waitForBackend(baseUrl: string, maxAttempts = 30): Promise<void> 
         startupLogger.info('Backend is ready!');
         return;
       }
-    } catch (e) {
+    } catch {
       // Not ready yet
     }
-    
-    // Check if process actually exited during startup.
-    // UtilityProcess.pid can be undefined during initialization and should not be
-    // treated as an immediate crash signal.
+
     if (serverProcessExited) {
       const exitSuffix =
         serverProcessExitCode === null ? '' : ` (exit code ${serverProcessExitCode})`;
       throw new Error(`Backend server process exited unexpectedly during startup${exitSuffix}.`);
     }
 
-    await new Promise(r => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 500));
   }
-  
+
   throw new Error('Timeout waiting for backend server to start.');
 }

@@ -1,0 +1,114 @@
+groups:
+  - name: cyberdocgen.slo.alerts
+    interval: 30s
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{job="cyberdocgen",status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total{job="cyberdocgen"}[5m])), 1)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: cyberdocgen
+          slo: availability
+        annotations:
+          summary: "CyberDocGen 5xx error rate exceeds 5%"
+          description: "5xx HTTP error ratio is {{ $value | humanizePercentage }} over the last 5 minutes (threshold: 5%)."
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="cyberdocgen"}[5m]))
+          ) > 2.0
+        for: 5m
+        labels:
+          severity: warning
+          service: cyberdocgen
+          slo: latency
+        annotations:
+          summary: "CyberDocGen HTTP p95 latency exceeds 2.0s"
+          description: "95th percentile HTTP response latency has been {{ $value | humanizeDuration }} for more than 5 minutes."
+
+      - alert: DbPoolSaturation
+        expr: |
+          (
+            cyberdocgen_db_pool_waiting_clients{job="cyberdocgen"} > 0
+          )
+          or
+          (
+            (cyberdocgen_db_pool_total_clients{job="cyberdocgen"} - cyberdocgen_db_pool_idle_clients{job="cyberdocgen"})
+            /
+            clamp_min(cyberdocgen_db_pool_max_clients{job="cyberdocgen"}, 1)
+          ) > 0.85
+        for: 3m
+        labels:
+          severity: critical
+          service: cyberdocgen
+          component: database
+        annotations:
+          summary: "CyberDocGen PostgreSQL connection pool saturated"
+          description: "Database connection pool utilization exceeded 85% or requests are queued waiting for connections for 3+ minutes."
+
+      - alert: AuditChainFailure
+        expr: |
+          increase(cyberdocgen_audit_chain_failures_total{job="cyberdocgen"}[5m]) > 0
+          or
+          increase(cyberdocgen_audit_write_failures_total{job="cyberdocgen"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: cyberdocgen
+          component: compliance-audit
+        annotations:
+          summary: "Compliance audit log write or HMAC chain integrity failure detected"
+          description: "One or more audit log writes or tamper-evident hash chain verifications failed in the last 5 minutes. Investigate immediately."
+
+      - alert: MemoryPressure
+        expr: |
+          (
+            process_resident_memory_bytes{job="cyberdocgen"}
+            /
+            clamp_min(container_spec_memory_limit_bytes{container="cyberdocgen"}, 1073741824)
+          ) > 0.85
+          or
+          (
+            nodejs_heap_size_used_bytes{job="cyberdocgen"}
+            /
+            clamp_min(nodejs_heap_size_total_bytes{job="cyberdocgen"}, 1)
+          ) > 0.90
+        for: 5m
+        labels:
+          severity: warning
+          service: cyberdocgen
+          component: runtime
+        annotations:
+          summary: "CyberDocGen pod experiencing sustained memory pressure"
+          description: "Process RSS exceeded 85% of container memory limit or V8 heap usage exceeded 90% for 5 minutes."
+
+      - alert: PodRestartLoop
+        expr: |
+          increase(kube_pod_container_status_restarts_total{namespace="cyberdocgen",container="cyberdocgen"}[15m]) > 3
+        for: 2m
+        labels:
+          severity: critical
+          service: cyberdocgen
+          component: kubernetes
+        annotations:
+          summary: "CyberDocGen pod restarting repeatedly (CrashLoopBackOff risk)"
+          description: "Pod {{ $labels.pod }} restarted {{ $value }} times in the last 15 minutes."
+
+      - alert: AiCircuitBreakerOpen
+        expr: |
+          cyberdocgen_circuit_breaker_state{job="cyberdocgen",breaker=~"openai|anthropic|gemini"} == 1
+        for: 2m
+        labels:
+          severity: warning
+          service: cyberdocgen
+          component: ai-providers
+        annotations:
+          summary: "AI provider circuit breaker {{ $labels.breaker }} is OPEN"
+          description: "Circuit breaker for {{ $labels.breaker }} has remained OPEN for more than 2 minutes; traffic is falling back to secondary models or offline templates."

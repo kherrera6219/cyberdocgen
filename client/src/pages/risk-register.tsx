@@ -21,8 +21,10 @@ import {
   Activity, 
   Trash2 
 } from "lucide-react";
-import { EmptyStateCard } from "@/components/ui/loading-error-states";
-import type { Risk, Document } from "@shared/schema";
+import { EmptyStateCard, ErrorCard } from "@/components/ui/loading-error-states";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import type { Risk, Document } from "@shared/types/schema";
 
 interface ControlTestResult {
   controlId: string;
@@ -68,7 +70,7 @@ export default function RiskRegister() {
   const [selectedControl, setSelectedControl] = useState<string[]>([]);
 
   // 1. Fetch Risks
-  const { data: risksResponse, isLoading: risksLoading } = useQuery<Risk[] | { success?: boolean; data?: Risk[] }>({
+  const { data: risksResponse, isLoading: risksLoading, isError: risksError, error: risksErrorObj, refetch: refetchRisks } = useQuery<Risk[] | { success?: boolean; data?: Risk[] }>({
     queryKey: ["/api/risks"],
   });
 
@@ -275,7 +277,13 @@ export default function RiskRegister() {
       </div>
 
       {/* Tab: Threat Kanban Register */}
-      {activeTab === "kanban" && (
+      {activeTab === "kanban" && risksError ? (
+        <ErrorCard
+          title="Failed to load risk register"
+          message={getUserFriendlyErrorMessage(risksErrorObj, "Unable to fetch risk register records.")}
+          onRetry={() => refetchRisks()}
+        />
+      ) : activeTab === "kanban" && (
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           {(["identified", "mitigated", "accepted", "transferred"] as const).map((colStatus) => {
             const filteredRisks = risks.filter(r => r.status === colStatus);
@@ -441,7 +449,7 @@ export default function RiskRegister() {
                         <span className="px-2 py-0.2 rounded bg-gray-150 dark:bg-gray-900 border border-gray-250 dark:border-gray-850">
                           ISO: {check.frameworks.iso27001}
                         </span>
-                        <span>Checked: {new Date(check.checkedAt).toLocaleTimeString()}</span>
+                        <span>Checked: {formatLocalDateTime(check.checkedAt, { showTimeZone: false })}</span>
                       </div>
                     </div>
                     <div>
@@ -495,7 +503,7 @@ export default function RiskRegister() {
                         <h4 className="font-bold text-sm text-gray-900 dark:text-white">Proposal for: {proposal.documentTitle}</h4>
                       </div>
                       <p className="text-xs text-gray-500 mt-1">Findings: {proposal.evidence}</p>
-                      <div className="text-[10px] text-gray-400 mt-1">Proposed At: {new Date(proposal.createdAt).toLocaleString()}</div>
+                      <div className="text-[10px] text-gray-400 mt-1">Proposed At: {formatLocalDateTime(proposal.createdAt)}</div>
                     </div>
                     <Button
                       onClick={() => setInspectProposal(proposal)}

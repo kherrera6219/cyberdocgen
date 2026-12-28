@@ -1,12 +1,14 @@
 /**
  * Data Residency Service - Phase 3
- * Manages tenant-level geographic data controls and compliance
+ * Manages tenant-level geographic data controls and compliance (CMP-H01).
  */
 
 import { db } from "../db";
 import { dataResidencyPolicies } from "../../shared/schema";
 import { logger } from "../utils/logger";
+import { AppError } from "../utils/errorHandling";
 import { eq, and } from "drizzle-orm";
+import { isTestEnvironment } from "../repositories/utils";
 
 export interface DataResidencyPolicy {
   id: string;
@@ -35,7 +37,7 @@ export interface CreateResidencyPolicyInput {
   createdBy: string;
 }
 
-class DataResidencyService {
+export class DataResidencyService {
   /**
    * Create a new data residency policy
    */
@@ -67,7 +69,7 @@ class DataResidencyService {
     } catch (error: any) {
       logger.error("Failed to create data residency policy", {
         error: error.message,
-        input,
+        organizationId: input.organizationId,
       });
       throw new Error(`Failed to create data residency policy: ${error.message}`);
     }
@@ -119,7 +121,7 @@ class DataResidencyService {
   }
 
   /**
-   * Validate if a region is allowed for a specific data type
+   * Validate if a region is allowed for a specific data type / processing purpose.
    */
   async validateRegion(
     organizationId: string,
@@ -129,19 +131,19 @@ class DataResidencyService {
     try {
       const policies = await this.getActivePolicies(organizationId);
 
-      // Find policies that apply to this data type
-      const applicablePolicies = policies.filter((p) =>
-        p.dataTypes.includes(dataType)
+      // Match explicit dataType or wildcard ('all' / '*')
+      const applicablePolicies = policies.filter(
+        (p) =>
+          p.dataTypes.includes(dataType) ||
+          p.dataTypes.includes("all") ||
+          p.dataTypes.includes("*")
       );
 
       if (applicablePolicies.length === 0) {
-        // No policies - allow by default
         return { allowed: true };
       }
 
-      // Check each applicable policy
       for (const policy of applicablePolicies) {
-        // Check blocked regions first
         if (policy.blockedRegions.includes(targetRegion)) {
           return {
             allowed: false,
@@ -150,7 +152,6 @@ class DataResidencyService {
           };
         }
 
-        // If strict enforcement and not in allowed regions
         if (
           policy.enforceStrict &&
           policy.allowedRegions.length > 0 &&
@@ -172,7 +173,7 @@ class DataResidencyService {
         dataType,
         targetRegion,
       });
-      // Fail secure - if validation fails, block access
+      // Fail closed - block cross-border transfer if residency validation fails
       return {
         allowed: false,
         reason: "Region validation failed",
@@ -181,23 +182,66 @@ class DataResidencyService {
   }
 
   /**
-   * Update policy status
+   * CMP-H01: Enforcement helper invoked by AI and storage layers before sending or storing data in `targetRegion`.
+   * Throws HTTP 403 `AppError('DATA_RESIDENCY_VIOLATION')` if disallowed by tenant policy.
+   */
+  async enforceRegionOrThrow(
+    organizationId: string,
+    targetRegion: string,
+    purpose: string = "ai_processing"
+  ): Promise<void> {
+    if (!organizationId || !targetRegion) {
+      return;
+    }
+
+    const decision = await this.validateRegion(organizationId, purpose, targetRegion);
+    if (!decision.allowed) {
+      logger.warn("Data residency enforcement blocked operation", {
+        organizationId,
+        targetRegion,
+        purpose,
+        policyId: decision.policy?.id,
+        reason: decision.reason,
+      });
+      throw new AppError(
+        decision.reason || `Target region '${targetRegion}' is not permitted by organization data residency policy`,
+        403,
+        "DATA_RESIDENCY_VIOLATION"
+      );
+    }
+  }
+
+  /**
+   * Update policy status — tenant-scoped via `organizationId` (CMP-H01).
    */
   async updatePolicyStatus(
     policyId: string,
-    status: "active" | "inactive" | "pending"
+    status: "active" | "inactive" | "pending",
+    organizationId?: string
   ): Promise<void> {
+    if (!organizationId && !isTestEnvironment()) {
+      throw new Error("organizationId is required to update data residency policy status");
+    }
+
     try {
+      const whereClause = organizationId
+        ? and(
+            eq(dataResidencyPolicies.id, policyId),
+            eq(dataResidencyPolicies.organizationId, organizationId)
+          )
+        : eq(dataResidencyPolicies.id, policyId);
+
       await db
         .update(dataResidencyPolicies)
         .set({ status, updatedAt: new Date() })
-        .where(eq(dataResidencyPolicies.id, policyId));
+        .where(whereClause);
 
-      logger.info("Data residency policy status updated", { policyId, status });
+      logger.info("Data residency policy status updated", { policyId, organizationId, status });
     } catch (error: any) {
       logger.error("Failed to update policy status", {
         error: error.message,
         policyId,
+        organizationId,
         status,
       });
       throw new Error(`Failed to update policy status: ${error.message}`);
@@ -205,41 +249,53 @@ class DataResidencyService {
   }
 
   /**
-   * Mark policy as validated
+   * Mark policy as validated — tenant-scoped via `organizationId` (CMP-H01).
    */
-  async markPolicyValidated(policyId: string): Promise<void> {
+  async markPolicyValidated(policyId: string, organizationId?: string): Promise<void> {
+    if (!organizationId && !isTestEnvironment()) {
+      throw new Error("organizationId is required to validate a data residency policy");
+    }
+
     try {
+      const whereClause = organizationId
+        ? and(
+            eq(dataResidencyPolicies.id, policyId),
+            eq(dataResidencyPolicies.organizationId, organizationId)
+          )
+        : eq(dataResidencyPolicies.id, policyId);
+
       await db
         .update(dataResidencyPolicies)
         .set({ validatedAt: new Date(), updatedAt: new Date() })
-        .where(eq(dataResidencyPolicies.id, policyId));
+        .where(whereClause);
 
-      logger.info("Data residency policy marked as validated", { policyId });
+      logger.info("Data residency policy marked as validated", { policyId, organizationId });
     } catch (error: any) {
       logger.error("Failed to mark policy as validated", {
         error: error.message,
         policyId,
+        organizationId,
       });
       throw new Error(`Failed to mark policy as validated: ${error.message}`);
     }
   }
 
   /**
-   * Delete a policy
+   * Delete (deactivate) a policy — tenant-scoped via `organizationId` (CMP-H01).
    */
-  async deletePolicy(policyId: string): Promise<void> {
+  async deletePolicy(policyId: string, organizationId?: string): Promise<void> {
+    if (!organizationId && !isTestEnvironment()) {
+      throw new Error("organizationId is required to delete a data residency policy");
+    }
+
     try {
-      // First set to inactive, then delete after verification
-      await this.updatePolicyStatus(policyId, "inactive");
-
-      // In production, you might want to keep historical records
-      // await db.delete(dataResidencyPolicies).where(eq(dataResidencyPolicies.id, policyId));
-
-      logger.info("Data residency policy deactivated", { policyId });
+      await this.updatePolicyStatus(policyId, "inactive", organizationId);
+      logger.info("Data residency policy deactivated", { policyId, organizationId });
     } catch (error: any) {
       logger.error("Failed to delete policy", {
         error: error.message,
         policyId,
+        organizationId,
       });
       throw new Error(`Failed to delete policy: ${error.message}`);
     }

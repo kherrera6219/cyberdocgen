@@ -2,7 +2,9 @@ import React, { useState, useEffect } from "react";
 import { WifiOff } from "lucide-react";
 
 export const NetworkBanner: React.FC = () => {
-  const [isOffline, setIsOffline] = useState(!navigator.onLine);
+  const [isOffline, setIsOffline] = useState(
+    typeof navigator !== "undefined" ? !navigator.onLine : false
+  );
 
   useEffect(() => {
     const handleOnline = () => setIsOffline(false);
@@ -25,10 +27,11 @@ export const NetworkBanner: React.FC = () => {
       role="status"
       aria-live="polite"
       aria-atomic="true"
+      data-testid="network-offline-banner"
     >
-      <WifiOff className="w-4 h-4" />
+      <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
       <span className="text-sm font-medium">
-        You are currently offline. Some features may be unavailable.
+        You are currently offline. Some features may be unavailable until your connection is restored.
       </span>
     </div>
   );

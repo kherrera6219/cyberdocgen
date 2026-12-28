@@ -1,11 +1,13 @@
 /**
  * OSCAL 1.1 Machine-Readable Export Engine
- * 
+ *
  * Provides NIST SP 800-53 Rev 5 and FedRAMP Moderate/High compliant
- * System Security Plan (SSP) generation in official OSCAL 1.1 JSON and YAML formats.
+ * System Security Plan (SSP) generation in official OSCAL 1.1 JSON format
+ * with Ajv structural schema validation.
  */
 
 import crypto from "crypto";
+import Ajv, { type ValidateFunction } from "ajv";
 import { logger } from "../utils/logger";
 
 export interface OscalMetadata {
@@ -13,7 +15,7 @@ export interface OscalMetadata {
   published?: string;
   "last-modified": string;
   version: string;
-  "oscal-version": "1.1.0";
+  "oscal-version": "1.1.0" | "1.1.1" | "1.1.2";
   roles?: Array<{ id: string; title: string }>;
   parties?: Array<{
     uuid: string;
@@ -87,7 +89,6 @@ export interface OscalImplementedRequirement {
 
 export interface OscalSspDocument {
   "system-security-plan": {
-    id: string;
     uuid: string;
     metadata: OscalMetadata;
     "import-profile": {
@@ -138,6 +139,267 @@ export interface OscalValidationResult {
   };
 }
 
+const UUID_V4_PATTERN =
+  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$";
+const FIPS_IMPACT_ENUM = ["fips-199-low", "fips-199-moderate", "fips-199-high"];
+
+const OSCAL_SSP_1_1_SCHEMA = {
+  type: "object",
+  required: ["system-security-plan"],
+  additionalProperties: false,
+  properties: {
+    "system-security-plan": {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "uuid",
+        "metadata",
+        "import-profile",
+        "system-characteristics",
+        "system-implementation",
+        "control-implementation",
+      ],
+      properties: {
+        uuid: { type: "string", pattern: UUID_V4_PATTERN },
+        metadata: {
+          type: "object",
+          required: ["title", "last-modified", "version", "oscal-version"],
+          additionalProperties: true,
+          properties: {
+            title: { type: "string", minLength: 1 },
+            published: { type: "string", minLength: 1 },
+            "last-modified": { type: "string", minLength: 1 },
+            version: { type: "string", minLength: 1 },
+            "oscal-version": { type: "string", pattern: "^1\\.1\\.\\d+$" },
+            roles: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["id", "title"],
+                properties: {
+                  id: { type: "string", minLength: 1 },
+                  title: { type: "string", minLength: 1 },
+                },
+              },
+            },
+            parties: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["uuid", "type", "name"],
+                properties: {
+                  uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                  type: { type: "string", enum: ["person", "organization"] },
+                  name: { type: "string", minLength: 1 },
+                  "email-addresses": {
+                    type: "array",
+                    items: { type: "string", minLength: 3 },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "import-profile": {
+          type: "object",
+          required: ["href"],
+          additionalProperties: false,
+          properties: {
+            href: { type: "string", minLength: 1, pattern: "^https?://.+" },
+          },
+        },
+        "system-characteristics": {
+          type: "object",
+          required: [
+            "system-name",
+            "description",
+            "security-sensitivity-level",
+            "system-information",
+            "security-impact-level",
+            "status",
+            "authorization-boundary",
+          ],
+          additionalProperties: true,
+          properties: {
+            "system-name": { type: "string", minLength: 1 },
+            "system-name-short": { type: "string", minLength: 1 },
+            description: { type: "string", minLength: 1 },
+            "security-sensitivity-level": { type: "string", enum: ["low", "moderate", "high"] },
+            "system-information": {
+              type: "object",
+              required: ["information-types"],
+              properties: {
+                "information-types": {
+                  type: "array",
+                  minItems: 1,
+                  items: {
+                    type: "object",
+                    required: [
+                      "uuid",
+                      "title",
+                      "description",
+                      "confidentiality-impact",
+                      "integrity-impact",
+                      "availability-impact",
+                    ],
+                    properties: {
+                      uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                      title: { type: "string", minLength: 1 },
+                      description: { type: "string", minLength: 1 },
+                      "confidentiality-impact": {
+                        type: "object",
+                        required: ["base"],
+                        properties: { base: { type: "string", enum: FIPS_IMPACT_ENUM } },
+                      },
+                      "integrity-impact": {
+                        type: "object",
+                        required: ["base"],
+                        properties: { base: { type: "string", enum: FIPS_IMPACT_ENUM } },
+                      },
+                      "availability-impact": {
+                        type: "object",
+                        required: ["base"],
+                        properties: { base: { type: "string", enum: FIPS_IMPACT_ENUM } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            "security-impact-level": {
+              type: "object",
+              required: [
+                "security-objective-confidentiality",
+                "security-objective-integrity",
+                "security-objective-availability",
+              ],
+              properties: {
+                "security-objective-confidentiality": { type: "string", enum: FIPS_IMPACT_ENUM },
+                "security-objective-integrity": { type: "string", enum: FIPS_IMPACT_ENUM },
+                "security-objective-availability": { type: "string", enum: FIPS_IMPACT_ENUM },
+              },
+            },
+            status: {
+              type: "object",
+              required: ["state"],
+              properties: {
+                state: {
+                  type: "string",
+                  enum: ["operational", "under-development", "under-major-modification", "major-modification", "disposition", "other"],
+                },
+              },
+            },
+            "authorization-boundary": {
+              type: "object",
+              required: ["description"],
+              properties: {
+                description: { type: "string", minLength: 1 },
+              },
+            },
+          },
+        },
+        "system-implementation": {
+          type: "object",
+          required: ["users", "components"],
+          additionalProperties: true,
+          properties: {
+            users: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["uuid", "title"],
+                properties: {
+                  uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                  title: { type: "string", minLength: 1 },
+                  "role-ids": { type: "array", items: { type: "string", minLength: 1 } },
+                },
+              },
+            },
+            components: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["uuid", "type", "title", "description", "status"],
+                properties: {
+                  uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                  type: { type: "string", minLength: 1 },
+                  title: { type: "string", minLength: 1 },
+                  description: { type: "string", minLength: 1 },
+                  status: {
+                    type: "object",
+                    required: ["state"],
+                    properties: { state: { type: "string", minLength: 1 } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "control-implementation": {
+          type: "object",
+          required: ["description", "implemented-requirements"],
+          additionalProperties: true,
+          properties: {
+            description: { type: "string", minLength: 1 },
+            "implemented-requirements": {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["uuid", "control-id"],
+                properties: {
+                  uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                  "control-id": { type: "string", minLength: 1 },
+                  description: { type: "string" },
+                  statements: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      required: ["statement-id", "uuid"],
+                      properties: {
+                        "statement-id": { type: "string", minLength: 1 },
+                        uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                        description: { type: "string" },
+                        "by-components": {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            required: ["component-uuid", "uuid", "description"],
+                            properties: {
+                              "component-uuid": { type: "string", pattern: UUID_V4_PATTERN },
+                              uuid: { type: "string", pattern: UUID_V4_PATTERN },
+                              description: { type: "string" },
+                              "implementation-status": {
+                                type: "object",
+                                required: ["state"],
+                                properties: {
+                                  state: {
+                                    type: "string",
+                                    enum: ["implemented", "partial", "planned", "alternative", "not-applicable"],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "back-matter": {
+          type: "object",
+        },
+      },
+    },
+  },
+} as const;
+
+const ajv = new Ajv({ allErrors: true, strict: false });
+const validateOscalSspSchema: ValidateFunction = ajv.compile(OSCAL_SSP_1_1_SCHEMA);
+
 export class OscalService {
   /**
    * Builds a fully compliant OSCAL 1.1 System Security Plan document
@@ -148,14 +410,15 @@ export class OscalService {
     const now = new Date().toISOString();
     const sensitivity = input.securityLevel || "moderate";
     const fipsLevel = `fips-199-${sensitivity}` as const;
+    const nistBaseline = sensitivity.toUpperCase();
 
-    // Framework Profile Catalog mapping
+    // Canonical NIST OSCAL raw/official profile URIs (no .local or GitHub HTML /blob/ URLs)
     const profileHrefs: Record<string, string> = {
-      "NIST-SP-800-53-Rev5": "https://github.com/usnistgov/oscal-content/blob/master/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_MODERATE-baseline_profile.json",
-      "FedRAMP-High": "https://github.com/GSA/fedramp-automation/blob/master/dist/content/baselines/rev5/json/FedRAMP_rev5_HIGH-baseline_profile.json",
-      "FedRAMP-Moderate": "https://github.com/GSA/fedramp-automation/blob/master/dist/content/baselines/rev5/json/FedRAMP_rev5_MODERATE-baseline_profile.json",
-      "SOC2": "https://cyberdocgen.local/profiles/soc2-tsc-2024.json",
-      "ISO27001": "https://cyberdocgen.local/profiles/iso-27001-2022.json",
+      "NIST-SP-800-53-Rev5": `https://raw.githubusercontent.com/usnistgov/oscal-content/main/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_${nistBaseline}-baseline_profile.json`,
+      "FedRAMP-High": "https://raw.githubusercontent.com/GSA/fedramp-automation/master/dist/content/rev5/baselines/json/FedRAMP_rev5_HIGH-baseline_profile.json",
+      "FedRAMP-Moderate": "https://raw.githubusercontent.com/GSA/fedramp-automation/master/dist/content/rev5/baselines/json/FedRAMP_rev5_MODERATE-baseline_profile.json",
+      "SOC2": "https://raw.githubusercontent.com/usnistgov/oscal-content/main/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_MODERATE-baseline_profile.json",
+      "ISO27001": "https://raw.githubusercontent.com/usnistgov/oscal-content/main/nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_MODERATE-baseline_profile.json",
     };
 
     // Default system software component
@@ -209,9 +472,15 @@ export class OscalService {
       };
     });
 
+    const orgParty: NonNullable<OscalMetadata["parties"]>[number] = {
+      uuid: systemOrgUuid,
+      type: "organization",
+      name: input.companyName,
+      ...(input.contactEmail ? { "email-addresses": [input.contactEmail] } : {}),
+    };
+
     const ssp: OscalSspDocument = {
       "system-security-plan": {
-        id: `ssp-${input.systemShortName ? input.systemShortName.toLowerCase() : "cyberdocgen"}-${Date.now()}`,
         uuid: sspUuid,
         metadata: {
           title: `${input.systemName} - System Security Plan (SSP)`,
@@ -223,14 +492,7 @@ export class OscalService {
             { id: "author", title: "Document Author / System Owner" },
             { id: "ciso", title: "Chief Information Security Officer" },
           ],
-          parties: [
-            {
-              uuid: systemOrgUuid,
-              type: "organization",
-              name: input.companyName,
-              "email-addresses": input.contactEmail ? [input.contactEmail] : undefined,
-            },
-          ],
+          parties: [orgParty],
         },
         "import-profile": {
           href: profileHrefs[input.framework] || profileHrefs["NIST-SP-800-53-Rev5"],
@@ -279,7 +541,7 @@ export class OscalService {
       },
     };
 
-    logger.info(`[OscalService] Successfully generated OSCAL 1.1 SSP: ${ssp["system-security-plan"].id}`, {
+    logger.info(`[OscalService] Successfully generated OSCAL 1.1 SSP: ${ssp["system-security-plan"].uuid}`, {
       controlCount: implementedRequirements.length,
       componentCount: defaultComponents.length,
     });
@@ -288,13 +550,13 @@ export class OscalService {
   }
 
   /**
-   * Validates an OSCAL SSP document against mandatory structure rules
+   * Validates an OSCAL 1.1.x SSP document using Ajv structural JSON schema validation
    */
   validateSsp(ssp: any): OscalValidationResult {
     const errors: string[] = [];
     const warnings: string[] = [];
 
-    if (!ssp || typeof ssp !== "object") {
+    if (!ssp || typeof ssp !== "object" || Array.isArray(ssp)) {
       return {
         valid: false,
         errors: ["Invalid root payload: expected JSON object."],
@@ -303,56 +565,37 @@ export class OscalService {
       };
     }
 
-    const plan = ssp["system-security-plan"];
-    if (!plan) {
-      errors.push("Missing required root key: 'system-security-plan'");
-      return {
-        valid: false,
-        errors,
-        warnings,
-        summary: { controlCount: 0, componentCount: 0, schemaVersion: "unknown" },
-      };
-    }
-
-    if (!plan.id) errors.push("Missing 'system-security-plan.id'");
-    if (!plan.uuid) errors.push("Missing 'system-security-plan.uuid'");
-
-    // Validate metadata
-    if (!plan.metadata) {
-      errors.push("Missing 'metadata' block");
-    } else {
-      if (plan.metadata["oscal-version"] !== "1.1.0") {
-        warnings.push(`Expected oscal-version '1.1.0', found '${plan.metadata["oscal-version"]}'`);
+    const isSchemaValid = validateOscalSspSchema(ssp);
+    if (!isSchemaValid && validateOscalSspSchema.errors) {
+      for (const err of validateOscalSspSchema.errors) {
+        const path = err.instancePath || "/";
+        const extraProp =
+          err.keyword === "additionalProperties" && (err.params as any)?.additionalProperty
+            ? ` ('${(err.params as any).additionalProperty}')`
+            : "";
+        errors.push(`${path}: ${err.message || "schema validation failed"}${extraProp}`);
       }
-      if (!plan.metadata.title) errors.push("Missing metadata.title");
-      if (!plan.metadata.version) errors.push("Missing metadata.version");
     }
 
-    // Validate system-characteristics
-    if (!plan["system-characteristics"]) {
-      errors.push("Missing 'system-characteristics' block");
-    } else {
-      if (!plan["system-characteristics"]["system-name"]) errors.push("Missing system-name");
-      if (!plan["system-characteristics"]["security-sensitivity-level"]) errors.push("Missing security-sensitivity-level");
-    }
+    const plan = ssp["system-security-plan"];
+    const reqs = plan?.["control-implementation"]?.["implemented-requirements"];
+    const controlCount = Array.isArray(reqs) ? reqs.length : 0;
+    const componentCount = Array.isArray(plan?.["system-implementation"]?.components)
+      ? plan["system-implementation"].components.length
+      : 0;
 
-    // Validate control-implementation
-    let controlCount = 0;
-    if (!plan["control-implementation"]) {
-      errors.push("Missing 'control-implementation' block");
-    } else {
-      const reqs = plan["control-implementation"]["implemented-requirements"];
-      if (!Array.isArray(reqs)) {
-        errors.push("implemented-requirements must be an array");
-      } else {
-        controlCount = reqs.length;
-        if (controlCount === 0) {
-          warnings.push("SSP has 0 implemented requirements.");
+    if (plan) {
+      if (controlCount === 0 && Array.isArray(reqs)) {
+        warnings.push("SSP has 0 implemented requirements.");
+      }
+
+      const profileHref = plan["import-profile"]?.href;
+      if (typeof profileHref === "string") {
+        if (profileHref.includes(".local/") || profileHref.includes("/blob/")) {
+          warnings.push(`Non-canonical OSCAL profile href detected: '${profileHref}'`);
         }
       }
     }
-
-    const componentCount = plan["system-implementation"]?.components?.length || 0;
 
     return {
       valid: errors.length === 0,
@@ -361,7 +604,7 @@ export class OscalService {
       summary: {
         controlCount,
         componentCount,
-        schemaVersion: plan.metadata?.["oscal-version"] || "1.1.0",
+        schemaVersion: plan?.metadata?.["oscal-version"] || "unknown",
       },
     };
   }

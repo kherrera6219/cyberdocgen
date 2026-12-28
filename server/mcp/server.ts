@@ -3,10 +3,11 @@
  * Main server for Model Context Protocol
  */
 
+import crypto from 'crypto';
 import { Router } from 'express';
 import { agentClient } from './agentClient';
 import { toolRegistry } from './toolRegistry';
-import { AgentAttachment, AgentRequest, ToolContext, MCPMessageType } from './types';
+import { AgentAttachment, AgentRequest, ToolContext } from './types';
 import { logger } from '../utils/logger';
 import { auditService, AuditAction } from '../services/auditService';
 import { getUserId } from '../replitAuth';
@@ -16,9 +17,26 @@ export const mcpRouter = Router();
 
 const MAX_BATCH_EXECUTIONS = 10;
 const MAX_ATTACHMENTS = 10;
-const MAX_ATTACHMENT_CONTENT_CHARS = 2_000_000;
+// Per-attachment limit MUST be <= combined attachment limit (API-07)
+const MAX_ATTACHMENT_CONTENT_CHARS = 500_000;
 const MAX_TOTAL_ATTACHMENT_CONTENT_CHARS = 1_000_000;
 const TOOL_EXECUTION_TIMEOUT_MS = 30_000;
+
+/**
+ * Sanitize HTTP 500 error responses so internal error details never leak in production (EHR-06).
+ */
+function formatMcpInternalError(error: unknown): string {
+  if (process.env.NODE_ENV === 'production') {
+    return 'An internal server error occurred';
+  }
+  const raw = error instanceof Error ? error.message : 'Unknown error';
+  // Strip file paths and stack lines even in non-production
+  return raw.split('\n')[0].slice(0, 200);
+}
+
+function hashForAudit(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
 
 function resolveIdentityContext(req: any): Pick<ToolContext, 'userId' | 'organizationId'> {
   const userId = getUserId(req);
@@ -128,7 +146,7 @@ mcpRouter.get('/tools', async (req, res) => {
     logger.error('Failed to list tools', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -158,7 +176,7 @@ mcpRouter.get('/tools/:name', async (req, res) => {
     logger.error('Failed to get tool', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -203,9 +221,9 @@ mcpRouter.post('/tools/:name/execute', aiLimiter, async (req: any, res) => {
       metadata: additionalContext
     };
 
-    const result = await executeToolWithTimeout(name, parameters, context);
+    const result = await executeToolWithTimeout(name, parameters || {}, context);
 
-    // Log tool execution
+    // Log tool execution metadata without raw parameter values (OBS-08)
     await auditService.logAudit({
       action: AuditAction.READ,
       entityType: 'tool_execution',
@@ -214,8 +232,9 @@ mcpRouter.post('/tools/:name/execute', aiLimiter, async (req: any, res) => {
       ipAddress: req.ip,
       metadata: {
         toolName: name,
+        organizationId,
         success: result.success,
-        parameters
+        parameterKeys: parameters && typeof parameters === 'object' ? Object.keys(parameters) : [],
       }
     });
 
@@ -228,7 +247,7 @@ mcpRouter.post('/tools/:name/execute', aiLimiter, async (req: any, res) => {
     logger.error('Tool execution failed', { error: errorMessage, tool: req.params.name });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -258,7 +277,7 @@ mcpRouter.get('/agents', async (req, res) => {
     logger.error('Failed to list agents', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -297,7 +316,7 @@ mcpRouter.get('/agents/:id', async (req, res) => {
     logger.error('Failed to get agent', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -372,7 +391,7 @@ mcpRouter.post('/agents/:id/execute', aiLimiter, async (req: any, res) => {
 
     const response = await agentClient.execute(agentRequest, context);
 
-    // Log agent execution
+    // Log agent execution metadata without raw unsanitized prompts (OBS-08)
     await auditService.logAudit({
       action: AuditAction.CREATE,
       entityType: 'agent_execution',
@@ -381,7 +400,9 @@ mcpRouter.post('/agents/:id/execute', aiLimiter, async (req: any, res) => {
       ipAddress: req.ip,
       metadata: {
         agentId: id,
-        prompt: prompt.substring(0, 100),
+        organizationId,
+        promptLength: trimmedPrompt.length,
+        promptHash: hashForAudit(trimmedPrompt),
         toolCallsCount: response.toolCalls?.length || 0,
         attachmentCount: normalizedAttachments?.length || 0,
         success: true
@@ -397,7 +418,7 @@ mcpRouter.post('/agents/:id/execute', aiLimiter, async (req: any, res) => {
     logger.error('Agent execution failed', { error: errorMessage, agentId: req.params.id });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -429,7 +450,7 @@ mcpRouter.post('/agents/:id/clear', aiLimiter, async (req: any, res) => {
     logger.error('Failed to clear conversation', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
@@ -464,13 +485,13 @@ mcpRouter.get('/health', async (req, res) => {
     res.status(500).json({
       success: false,
       status: 'unhealthy',
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
   }
 });
 
 /**
- * Batch tool execution
+ * Batch tool execution — pre-validates ALL items before executing item 1 (API-05)
  * POST /api/mcp/tools/batch
  */
 mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
@@ -506,22 +527,14 @@ mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
       });
     }
 
-    const context: ToolContext = {
-      userId,
-      organizationId,
-      sessionId: req.sessionID
-    };
-
-    const results: Array<{
-      toolName: string;
-      result: Awaited<ReturnType<typeof toolRegistry.executeTool>>;
-    }> = [];
-
-    for (const execution of executions) {
-      if (!execution || typeof execution !== 'object') {
+    // Phase 1: Pre-validate EVERY batch item before executing ANY side-effecting tool (API-05)
+    const validatedExecutions: Array<{ toolName: string; parameters: Record<string, any> }> = [];
+    for (let i = 0; i < executions.length; i++) {
+      const execution = executions[i];
+      if (!execution || typeof execution !== 'object' || Array.isArray(execution)) {
         return res.status(400).json({
           success: false,
-          error: 'Each execution must be an object',
+          error: `Execution at index ${i} must be an object`,
         });
       }
 
@@ -529,7 +542,7 @@ mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
       if (typeof toolName !== 'string' || toolName.trim().length === 0) {
         return res.status(400).json({
           success: false,
-          error: 'Each execution must include a non-empty toolName',
+          error: `Execution at index ${i} must include a non-empty toolName`,
         });
       }
 
@@ -550,6 +563,25 @@ mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
         });
       }
 
+      validatedExecutions.push({
+        toolName,
+        parameters: parameters ?? {},
+      });
+    }
+
+    const context: ToolContext = {
+      userId,
+      organizationId,
+      sessionId: req.sessionID
+    };
+
+    // Phase 2: Execute validated batch items
+    const results: Array<{
+      toolName: string;
+      result: Awaited<ReturnType<typeof toolRegistry.executeTool>>;
+    }> = [];
+
+    for (const { toolName, parameters } of validatedExecutions) {
       const result = await executeToolWithTimeout(toolName, parameters, context);
       results.push({
         toolName,
@@ -566,8 +598,163 @@ mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
     logger.error('Batch tool execution failed', { error: errorMessage });
     res.status(500).json({
       success: false,
-      error: errorMessage
+      error: formatMcpInternalError(error)
     });
+  }
+});
+
+/**
+ * JSON-RPC 2.0 Model Context Protocol (MCP) compatibility endpoint (API-07)
+ * Supports standard MCP methods: initialize, ping, tools/list, tools/call
+ * POST /api/mcp/rpc
+ */
+mcpRouter.post('/rpc', aiLimiter, async (req: any, res) => {
+  const body = req.body;
+  const id = body && typeof body === 'object' ? (body.id ?? null) : null;
+
+  const sendRpcError = (httpStatus: number, code: number, message: string) => {
+    return res.status(httpStatus).json({
+      jsonrpc: '2.0',
+      id,
+      error: { code, message },
+    });
+  };
+
+  try {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendRpcError(400, -32600, 'Invalid JSON-RPC request');
+    }
+
+    if (body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+      return sendRpcError(400, -32600, 'Invalid JSON-RPC 2.0 envelope');
+    }
+
+    const method = body.method;
+    const params = body.params && typeof body.params === 'object' ? body.params : {};
+
+    switch (method) {
+      case 'initialize': {
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: {
+              tools: { listChanged: false },
+            },
+            serverInfo: {
+              name: 'cyberdocgen-mcp',
+              version: '2.4.0',
+            },
+          },
+        });
+      }
+
+      case 'notifications/initialized':
+      case 'ping': {
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {},
+        });
+      }
+
+      case 'tools/list': {
+        const docs = toolRegistry.getAllToolDocumentation();
+        const mcpTools = docs.map((tool: any) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: {
+            type: 'object',
+            properties: (tool.parameters || []).reduce((acc: Record<string, any>, p: any) => {
+              acc[p.name] = {
+                type: p.type,
+                description: p.description,
+                ...(p.enum ? { enum: p.enum } : {}),
+              };
+              return acc;
+            }, {}),
+            required: (tool.parameters || []).filter((p: any) => p.required).map((p: any) => p.name),
+          },
+        }));
+
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: mcpTools,
+          },
+        });
+      }
+
+      case 'tools/call': {
+        const { userId, organizationId } = resolveIdentityContext(req);
+        if (!userId) {
+          return sendRpcError(401, -32001, 'Authentication required');
+        }
+
+        const toolName = typeof params.name === 'string' ? params.name : '';
+        const toolArgs = params.arguments;
+
+        if (!toolName) {
+          return sendRpcError(400, -32602, 'Missing required parameter: name');
+        }
+
+        if (!toolRegistry.getToolDocumentation(toolName)) {
+          return sendRpcError(404, -32602, `Tool "${toolName}" not found`);
+        }
+
+        if (
+          toolArgs !== undefined
+          && (typeof toolArgs !== 'object' || Array.isArray(toolArgs) || toolArgs === null)
+        ) {
+          return sendRpcError(400, -32602, 'Tool arguments must be an object');
+        }
+
+        const context: ToolContext = {
+          userId,
+          organizationId,
+          sessionId: req.sessionID,
+        };
+
+        const result = await executeToolWithTimeout(toolName, toolArgs || {}, context);
+
+        await auditService.logAudit({
+          action: AuditAction.READ,
+          entityType: 'mcp_rpc_tool_call',
+          entityId: toolName,
+          userId,
+          ipAddress: req.ip,
+          metadata: {
+            toolName,
+            organizationId,
+            success: result.success,
+            argumentKeys: toolArgs && typeof toolArgs === 'object' ? Object.keys(toolArgs) : [],
+          },
+        });
+
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(result.success ? result.data ?? null : { error: result.error }),
+              },
+            ],
+            isError: !result.success,
+          },
+        });
+      }
+
+      default:
+        return sendRpcError(404, -32601, `Method not found: ${method}`);
+    }
+  } catch (error: unknown) {
+    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+    logger.error('MCP JSON-RPC handler failed', { error: errorMessage });
+    return sendRpcError(500, -32603, formatMcpInternalError(error));
   }
 });
 

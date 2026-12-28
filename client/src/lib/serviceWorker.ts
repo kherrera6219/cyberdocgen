@@ -2,9 +2,11 @@
  * Service Worker Registration and PWA Utilities
  *
  * Handles service worker registration, updates, and PWA features.
+ * Dispatches custom DOM events handled by React UI components instead of
+ * mutating document.body with raw innerHTML or low-contrast inline banners.
  */
 
-import { logger } from '../utils/logger';
+import { logger } from "../utils/logger";
 
 interface ServiceWorkerConfig {
   onUpdate?: (registration: ServiceWorkerRegistration) => void;
@@ -19,66 +21,61 @@ let swRegistration: ServiceWorkerRegistration | null = null;
  * Register service worker with update handling
  */
 export function registerServiceWorker(config: ServiceWorkerConfig = {}) {
-  if (!('serviceWorker' in navigator)) {
+  if (!("serviceWorker" in navigator)) {
     if (import.meta.env.DEV) {
-      logger.debug('[SW] Service workers not supported in this environment');
+      logger.debug("[SW] Service workers not supported in this environment");
     }
     return;
   }
 
   const isDev = import.meta.env.DEV;
 
-  window.addEventListener('load', async () => {
+  window.addEventListener("load", async () => {
     try {
-      const registration = await navigator.serviceWorker.register('/sw.js', {
-        scope: '/',
+      const registration = await navigator.serviceWorker.register("/sw.js", {
+        scope: "/",
       });
 
       swRegistration = registration;
 
       if (isDev) {
-        logger.info('[SW] Service worker registered:', registration.scope);
+        logger.info("[SW] Service worker registered:", registration.scope);
       }
 
       // Handle updates
-      registration.addEventListener('updatefound', () => {
+      registration.addEventListener("updatefound", () => {
         const newWorker = registration.installing;
 
         if (!newWorker) return;
 
-        newWorker.addEventListener('statechange', () => {
-          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-            // New service worker available
+        newWorker.addEventListener("statechange", () => {
+          if (newWorker.state === "installed" && navigator.serviceWorker.controller) {
             if (isDev) {
-              logger.info('[SW] New version available');
+              logger.info("[SW] New version available");
             }
 
             if (config.onUpdate) {
               config.onUpdate(registration);
             } else {
-              // Default behavior: show update notification
-              showUpdateNotification(registration);
+              notifyUpdateAvailable(registration);
             }
           }
         });
       });
 
-      // Success callback
       if (config.onSuccess) {
         config.onSuccess(registration);
       }
 
       // Check for updates every hour
       setInterval(() => {
-        registration.update();
+        void registration.update();
       }, 60 * 60 * 1000);
-
     } catch (error) {
-      logger.error('[SW] Registration failed:', error);
+      logger.error("[SW] Registration failed:", error);
     }
   });
 
-  // Online/offline detection
   setupOnlineOfflineDetection(config);
 }
 
@@ -86,7 +83,7 @@ export function registerServiceWorker(config: ServiceWorkerConfig = {}) {
  * Unregister service worker
  */
 export async function unregisterServiceWorker(): Promise<boolean> {
-  if (!('serviceWorker' in navigator)) return false;
+  if (!("serviceWorker" in navigator)) return false;
 
   const registration = await navigator.serviceWorker.getRegistration();
 
@@ -98,60 +95,15 @@ export async function unregisterServiceWorker(): Promise<boolean> {
 }
 
 /**
- * Show update notification when new version is available
+ * Notify React UI via custom event when a new service worker version is available.
+ * Avoids raw DOM innerHTML / inline styles that violate strict CSP and accessibility.
  */
-function showUpdateNotification(registration: ServiceWorkerRegistration) {
-  const updateBanner = document.createElement('div');
-  updateBanner.style.cssText = `
-    position: fixed;
-    bottom: 20px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: #2563eb;
-    color: white;
-    padding: 16px 24px;
-    border-radius: 8px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    z-index: 10000;
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  `;
-
-  updateBanner.innerHTML = `
-    <span>A new version is available!</span>
-    <button id="sw-update-btn" style="
-      background: white;
-      color: #2563eb;
-      border: none;
-      padding: 8px 16px;
-      border-radius: 4px;
-      cursor: pointer;
-      font-weight: 600;
-    ">Update</button>
-    <button id="sw-dismiss-btn" style="
-      background: transparent;
-      color: white;
-      border: 1px solid white;
-      padding: 8px 16px;
-      border-radius: 4px;
-      cursor: pointer;
-    ">Later</button>
-  `;
-
-  document.body.appendChild(updateBanner);
-
-  // Update button
-  document.getElementById('sw-update-btn')?.addEventListener('click', () => {
-    skipWaiting(registration);
-    document.body.removeChild(updateBanner);
-  });
-
-  // Dismiss button
-  document.getElementById('sw-dismiss-btn')?.addEventListener('click', () => {
-    document.body.removeChild(updateBanner);
-  });
+function notifyUpdateAvailable(registration: ServiceWorkerRegistration) {
+  window.dispatchEvent(
+    new CustomEvent("sw:update-available", {
+      detail: { registration },
+    })
+  );
 }
 
 /**
@@ -162,76 +114,37 @@ export function skipWaiting(registration: ServiceWorkerRegistration) {
 
   if (!waiting) return;
 
-  // Send message to service worker to skip waiting
-  waiting.postMessage({ type: 'SKIP_WAITING' });
+  waiting.postMessage({ type: "SKIP_WAITING" });
 
-  // Reload page when new service worker takes control
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    window.location.reload();
-  });
+  navigator.serviceWorker.addEventListener(
+    "controllerchange",
+    () => {
+      window.location.reload();
+    },
+    { once: true }
+  );
 }
 
 /**
- * Setup online/offline detection
+ * Setup online/offline detection callbacks.
+ * Visual offline status is rendered exclusively by the single accessible React <NetworkBanner />.
  */
 function setupOnlineOfflineDetection(config: ServiceWorkerConfig) {
   const updateOnlineStatus = () => {
     if (navigator.onLine) {
-      logger.info('[SW] Online');
-      hideOfflineBanner();
+      logger.info("[SW] Online");
       if (config.onOnline) config.onOnline();
     } else {
-      logger.info('[SW] Offline');
-      showOfflineBanner();
+      logger.info("[SW] Offline");
       if (config.onOffline) config.onOffline();
     }
   };
 
-  window.addEventListener('online', updateOnlineStatus);
-  window.addEventListener('offline', updateOnlineStatus);
+  window.addEventListener("online", updateOnlineStatus);
+  window.addEventListener("offline", updateOnlineStatus);
 
-  // Check initial status
-  if (!navigator.onLine) {
-    showOfflineBanner();
-    if (config.onOffline) config.onOffline();
-  }
-}
-
-/**
- * Show offline banner
- */
-function showOfflineBanner() {
-  // Don't show banner if already exists
-  if (document.getElementById('offline-banner')) return;
-
-  const banner = document.createElement('div');
-  banner.id = 'offline-banner';
-  banner.style.cssText = `
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    background: #f59e0b;
-    color: white;
-    padding: 12px;
-    text-align: center;
-    z-index: 10000;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    font-size: 14px;
-    font-weight: 500;
-  `;
-  banner.textContent = '⚠️ You are currently offline. Some features may be unavailable.';
-
-  document.body.appendChild(banner);
-}
-
-/**
- * Hide offline banner
- */
-function hideOfflineBanner() {
-  const banner = document.getElementById('offline-banner');
-  if (banner) {
-    banner.remove();
+  if (!navigator.onLine && config.onOffline) {
+    config.onOffline();
   }
 }
 
@@ -247,9 +160,9 @@ export function getServiceWorkerRegistration(): ServiceWorkerRegistration | null
  */
 export function isStandalone(): boolean {
   return (
-    window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as any).standalone === true ||
-    document.referrer.includes('android-app://')
+    window.matchMedia("(display-mode: standalone)").matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true ||
+    document.referrer.includes("android-app://")
   );
 }
 
@@ -257,7 +170,10 @@ export function isStandalone(): boolean {
  * Check if device is iOS
  */
 export function isIOS(): boolean {
-  return /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as any).MSStream;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+    !(window as Window & { MSStream?: unknown }).MSStream
+  );
 }
 
 /**
@@ -272,7 +188,7 @@ export function isAndroid(): boolean {
  */
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
 let deferredPrompt: BeforeInstallPromptEvent | null = null;
@@ -283,19 +199,19 @@ let deferredPrompt: BeforeInstallPromptEvent | null = null;
 export function setupInstallPrompt(
   onPromptAvailable?: (event: BeforeInstallPromptEvent) => void
 ) {
-  window.addEventListener('beforeinstallprompt', (e) => {
+  window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();
     deferredPrompt = e as BeforeInstallPromptEvent;
 
-    logger.info('[PWA] Install prompt available');
+    logger.info("[PWA] Install prompt available");
 
     if (onPromptAvailable) {
       onPromptAvailable(deferredPrompt);
     }
   });
 
-  window.addEventListener('appinstalled', () => {
-    logger.info('[PWA] App installed');
+  window.addEventListener("appinstalled", () => {
+    logger.info("[PWA] App installed");
     deferredPrompt = null;
   });
 }
@@ -305,7 +221,7 @@ export function setupInstallPrompt(
  */
 export async function showInstallPrompt(): Promise<boolean> {
   if (!deferredPrompt) {
-    logger.info('[PWA] Install prompt not available');
+    logger.info("[PWA] Install prompt not available");
     return false;
   }
 
@@ -313,13 +229,13 @@ export async function showInstallPrompt(): Promise<boolean> {
     await deferredPrompt.prompt();
     const choiceResult = await deferredPrompt.userChoice;
 
-    logger.info('[PWA] User choice:', choiceResult.outcome);
+    logger.info("[PWA] User choice:", choiceResult.outcome);
 
     deferredPrompt = null;
 
-    return choiceResult.outcome === 'accepted';
+    return choiceResult.outcome === "accepted";
   } catch (error) {
-    logger.error('[PWA] Install prompt error:', error);
+    logger.error("[PWA] Install prompt error:", error);
     return false;
   }
 }

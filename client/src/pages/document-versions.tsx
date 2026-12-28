@@ -1,6 +1,9 @@
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -19,7 +22,7 @@ import {
   Calendar,
   CheckCircle2,
 } from "lucide-react";
-import type { Document, DocumentVersion } from "@shared/schema";
+import type { Document, DocumentVersion } from "@shared/types/schema";
 
 interface DocumentVersionsProps {
   documentId: string;
@@ -80,7 +83,7 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
   const [compareMode, setCompareMode] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<DocumentVersion | null>(null);
 
-  const { data: versions = [], isLoading } = useQuery<DocumentVersion[]>({
+  const { data: versions = [], isLoading, isError, error, refetch } = useQuery<DocumentVersion[]>({
     queryKey: ["/api/documents", documentId, "versions"],
     enabled: Boolean(documentId),
     queryFn: async () => {
@@ -115,10 +118,10 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
       queryClient.invalidateQueries({ queryKey: ["/api/documents", documentId, "versions"] });
       queryClient.invalidateQueries({ queryKey: ["/api/documents", documentId, "detail"] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Restore Failed",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Failed to restore document version."),
         variant: "destructive",
       });
     },
@@ -162,13 +165,7 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
   const formatDate = (value: unknown) => {
     const date = parseVersionDate(value);
     if (!date) return "Unknown date";
-    return new Intl.DateTimeFormat("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
+    return formatLocalDateTime(date, { fallback: "Unknown date" });
   };
 
   const handleVersionSelect = (versionNumber: number) => {
@@ -247,7 +244,13 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
       )}
 
       {/* Version Timeline */}
-      {isLoading ? (
+      {isError ? (
+        <ErrorCard
+          title="Failed to load version history"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch document versions.")}
+          onRetry={() => refetch()}
+        />
+      ) : isLoading ? (
         <Card>
           <CardContent className="py-8 text-center text-muted-foreground">
             Loading version history...

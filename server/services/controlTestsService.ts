@@ -1,11 +1,14 @@
 import { db } from "../db";
 import { sql } from "drizzle-orm";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import fs from "fs";
 import path from "path";
 import { logger } from "../utils/logger";
 import { alertingService } from "./alertingService";
 import { snapshotService } from "./snapshotService";
+
+const DISK_CHECK_TIMEOUT_MS = 10_000;
+const DISK_CHECK_MAX_BUFFER = 1024 * 1024; // 1 MB
 
 export interface ControlTestResult {
   controlId: string;
@@ -225,33 +228,77 @@ export class ControlTestsService {
   private async testDiskSpace(): Promise<ControlTestResult> {
     const checkedAt = new Date();
     return new Promise((resolve) => {
-      const command = process.platform === 'win32'
-        ? 'powershell.exe -Command "Get-Volume -DriveLetter C | Select-Object -ExpandProperty SizeRemaining"'
-        : "df -B1 / | tail -n 1 | awk '{print $4}'";
-
-      exec(command, (error, stdout) => {
-        let freeGB = 100;
-        if (!error) {
-          const bytes = parseInt(stdout.trim(), 10);
-          if (!isNaN(bytes)) {
-            freeGB = bytes / (1024 * 1024 * 1024);
-          }
-        } else if (process.platform === 'win32') {
-          // Fallback to wmic
-          exec('wmic logicaldisk where "DeviceID=\'C:\'" get FreeSpace', (err, wmicStdout) => {
-            if (!err) {
-              const lines = wmicStdout.split('\n').map(l => l.trim()).filter(Boolean);
-              const bytes = parseInt(lines[1], 10);
+      if (process.platform === "win32") {
+        execFile(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Volume -DriveLetter C | Select-Object -ExpandProperty SizeRemaining",
+          ],
+          {
+            timeout: DISK_CHECK_TIMEOUT_MS,
+            maxBuffer: DISK_CHECK_MAX_BUFFER,
+            windowsHide: true,
+          },
+          (error, stdout) => {
+            let freeGB = 100;
+            if (!error) {
+              const bytes = parseInt(stdout.trim(), 10);
               if (!isNaN(bytes)) {
                 freeGB = bytes / (1024 * 1024 * 1024);
               }
+              this.resolveDiskSpaceResult(freeGB, checkedAt, resolve);
+              return;
             }
-            this.resolveDiskSpaceResult(freeGB, checkedAt, resolve);
-          });
-          return;
+
+            // Safe fallback without shell interpolation
+            execFile(
+              "wmic.exe",
+              ["logicaldisk", "where", "DeviceID='C:'", "get", "FreeSpace"],
+              {
+                timeout: DISK_CHECK_TIMEOUT_MS,
+                maxBuffer: DISK_CHECK_MAX_BUFFER,
+                windowsHide: true,
+              },
+              (err, wmicStdout) => {
+                if (!err) {
+                  const lines = wmicStdout.split("\n").map((l) => l.trim()).filter(Boolean);
+                  const bytes = parseInt(lines[1], 10);
+                  if (!isNaN(bytes)) {
+                    freeGB = bytes / (1024 * 1024 * 1024);
+                  }
+                }
+                this.resolveDiskSpaceResult(freeGB, checkedAt, resolve);
+              }
+            );
+          }
+        );
+        return;
+      }
+
+      execFile(
+        "df",
+        ["-k", "/"],
+        {
+          timeout: DISK_CHECK_TIMEOUT_MS,
+          maxBuffer: DISK_CHECK_MAX_BUFFER,
+        },
+        (error, stdout) => {
+          let freeGB = 100;
+          if (!error) {
+            const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+            const lastLine = lines[lines.length - 1] || "";
+            const columns = lastLine.trim().split(/\s+/);
+            const availKb = parseInt(columns[3] ?? "", 10);
+            if (!isNaN(availKb)) {
+              freeGB = (availKb * 1024) / (1024 * 1024 * 1024);
+            }
+          }
+          this.resolveDiskSpaceResult(freeGB, checkedAt, resolve);
         }
-        this.resolveDiskSpaceResult(freeGB, checkedAt, resolve);
-      });
+      );
     });
   }
 

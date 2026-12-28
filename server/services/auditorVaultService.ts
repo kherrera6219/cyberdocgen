@@ -1,13 +1,16 @@
 /**
  * Interactive Auditor Vault Export Service
- * 
- * Generates an encrypted, self-contained, zero-dependency HTML/JS package (.cyberdoc)
- * containing the complete compliance document, linked evidence with cryptographic
- * SHA-256 hashes, WebAuthn executive signatures, and an in-browser audit review workbench.
+ *
+ * Generates a self-contained, zero-dependency HTML/JS auditor review package
+ * containing the compliance document, linked evidence SHA-256 hashes,
+ * executive signature records, and an in-browser review workbench.
+ *
+ * Note: This HTML export is NOT encrypted unless wrapped by an external encryption layer.
+ * All dynamic interpolations are strictly HTML-escaped, DOM rendering uses safe
+ * createElement/textContent/addEventListener APIs, and a strict CSP is embedded.
  */
 
 import crypto from "crypto";
-import { logger } from "../utils/logger";
 import type { CryptographicSignatureManifest } from "./webauthnSignoffService";
 
 export interface VaultEvidenceItem {
@@ -42,20 +45,60 @@ export interface AuditorVaultData {
   controls: VaultControlItem[];
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function serializeSafeJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 export class AuditorVaultService {
   /**
-   * Generates a self-contained, zero-dependency HTML Auditor Vault package
+   * Generates a self-contained, XSS-hardened HTML Auditor Review Package
    */
   generateStandaloneVaultHtml(data: AuditorVaultData): string {
-    const rawDataJson = JSON.stringify(data);
-    const safeDataJson = rawDataJson.replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+    const controls = Array.isArray(data.controls) ? data.controls : [];
+    const evidence = Array.isArray(data.evidence) ? data.evidence : [];
+    const signatures = Array.isArray(data.signatures) ? data.signatures : [];
+    const normalizedData: AuditorVaultData = {
+      ...data,
+      controls,
+      evidence,
+      signatures,
+    };
+
+    const safeDataJson = serializeSafeJson(normalizedData);
+    const scriptNonce = crypto.randomBytes(16).toString("base64");
+    const generatedDateLabel = escapeHtml(
+      Number.isNaN(Date.parse(data.generatedAt))
+        ? data.generatedAt
+        : new Date(data.generatedAt).toISOString()
+    );
+
+    const safeTitle = escapeHtml(data.documentTitle);
+    const safeFramework = escapeHtml(data.framework);
+    const safeVersion = escapeHtml(data.version);
+    const safeOrgName = escapeHtml(data.organizationName);
+    const safeContentMarkdown = escapeHtml(data.contentMarkdown);
 
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auditor Vault - ${data.documentTitle} (${data.framework})</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>Auditor Review Package - ${safeTitle} (${safeFramework})</title>
   <style>
     :root {
       --bg: #090d16;
@@ -94,6 +137,7 @@ export class AuditorVaultService {
       margin-right: 8px;
     }
     .badge-success { background: #064e3b; color: #a7f3d0; }
+    .badge-warning { background: #78350f; color: #fde68a; }
     .nav-tabs {
       display: flex;
       gap: 12px;
@@ -111,6 +155,11 @@ export class AuditorVaultService {
     .nav-btn.active {
       background: var(--primary);
       border-color: var(--primary);
+      color: white;
+    }
+    .export-btn {
+      background: var(--success);
+      border-color: var(--success);
       color: white;
     }
     .tab-content { display: none; }
@@ -131,6 +180,7 @@ export class AuditorVaultService {
       border: 1px solid var(--border);
       padding: 10px 14px;
       text-align: left;
+      vertical-align: top;
     }
     th { background: #1e293b; color: #cbd5e1; }
     pre {
@@ -140,6 +190,8 @@ export class AuditorVaultService {
       overflow-x: auto;
       font-family: monospace;
       font-size: 13px;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
     .hash-chip {
       font-family: monospace;
@@ -148,6 +200,15 @@ export class AuditorVaultService {
       background: #082f49;
       padding: 2px 6px;
       border-radius: 4px;
+      display: inline-block;
+      margin: 2px 4px 2px 0;
+    }
+    .finding-select {
+      background: #1e293b;
+      color: white;
+      padding: 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
     }
   </style>
 </head>
@@ -155,31 +216,31 @@ export class AuditorVaultService {
   <div class="header">
     <div style="display: flex; justify-content: space-between; align-items: center;">
       <div>
-        <span class="badge">${data.framework}</span>
-        <span class="badge badge-success">Cryptographically Sealed</span>
-        <span class="badge">v${data.version}</span>
-        <h1 style="margin-top: 8px;">${data.documentTitle}</h1>
+        <span class="badge">${safeFramework}</span>
+        <span class="badge">Self-Contained Auditor Review Package</span>
+        <span class="badge">v${safeVersion}</span>
+        <h1 style="margin-top: 8px;">${safeTitle}</h1>
         <p style="color: var(--muted); font-size: 14px; margin-top: 4px;">
-          Organization: ${data.organizationName} | Generated: ${new Date(data.generatedAt).toLocaleString()}
+          Organization: ${safeOrgName} | Generated: ${generatedDateLabel}
         </p>
       </div>
       <div>
-        <button class="nav-btn" onclick="exportFindings()" style="background: var(--success); border-color: var(--success); color: white;">Export Audit Report</button>
+        <button id="export-findings-btn" type="button" class="nav-btn export-btn">Export Audit Report</button>
       </div>
     </div>
   </div>
 
-  <div class="nav-tabs">
-    <button class="nav-btn active" onclick="switchTab('document')">Document Content</button>
-    <button class="nav-btn" onclick="switchTab('controls')">Controls Matrix (${data.controls.length})</button>
-    <button class="nav-btn" onclick="switchTab('evidence')">Evidence Vault (${data.evidence.length})</button>
-    <button class="nav-btn" onclick="switchTab('signatures')">WebAuthn Signatures (${data.signatures.length})</button>
+  <div class="nav-tabs" role="tablist">
+    <button type="button" class="nav-btn active" data-tab="document">Document Content</button>
+    <button type="button" class="nav-btn" data-tab="controls">Controls Matrix (${controls.length})</button>
+    <button type="button" class="nav-btn" data-tab="evidence">Evidence Registry (${evidence.length})</button>
+    <button type="button" class="nav-btn" data-tab="signatures">Signature Records (${signatures.length})</button>
   </div>
 
   <div id="tab-document" class="tab-content active">
     <div class="card">
-      <h2 style="margin-bottom: 12px;">System Security Plan & Policy Text</h2>
-      <pre>${data.contentMarkdown.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>
+      <h2 style="margin-bottom: 12px;">System Security Plan &amp; Policy Text</h2>
+      <pre>${safeContentMarkdown}</pre>
     </div>
   </div>
 
@@ -205,7 +266,7 @@ export class AuditorVaultService {
 
   <div id="tab-evidence" class="tab-content">
     <div class="card">
-      <h2>Cryptographically Verified Evidence Registry</h2>
+      <h2>Evidence Provenance Registry</h2>
       <table>
         <thead>
           <tr>
@@ -224,7 +285,7 @@ export class AuditorVaultService {
 
   <div id="tab-signatures" class="tab-content">
     <div class="card">
-      <h2>Executive WebAuthn / Passkey Cryptographic Sign-Offs</h2>
+      <h2>Executive Cryptographic Sign-Off Records</h2>
       <table>
         <thead>
           <tr>
@@ -242,92 +303,170 @@ export class AuditorVaultService {
     </div>
   </div>
 
-  <script id="vault-data" type="application/json">
-    ${safeDataJson}
-  </script>
+  <script id="vault-data" type="application/json">${safeDataJson}</script>
 
-  <script>
-    const data = JSON.parse(document.getElementById("vault-data").textContent);
-    const auditorFindings = {};
+  <script nonce="${scriptNonce}">
+    (function () {
+      "use strict";
 
-    function switchTab(tabId) {
-      document.querySelectorAll(".tab-content").forEach(el => el.classList.remove("active"));
-      document.querySelectorAll(".nav-btn").forEach(el => el.classList.remove("active"));
-      document.getElementById("tab-" + tabId).classList.add("active");
-      event.target.classList.add("active");
-    }
+      const data = JSON.parse(document.getElementById("vault-data").textContent || "{}");
+      const auditorFindings = Object.create(null);
 
-    // Populate Controls Matrix
-    const controlsTbody = document.getElementById("controls-table-body");
-    data.controls.forEach(c => {
-      const tr = document.createElement("tr");
-      tr.innerHTML = \`
-        <td style="font-weight: 600;">\${c.controlId}</td>
-        <td>\${c.title}</td>
-        <td><span class="badge">\${c.status}</span></td>
-        <td style="font-size: 13px; max-width: 320px;">\${c.implementationNarrative}</td>
-        <td>\${c.evidenceIds.map(id => \`<span class="hash-chip">\${id}</span>\`).join(' ')}</td>
-        <td>
-          <select onchange="updateFinding('\${c.controlId}', this.value)" style="background: #1e293b; color: white; padding: 6px; border-radius: 4px; border: 1px solid var(--border);">
-            <option value="untested">Select Status</option>
-            <option value="effective">Tested - Effective</option>
-            <option value="deficiency">Deficiency Noted</option>
-            <option value="inconclusive">Requires Evidence</option>
-          </select>
-        </td>
-      \`;
-      controlsTbody.appendChild(tr);
-    });
+      function switchTab(tabId, activeButton) {
+        document.querySelectorAll(".tab-content").forEach(function (el) {
+          el.classList.remove("active");
+        });
+        document.querySelectorAll(".nav-tabs .nav-btn").forEach(function (el) {
+          el.classList.remove("active");
+        });
+        const targetPanel = document.getElementById("tab-" + tabId);
+        if (targetPanel) {
+          targetPanel.classList.add("active");
+        }
+        if (activeButton) {
+          activeButton.classList.add("active");
+        }
+      }
 
-    // Populate Evidence Registry
-    const evidenceTbody = document.getElementById("evidence-table-body");
-    data.evidence.forEach(e => {
-      const tr = document.createElement("tr");
-      tr.innerHTML = \`
-        <td style="font-weight: 600;">\${e.fileName}</td>
-        <td>\${e.fileType.toUpperCase()}</td>
-        <td><span class="hash-chip">\${e.sha256Hash.substring(0, 16)}...</span></td>
-        <td>\${(e.fileSizeBytes / 1024).toFixed(1)} KB</td>
-        <td>\${e.controlsCovered.join(', ')}</td>
-      \`;
-      evidenceTbody.appendChild(tr);
-    });
+      document.querySelectorAll(".nav-tabs .nav-btn[data-tab]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          switchTab(btn.getAttribute("data-tab"), btn);
+        });
+      });
 
-    // Populate Signatures
-    const sigTbody = document.getElementById("signatures-table-body");
-    data.signatures.forEach(s => {
-      const tr = document.createElement("tr");
-      tr.innerHTML = \`
-        <td><span class="hash-chip">\${s.signatureId}</span></td>
-        <td>\${s.signer.email}</td>
-        <td>\${s.signer.role}</td>
-        <td>\${s.algorithm}</td>
-        <td>\${new Date(s.signedAt).toLocaleString()}</td>
-        <td><span class="badge badge-success">FIDO2 Verified</span></td>
-      \`;
-      sigTbody.appendChild(tr);
-    });
+      function createTextCell(text, styles) {
+        const td = document.createElement("td");
+        td.textContent = String(text == null ? "" : text);
+        if (styles) {
+          Object.assign(td.style, styles);
+        }
+        return td;
+      }
 
-    function updateFinding(controlId, status) {
-      auditorFindings[controlId] = { status, timestamp: new Date().toISOString() };
-    }
+      function createSpan(className, text) {
+        const span = document.createElement("span");
+        span.className = className;
+        span.textContent = String(text == null ? "" : text);
+        return span;
+      }
 
-    function exportFindings() {
-      const exportPayload = {
-        documentId: data.documentId,
-        documentTitle: data.documentTitle,
-        framework: data.framework,
-        auditedAt: new Date().toISOString(),
-        findings: auditorFindings,
-      };
-      const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = \`audit-findings-\${data.framework}-\${data.documentId}.json\`;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
+      // Populate Controls Matrix safely via DOM APIs
+      const controlsTbody = document.getElementById("controls-table-body");
+      (Array.isArray(data.controls) ? data.controls : []).forEach(function (c) {
+        const tr = document.createElement("tr");
+
+        tr.appendChild(createTextCell(c.controlId, { fontWeight: "600" }));
+        tr.appendChild(createTextCell(c.title));
+
+        const statusTd = document.createElement("td");
+        statusTd.appendChild(createSpan("badge", c.status));
+        tr.appendChild(statusTd);
+
+        tr.appendChild(createTextCell(c.implementationNarrative, { fontSize: "13px", maxWidth: "320px" }));
+
+        const evidenceTd = document.createElement("td");
+        (Array.isArray(c.evidenceIds) ? c.evidenceIds : []).forEach(function (id) {
+          evidenceTd.appendChild(createSpan("hash-chip", id));
+        });
+        tr.appendChild(evidenceTd);
+
+        const findingTd = document.createElement("td");
+        const select = document.createElement("select");
+        select.className = "finding-select";
+        const options = [
+          ["untested", "Select Status"],
+          ["effective", "Tested - Effective"],
+          ["deficiency", "Deficiency Noted"],
+          ["inconclusive", "Requires Evidence"]
+        ];
+        options.forEach(function (pair) {
+          const opt = document.createElement("option");
+          opt.value = pair[0];
+          opt.textContent = pair[1];
+          select.appendChild(opt);
+        });
+        select.addEventListener("change", function () {
+          auditorFindings[String(c.controlId)] = {
+            status: select.value,
+            timestamp: new Date().toISOString()
+          };
+        });
+        findingTd.appendChild(select);
+        tr.appendChild(findingTd);
+
+        controlsTbody.appendChild(tr);
+      });
+
+      // Populate Evidence Registry safely via DOM APIs
+      const evidenceTbody = document.getElementById("evidence-table-body");
+      (Array.isArray(data.evidence) ? data.evidence : []).forEach(function (e) {
+        const tr = document.createElement("tr");
+        tr.appendChild(createTextCell(e.fileName, { fontWeight: "600" }));
+        tr.appendChild(createTextCell(String(e.fileType || "").toUpperCase()));
+
+        const hashTd = document.createElement("td");
+        const hashStr = String(e.sha256Hash || "");
+        hashTd.appendChild(createSpan("hash-chip", hashStr ? hashStr.substring(0, 16) + "..." : "N/A"));
+        tr.appendChild(hashTd);
+
+        const sizeKb = ((Number(e.fileSizeBytes) || 0) / 1024).toFixed(1) + " KB";
+        tr.appendChild(createTextCell(sizeKb));
+        tr.appendChild(createTextCell((Array.isArray(e.controlsCovered) ? e.controlsCovered : []).join(", ")));
+
+        evidenceTbody.appendChild(tr);
+      });
+
+      // Populate Signatures safely via DOM APIs — reflect actual verified boolean
+      const sigTbody = document.getElementById("signatures-table-body");
+      (Array.isArray(data.signatures) ? data.signatures : []).forEach(function (s) {
+        const tr = document.createElement("tr");
+
+        const sigIdTd = document.createElement("td");
+        sigIdTd.appendChild(createSpan("hash-chip", s.signatureId));
+        tr.appendChild(sigIdTd);
+
+        tr.appendChild(createTextCell(s.signer && s.signer.email ? s.signer.email : ""));
+        tr.appendChild(createTextCell(s.signer && s.signer.role ? s.signer.role : ""));
+        tr.appendChild(createTextCell(s.algorithm));
+
+        const signedDate = s.signedAt ? new Date(s.signedAt).toISOString() : "";
+        tr.appendChild(createTextCell(signedDate));
+
+        const verifyTd = document.createElement("td");
+        const isVerified = s.verified === true;
+        verifyTd.appendChild(
+          createSpan(
+            isVerified ? "badge badge-success" : "badge badge-warning",
+            isVerified ? "Cryptographically Verified" : "Unverified"
+          )
+        );
+        tr.appendChild(verifyTd);
+
+        sigTbody.appendChild(tr);
+      });
+
+      const exportBtn = document.getElementById("export-findings-btn");
+      if (exportBtn) {
+        exportBtn.addEventListener("click", function () {
+          const exportPayload = {
+            documentId: data.documentId,
+            documentTitle: data.documentTitle,
+            framework: data.framework,
+            auditedAt: new Date().toISOString(),
+            findings: auditorFindings
+          };
+          const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          const safeFrameworkName = String(data.framework || "audit").replace(/[^a-zA-Z0-9_-]/g, "_");
+          const safeDocId = String(data.documentId || "doc").replace(/[^a-zA-Z0-9_-]/g, "_");
+          a.href = url;
+          a.download = "audit-findings-" + safeFrameworkName + "-" + safeDocId + ".json";
+          a.click();
+          URL.revokeObjectURL(url);
+        });
+      }
+    })();
   </script>
 </body>
 </html>`;

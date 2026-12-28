@@ -2,10 +2,11 @@ import { Router, Request, Response } from 'express';
 import { microsoftAuthService } from '../services/microsoftAuthService';
 import { storage } from '../storage';
 import { logger } from '../utils/logger';
-import { 
-  secureHandler, 
-  UnauthorizedError, 
-  ValidationError 
+import { safeCompareStrings } from '../utils/cryptoCompare';
+import {
+  secureHandler,
+  UnauthorizedError,
+  ValidationError,
 } from '../utils/errorHandling';
 import { authLimiter } from '../middleware/rateLimiter';
 
@@ -23,29 +24,37 @@ router.get('/login', authLimiter, secureHandler(async (req: Request, res: Respon
       state,
       codeVerifier,
       nonce,
-      timestamp: Date.now()
+      timestamp: Date.now(),
     };
   }
 
-  logger.info('Microsoft login initiated', { state });
+  logger.info('Microsoft login initiated');
   res.redirect(url.toString());
 }));
 
 /**
- * Microsoft Entra ID callback handler
+ * Microsoft Entra ID callback handler (SEC-C10, SEC-H03)
+ * - Verifies state in constant time
+ * - Regenerates Express session ID before binding authenticated user (prevents session fixation)
+ * - Maps Entra ID tenantId via `storage.getOrganizationByEntraTenantId()` (not UUID mismatch)
+ * - Sets `mfaVerified` + `mfaVerifiedAt` ONLY when Entra `amr` claim genuinely confirms MFA
  */
 router.get('/callback', authLimiter, secureHandler(async (req: Request, res: Response) => {
-  const code = req.query.code as string;
-  const state = req.query.state as string;
-  const error = req.query.error as string;
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const error = typeof req.query.error === 'string' ? req.query.error : '';
 
   if (error) {
     logger.error('Microsoft callback error', { error, description: req.query.error_description });
-    throw new UnauthorizedError(`Microsoft authentication failed: ${error}`);
+    throw new UnauthorizedError('Microsoft authentication failed');
+  }
+
+  if (!code || !state) {
+    throw new ValidationError('Missing authorization code or state parameter');
   }
 
   const storedState = req.session?.microsoftAuthState;
-  if (!storedState || storedState.state !== state) {
+  if (!storedState || !safeCompareStrings(storedState.state, state)) {
     logger.warn('Microsoft callback state mismatch or missing');
     throw new ValidationError('Invalid or expired authentication state');
   }
@@ -55,6 +64,7 @@ router.get('/callback', authLimiter, secureHandler(async (req: Request, res: Res
     throw new ValidationError('Authentication request expired');
   }
 
+  let microsoftUser;
   try {
     const tokens = await microsoftAuthService.exchangeCode(
       code,
@@ -69,58 +79,116 @@ router.get('/callback', authLimiter, secureHandler(async (req: Request, res: Res
       throw new UnauthorizedError('Microsoft authentication missing ID token claims');
     }
 
-    const microsoftUser = microsoftAuthService.mapClaimsToUser(claims);
+    microsoftUser = microsoftAuthService.mapClaimsToUser(claims);
+  } catch (err: unknown) {
+    logger.error('Microsoft token exchange failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    throw new UnauthorizedError('Failed to complete Microsoft authentication');
+  }
 
-    // 1. Map Microsoft user to local user
-    const user = await storage.upsertUser({
-      id: microsoftUser.id,
-      email: microsoftUser.email,
-      firstName: microsoftUser.firstName || null,
-      lastName: microsoftUser.lastName || null,
-      profileImageUrl: null,
+  // 1. Map Microsoft user to local user
+  const user = await storage.upsertUser({
+    id: microsoftUser.id,
+    email: microsoftUser.email,
+    firstName: microsoftUser.firstName || null,
+    lastName: microsoftUser.lastName || null,
+    profileImageUrl: null,
+  });
+
+  // 2. Map Entra ID tenant to Organization via indexed `entra_tenant_id` column (SEC-C10)
+  let organization = await storage.getOrganizationByEntraTenantId(microsoftUser.tenantId);
+  if (!organization) {
+    const domainName = microsoftUser.email.split('@')[1] || 'Enterprise Organization';
+    const slugSuffix = microsoftUser.tenantId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12);
+    organization = await storage.createOrganization({
+      name: domainName,
+      slug: `tenant-${slugSuffix}`,
+      entraTenantId: microsoftUser.tenantId,
     });
 
-    // 2. Map Tenant to Organization (per-tenant RBAC requirement)
-    // In a multi-tenant enterprise app, the Entra ID tenant represents the Organization
-    let organization = await storage.getOrganization(microsoftUser.tenantId);
-    if (!organization) {
-      // Auto-create organization for new tenants if allowed, or map to a default
-      organization = await storage.createOrganization({
-        name: microsoftUser.email.split('@')[1] || 'Enterprise Organization',
-        slug: `tenant-${microsoftUser.tenantId.slice(0, 8)}`,
-      });
-      
-      // Ensure the user is an owner/member of this new organization
+    await storage.addUserToOrganization({
+      userId: user.id,
+      organizationId: organization.id,
+      role: 'owner',
+    });
+  } else {
+    // Ensure subsequent users from the same authorized Entra tenant hold membership
+    const memberships = await storage.getUserOrganizations(user.id);
+    const hasMembership = memberships.some((m) => m.organizationId === organization!.id);
+    if (!hasMembership) {
       await storage.addUserToOrganization({
         userId: user.id,
         organizationId: organization.id,
-        role: 'owner',
+        role: 'member',
       });
     }
-
-    // 3. Clear auth state and establish session
-    delete req.session.microsoftAuthState;
-    
-    req.session.userId = user.id;
-    req.session.organizationId = organization.id;
-    req.session.email = user.email;
-    req.session.loginTime = new Date().toISOString();
-    req.session.mfaVerified = true; // Entra ID typically handles MFA/Conditional Access
-    
-    req.session.save((err) => {
-      if (err) {
-        logger.error('Failed to save Microsoft auth session', { error: err.message });
-        throw new Error('Failed to establish session');
-      }
-      
-      logger.info('Microsoft auth successful', { userId: user.id, organizationId: organization.id });
-      res.redirect('/dashboard');
-    });
-
-  } catch (err: any) {
-    logger.error('Microsoft token exchange failed', { error: err.message });
-    throw new UnauthorizedError('Failed to complete Microsoft authentication');
   }
+
+  // 3. Regenerate Express session before binding identity to prevent session fixation (SEC-H03)
+  await new Promise<void>((resolve, reject) => {
+    if (!req.session) {
+      resolve();
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      reject(new Error('Session regeneration timed out'));
+    }, 5000);
+
+    const finish = (err?: Error | null) => {
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const bindSessionState = () => {
+      delete req.session.microsoftAuthState;
+      req.session.userId = user.id;
+      req.session.organizationId = organization!.id;
+      req.session.email = user.email ?? undefined;
+      req.session.loginTime = new Date().toISOString();
+
+      // SEC-C10: Honor genuine Entra ID `amr` claim instead of unconditional mfaVerified=true
+      const mfaConfirmed = Boolean(microsoftUser.mfaVerified);
+      req.session.mfaVerified = mfaConfirmed;
+      if (mfaConfirmed) {
+        req.session.mfaVerifiedAt = new Date();
+      } else {
+        delete req.session.mfaVerifiedAt;
+      }
+
+      req.session.save((saveErr) => {
+        if (saveErr) {
+          logger.error('Failed to save Microsoft auth session', { error: saveErr.message });
+          finish(saveErr);
+          return;
+        }
+        finish(null);
+      });
+    };
+
+    if (typeof req.session.regenerate === 'function') {
+      req.session.regenerate((regenErr) => {
+        if (regenErr) {
+          logger.error('Microsoft callback session regeneration failed', { error: regenErr.message });
+          finish(regenErr);
+          return;
+        }
+        bindSessionState();
+      });
+    } else {
+      bindSessionState();
+    }
+  });
+
+  logger.info('Microsoft auth successful', {
+    userId: user.id,
+    organizationId: organization.id,
+    mfaVerified: Boolean(microsoftUser.mfaVerified),
+  });
+
+  res.redirect('/dashboard');
 }));
 
 export default router;

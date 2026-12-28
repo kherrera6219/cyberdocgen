@@ -1,8 +1,10 @@
+import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { logger } from '../utils/logger';
-import { User } from "@shared/schema";
+import { logger } from "../utils/logger";
+import type { User } from "@shared/types/schema";
 import { resolveApiUrl, type RuntimeFeatures } from "@/lib/runtimeConfig";
 import { useRuntimeConfig } from "@/hooks/useRuntimeConfig";
+import { setUserContext, clearUserContext } from "@/lib/sentry";
 
 export function useAuth() {
   const runtime = useRuntimeConfig();
@@ -10,13 +12,14 @@ export function useAuth() {
 
   const { data: user, isLoading, isFetching, status } = useQuery<User | null>({
     queryKey: ["/api/auth/user"],
-    queryFn: async () => {
-      if (process.env.NODE_ENV === 'test') {
+    queryFn: async ({ signal }) => {
+      if (process.env.NODE_ENV === "test") {
         return null;
       }
       try {
         const res = await fetch(resolveApiUrl("/api/auth/user"), {
           credentials: "include",
+          signal,
         });
         if (res.status === 401) {
           return null;
@@ -35,10 +38,20 @@ export function useAuth() {
     gcTime: 1000 * 60 * 10, // 10 minutes
   });
 
-  const showLoading = (status === 'pending' && isFetching) || runtime.isLoading;
+  // Sync opaque user ID context with Sentry across login/logout lifecycle
+  useEffect(() => {
+    if (user?.id) {
+      setUserContext(String(user.id));
+    } else if (!isLoading) {
+      clearUserContext();
+    }
+  }, [user?.id, isLoading]);
 
-  // Safe access to user properties with optional chaining in case typing is loose at runtime
-  const isTemporaryUser = (user?.id && String(user.id).startsWith('temp-')) || (user as any)?.isTemporary === true;
+  const showLoading = (status === "pending" && isFetching) || runtime.isLoading;
+
+  const isTemporaryUser =
+    (Boolean(user?.id) && String(user?.id).startsWith("temp-")) ||
+    (user as (User & { isTemporary?: boolean }) | null | undefined)?.isTemporary === true;
   const hasFeature = (feature: keyof RuntimeFeatures) => config.features[feature] === true;
 
   return {

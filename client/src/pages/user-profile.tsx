@@ -9,8 +9,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate } from "@/i18n";
 import { Mail, Shield, Building, Users, Settings, Calendar } from "lucide-react";
-import type { User as UserType } from "@shared/schema";
+import type { User as UserType } from "@shared/types/schema";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 
@@ -56,10 +58,10 @@ export function UserProfile() {
       });
       setIsEditing(false);
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Update Failed",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Failed to update profile."),
         variant: "destructive",
       });
     },
@@ -138,7 +140,7 @@ export function UserProfile() {
                 <span className="text-xs sm:text-sm font-medium">Member Since</span>
                 <span className="text-xs sm:text-sm text-gray-600 dark:text-gray-300">
                   <Calendar className="h-3 w-3 inline mr-1" />
-                  {new Date(user.createdAt).toLocaleDateString()}
+                  {formatLocalDate(user.createdAt)}
                 </span>
               </div>
             </CardContent>

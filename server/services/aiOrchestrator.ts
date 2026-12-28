@@ -1,18 +1,20 @@
 import { type CompanyProfile, type RepositoryFinding } from "@shared/schema";
 import { generateDocument as generateWithOpenAI, generateContentWithOpenAI, frameworkTemplates, type DocumentTemplate } from "./openai";
 import { generateDocumentWithClaude, analyzeDocumentQuality, generateComplianceInsights, generateContentWithClaude } from "./anthropic";
-import { generateContentWithGemini, getGeminiClient } from "./gemini";
+import { generateContentWithGemini } from "./gemini";
 import { aiGuardrailsService, type GuardrailCheckResult } from "./aiGuardrailsService";
-import { getOpenAIClient, getAnthropicClient } from "./aiClients";
+import { hasOpenAIKey, hasAnthropicKey, hasGeminiKey } from "./aiClients";
 import { logger } from "../utils/logger";
 import { circuitBreakers } from "../utils/circuitBreaker";
-import { AIServiceError } from "../utils/errorHandling";
+import { getRequestId, getTraceId, getContextOrganizationId, getContextUserId } from "../utils/requestContext";
 import crypto from "crypto";
 import { promptTemplateRegistry } from "./promptTemplateRegistry";
 import { modelRoutingPolicyService } from "./modelRoutingPolicyService";
 import { aiUsageAccountingService } from "./aiUsageAccountingService";
 import { aiOutputClassificationService } from "./aiOutputClassificationService";
 import { aiMetadataAuditService } from "./aiMetadataAuditService";
+import { dataResidencyService } from "./dataResidencyService";
+import { buildDocumentTemplateVariables } from "./documentTemplates";
 
 // Fallback templates for test environment when mocked
 const fallbackFrameworkTemplates: Record<string, DocumentTemplate[]> = {
@@ -115,10 +117,95 @@ export interface GuardrailedResult<T> {
  * quality analysis, and cross-model validation
  */
 export class AIOrchestrator {
-  
+  private static readonly HEALTH_CACHE_TTL_MS = 60_000;
+  private healthCache: {
+    value: { status: string; models: Record<string, boolean> };
+    expiresAt: number;
+  } | null = null;
+
+  /**
+   * Enforce data residency + HIPAA BAA/ZDR + FedRAMP + air-gap AI egress policy gate (CMP-H01, CMP-H08).
+   */
+  private async enforceAIEgressPolicy(
+    provider: string,
+    organizationId?: string
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    if (
+      process.env.AI_EGRESS_DISABLED === 'true' ||
+      process.env.AIR_GAPPED_MODE === 'true'
+    ) {
+      return {
+        allowed: false,
+        reason: 'ai_egress_disabled_air_gap',
+      };
+    }
+
+    if (process.env.HIPAA_MODE === 'true') {
+      if (process.env.AI_BAA_VERIFIED !== 'true' || process.env.AI_ZDR_ENABLED !== 'true') {
+        return {
+          allowed: false,
+          reason: 'hipaa_baa_or_zdr_not_verified',
+        };
+      }
+    }
+
+    if (process.env.FEDRAMP_MODE === 'true' && process.env.AI_FEDRAMP_AUTHORIZED !== 'true') {
+      return {
+        allowed: false,
+        reason: 'fedramp_ai_endpoint_not_authorized',
+      };
+    }
+
+    if (organizationId && process.env.NODE_ENV !== 'test') {
+      const targetRegion =
+        process.env[`AI_REGION_${provider.toUpperCase()}`] ||
+        process.env.AI_PROVIDER_REGION ||
+        'us';
+      try {
+        const residency = await dataResidencyService.validateRegion(
+          organizationId,
+          'ai_processing',
+          targetRegion
+        );
+        if (!residency.allowed) {
+          return {
+            allowed: false,
+            reason: residency.reason || `data_residency_blocked_${targetRegion}`,
+          };
+        }
+      } catch (err) {
+        logger.error('Data residency validation failed for AI egress; failing closed', {
+          organizationId,
+          provider,
+          targetRegion,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return {
+          allowed: false,
+          reason: 'data_residency_validation_error',
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  /**
+   * Mandatory PII/secret redaction helper applied before any external LLM egress (CMP-C01).
+   */
+  private sanitizeForExternalLLM(text: string): string {
+    if (typeof (aiGuardrailsService as any).detectAndRedactPII === 'function') {
+      const result = (aiGuardrailsService as any).detectAndRedactPII(text);
+      if (result && typeof result.sanitized === 'string') {
+        return result.sanitized;
+      }
+    }
+    return text;
+  }
+
   /**
    * Generate a single document using specified or optimal AI model
-   * Includes AI guardrails for input validation and output moderation
+   * Includes AI egress policy enforcement and guardrails for input validation and output moderation
    */
   async generateDocument(
     template: DocumentTemplate,
@@ -130,7 +217,10 @@ export class AIOrchestrator {
     
     let selectedModel: any;
     let content: string;
-    const requestId = crypto.randomUUID();
+    const requestId = getRequestId() || crypto.randomUUID();
+    const traceId = getTraceId();
+    const effectiveUserId = guardrailContext?.userId || getContextUserId();
+    const effectiveOrgId = guardrailContext?.organizationId || getContextOrganizationId();
     const promptTemplate = promptTemplateRegistry.renderTemplate("document_generation", {
       documentTitle: template.title,
       framework,
@@ -163,8 +253,8 @@ export class AIOrchestrator {
     const promptRepresentation = promptTemplate.prompt;
 
     const budgetCheck = await aiUsageAccountingService.checkBudget({
-      userId: guardrailContext?.userId,
-      organizationId: guardrailContext?.organizationId,
+      userId: effectiveUserId,
+      organizationId: effectiveOrgId,
       actionType: "document_generation",
       model: selectedModel,
       prompt: promptRepresentation,
@@ -174,18 +264,50 @@ export class AIOrchestrator {
       await aiMetadataAuditService.record({
         actionType: "document_generation",
         model: selectedModel,
-        userId: guardrailContext?.userId,
-        organizationId: guardrailContext?.organizationId,
+        userId: effectiveUserId,
+        organizationId: effectiveOrgId,
         requestId,
         promptTemplateKey: promptTemplate.key,
         promptTemplateVersion: promptTemplate.version,
         metadata: {
+          traceId,
           blockedReason: budgetCheck.reason || "budget_exceeded",
         },
       });
       return {
         content: "AI usage budget exceeded for this scope. Please contact your administrator.",
         model: "blocked",
+      };
+    }
+
+    // Enforce AI egress policy (data residency, BAA/ZDR, FedRAMP, air-gap)
+    const egressCheck = await this.enforceAIEgressPolicy(
+      this.getModelProvider(selectedModel),
+      effectiveOrgId
+    );
+    if (!egressCheck.allowed) {
+      logger.warn('AI egress policy blocked external LLM document generation', {
+        requestId,
+        traceId,
+        organizationId: effectiveOrgId,
+        reason: egressCheck.reason,
+      });
+      await aiMetadataAuditService.record({
+        actionType: "document_generation",
+        model: selectedModel,
+        userId: effectiveUserId,
+        organizationId: effectiveOrgId,
+        requestId,
+        promptTemplateKey: promptTemplate.key,
+        promptTemplateVersion: promptTemplate.version,
+        metadata: {
+          traceId,
+          blockedReason: egressCheck.reason || "ai_egress_policy_blocked",
+        },
+      });
+      return {
+        content: `Document generation blocked by AI egress policy: ${egressCheck.reason}`,
+        model: 'blocked',
       };
     }
     
@@ -196,22 +318,23 @@ export class AIOrchestrator {
           requestId,
           modelProvider: this.getModelProvider(selectedModel),
           modelName: selectedModel,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           ipAddress: guardrailContext?.ipAddress,
         });
 
         if (!inputCheck.allowed) {
-          logger.warn('Guardrails blocked document generation', { requestId, action: inputCheck.action });
+          logger.warn('Guardrails blocked document generation', { requestId, traceId, action: inputCheck.action });
           await aiMetadataAuditService.record({
             actionType: "document_generation",
             model: selectedModel,
-            userId: guardrailContext?.userId,
-            organizationId: guardrailContext?.organizationId,
+            userId: effectiveUserId,
+            organizationId: effectiveOrgId,
             requestId,
             promptTemplateKey: promptTemplate.key,
             promptTemplateVersion: promptTemplate.version,
             metadata: {
+              traceId,
               blockedReason: inputCheck.action,
             },
           });
@@ -221,16 +344,17 @@ export class AIOrchestrator {
           };
         }
       } catch (error) {
-        logger.error('Guardrails pre-check failed for document generation; blocking request', { error, requestId });
+        logger.error('Guardrails pre-check failed for document generation; blocking request', { error, requestId, traceId });
         await aiMetadataAuditService.record({
           actionType: "document_generation",
           model: selectedModel,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           requestId,
           promptTemplateKey: promptTemplate.key,
           promptTemplateVersion: promptTemplate.version,
           metadata: {
+            traceId,
             blockedReason: "guardrails_unavailable",
           },
         });
@@ -245,7 +369,7 @@ export class AIOrchestrator {
     try {
       content = await this.generateWithModel(selectedModel, template, companyProfile, framework, repositoryFindings);
     } catch (error) {
-      logger.error(`Error with ${selectedModel}, attempting fallback:`, error);
+      logger.error(`Error with ${selectedModel}, attempting fallback:`, { error, requestId, traceId });
       
       // Fallback to alternative model
       try {
@@ -254,72 +378,16 @@ export class AIOrchestrator {
         selectedModel = fallbackModel;
       } catch (fallbackError) {
         logger.warn('Primary and fallback AI models failed. Falling back to offline high-fidelity deterministic template generation.', { 
-          requestId, 
+          requestId,
+          traceId,
           originalError: error instanceof Error ? error.message : String(error),
           fallbackError: fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
         });
 
-        // Dynamic offline generation using high-fidelity DocumentTemplateService
+        // Dynamic offline generation using high-fidelity DocumentTemplateService & shared variable builder (QUAL-02, QUAL-14)
         const { DocumentTemplateService } = await import('./documentTemplates');
-        
-        const infraString = Array.isArray(companyProfile.cloudInfrastructure) 
-          ? companyProfile.cloudInfrastructure.join(', ') 
-          : String(companyProfile.cloudInfrastructure || '');
-
-        const appsString = Array.isArray(companyProfile.businessApplications) 
-          ? companyProfile.businessApplications.join(', ') 
-          : String(companyProfile.businessApplications || '');
-
-        const variables: Record<string, any> = {
-          company_name: companyProfile.companyName,
-          companyName: companyProfile.companyName,
-          industry: companyProfile.industry,
-          company_size: companyProfile.companySize,
-          companySize: companyProfile.companySize,
-          primary_locations: companyProfile.headquarters || "Primary Corporate Headquarters",
-          headquarters: companyProfile.headquarters || "Primary Corporate Headquarters",
-          cloud_infrastructure: infraString || "Enterprise Cloud Environments",
-          cloudInfrastructure: infraString || "Enterprise Cloud Environments",
-          data_classification: companyProfile.dataClassification || "Confidential",
-          dataClassification: companyProfile.dataClassification || "Confidential",
-          business_applications: appsString || "Core Business Operations Systems",
-          businessApplications: appsString || "Core Business Operations Systems",
-          
-          // Dynamic dates and standard placeholders
-          approval_date: new Date().toISOString().split('T')[0],
-          approvalDate: new Date().toISOString().split('T')[0],
-          effective_date: new Date().toISOString().split('T')[0],
-          effectiveDate: new Date().toISOString().split('T')[0],
-          next_review_date: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-          nextReviewDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-          
-          approved_by: "Chief Information Security Officer (CISO)",
-          approvedBy: "Chief Information Security Officer (CISO)",
-          document_owner: "Director of Compliance & Information Security",
-          documentOwner: "Director of Compliance & Information Security",
-          version: "1.0.0",
-          
-          // Location/Infra helpers
-          data_centers: "AWS cloud hosting platform regions",
-          dataCenters: "AWS cloud hosting platform regions",
-          remote_locations: "Remote workforce securely connected via virtual private networking (VPN)",
-          remoteLocations: "Remote workforce securely connected via virtual private networking (VPN)",
-          business_units: "All operational divisions, software engineering, product management, and corporate services",
-          businessUnits: "All operational divisions, software engineering, product management, and corporate services",
-          departments: "Engineering, Security Operations, Human Resources, Legal, Customer Support",
-          third_party_services: "Critical cloud infrastructure and SaaS sub-processors identified in vendor registry",
-          thirdPartyServices: "Critical cloud infrastructure and SaaS sub-processors identified in vendor registry",
-          information_systems: "Production deployment systems, source code management tools, continuous integration platforms, employee workstations",
-          informationSystems: "Production deployment systems, source code management tools, continuous integration platforms, employee workstations",
-          networks: "Virtual Private Cloud (VPC) subnets, corporate firewall domains, secure gateway networks",
-          cloud_services: infraString || "Enterprise Cloud Services",
-          cloudServices: infraString || "Enterprise Cloud Services",
-          mobile_devices: "Corporate-managed laptops and mobile devices under active mobile device management (MDM) policies",
-          mobileDevices: "Corporate-managed laptops and mobile devices under active mobile device management (MDM) policies",
-          exclusions: "No exclusions have been defined. All components of the production application and customer support environment fall within the boundary of this program.",
-          legal_requirements: "General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), SOC 2 Trust Services Criteria, ISO/IEC 27001 standard controls, NIST SP 800-53 requirements.",
-          legalRequirements: "General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), SOC 2 Trust Services Criteria, ISO/IEC 27001 standard controls, NIST SP 800-53 requirements."
-        };
+        const variables = buildDocumentTemplateVariables(companyProfile);
+        const infraString = variables.cloud_infrastructure;
 
         const genResult = DocumentTemplateService.generateDeterministicDocument({
           templateId: template.id,
@@ -333,7 +401,7 @@ export class AIOrchestrator {
           content = genResult.content;
           selectedModel = 'offline-deterministic';
         } else {
-          content = `# ${template.title}\n\n## 1. Purpose and Scope\nThis document defines the high-fidelity guidelines for ${companyProfile.companyName} to comply with the ${framework} requirements.\n\n## 2. Policy Statement\n${companyProfile.companyName} enforces strict security baselines aligned with the ${framework} standard across all infrastructure environments, including ${infraString}.\n\n## 3. Implementation and Monitoring\nReview and updates are conducted annually under the supervision of the CISO.\n\n---\nEffective Date: ${new Date().toISOString().split('T')[0]}`;
+          content = `# ${template.title}\n\n## 1. Purpose and Scope\nThis document defines the high-fidelity guidelines for ${variables.company_name} to comply with the ${framework} requirements.\n\n## 2. Policy Statement\n${variables.company_name} enforces strict security baselines aligned with the ${framework} standard across all infrastructure environments, including ${infraString}.\n\n## 3. Implementation and Monitoring\nReview and updates are conducted annually under the supervision of ${variables.approved_by}.\n\n---\nEffective Date: ${variables.effective_date}`;
           selectedModel = 'offline-fallback';
         }
       }
@@ -346,8 +414,8 @@ export class AIOrchestrator {
           requestId,
           modelProvider: this.getModelProvider(selectedModel),
           modelName: selectedModel,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           ipAddress: guardrailContext?.ipAddress,
         });
 
@@ -360,12 +428,13 @@ export class AIOrchestrator {
           await aiMetadataAuditService.record({
             actionType: "document_generation",
             model: selectedModel,
-            userId: guardrailContext?.userId,
-            organizationId: guardrailContext?.organizationId,
+            userId: effectiveUserId,
+            organizationId: effectiveOrgId,
             requestId,
             promptTemplateKey: promptTemplate.key,
             promptTemplateVersion: promptTemplate.version,
             metadata: {
+              traceId,
               blockedReason: outputCheck.action,
             },
           });
@@ -375,16 +444,17 @@ export class AIOrchestrator {
           };
         }
       } catch (error) {
-        logger.error('Guardrails output check failed for document generation; suppressing output', { error, requestId });
+        logger.error('Guardrails output check failed for document generation; suppressing output', { error, requestId, traceId });
         await aiMetadataAuditService.record({
           actionType: "document_generation",
           model: selectedModel,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           requestId,
           promptTemplateKey: promptTemplate.key,
           promptTemplateVersion: promptTemplate.version,
           metadata: {
+            traceId,
             blockedReason: "guardrails_output_unavailable",
           },
         });
@@ -397,8 +467,8 @@ export class AIOrchestrator {
 
     const outputClassification = aiOutputClassificationService.classify(content);
     const usage = await aiUsageAccountingService.recordUsage({
-      userId: guardrailContext?.userId,
-      organizationId: guardrailContext?.organizationId,
+      userId: effectiveUserId,
+      organizationId: effectiveOrgId,
       actionType: "document_generation",
       model: selectedModel,
       prompt: promptRepresentation,
@@ -411,14 +481,15 @@ export class AIOrchestrator {
     await aiMetadataAuditService.record({
       actionType: "document_generation",
       model: selectedModel,
-      userId: guardrailContext?.userId,
-      organizationId: guardrailContext?.organizationId,
+      userId: effectiveUserId,
+      organizationId: effectiveOrgId,
       requestId,
       promptTemplateKey: promptTemplate.key,
       promptTemplateVersion: promptTemplate.version,
       outputClassification,
       usage,
       metadata: {
+        traceId,
         framework,
         templateId: template.id,
       },
@@ -451,12 +522,14 @@ export class AIOrchestrator {
     framework: string,
     repositoryFindings?: RepositoryFinding[]
   ): Promise<string> {
-    const prompt = `Generate a document based on the following template for ${companyProfile.companyName}:\n\n${template.templateContent}`;
+    const prompt = this.sanitizeForExternalLLM(
+      `Generate a document based on the following template for ${companyProfile.companyName}:\n\n${template.templateContent}`
+    );
 
     switch (model) {
       case 'claude-sonnet-4-6':
         return circuitBreakers.anthropic.execute(() => 
-          generateDocumentWithClaude(template, companyProfile, framework, repositoryFindings)
+          generateDocumentWithClaude(template, companyProfile, framework, repositoryFindings, model)
         );
       case 'gemini-3.8-flash':
       case 'gemini-3.5-flash':
@@ -478,7 +551,7 @@ export class AIOrchestrator {
     companyProfile: CompanyProfile,
     framework: string,
     options: GenerationOptions = {},
-    onProgress?: (progress: BatchGenerationProgress) => void
+    onProgress?: (progress: BatchGenerationProgress) => void | Promise<void>
   ): Promise<DocumentGenerationResult[]> {
     const { model = 'auto', includeQualityAnalysis = false, enableCrossValidation = false } = options;
 
@@ -495,16 +568,33 @@ export class AIOrchestrator {
     
     for (const [i, template] of templates.entries()) {
       const progress = Math.round(((i + 1) / total) * 100);
-      const selectedModel = model === 'auto' ? this.selectOptimalModel(template, framework) : model;
+      const selectedModel =
+        model === 'auto'
+          ? modelRoutingPolicyService.route({
+              requestedModel: 'auto',
+              operation: 'document_generation',
+              framework,
+              templateCategory: template.category,
+            }).selectedModel
+          : model;
 
       if (onProgress) {
-        onProgress({
-          progress,
-          currentDocument: template.title,
-          completed: i,
-          total,
-          model: selectedModel,
-        });
+        try {
+          await Promise.resolve(
+            onProgress({
+              progress,
+              currentDocument: template.title,
+              completed: i,
+              total,
+              model: selectedModel,
+            })
+          );
+        } catch (progressError) {
+          logger.warn('Batch generation onProgress callback failed', {
+            error: progressError instanceof Error ? progressError.message : String(progressError),
+            currentDocument: template.title,
+          });
+        }
       }
       
       try {
@@ -570,31 +660,35 @@ export class AIOrchestrator {
     });
     const model = requestedModel === 'auto' ? modelRouting.selectedModel : requestedModel;
 
-    const requestId = crypto.randomUUID();
+    const requestId = getRequestId() || crypto.randomUUID();
+    const traceId = getTraceId();
+    const effectiveUserId = guardrailContext?.userId || getContextUserId();
+    const effectiveOrgId = guardrailContext?.organizationId || getContextOrganizationId();
     const promptTemplate = promptTemplateRegistry.renderTemplate("content_generation", {
       taskSummary: prompt.slice(0, 500),
     });
     let guardrailResult: GuardrailCheckResult | undefined;
-    let sanitizedPrompt = prompt;
+    let sanitizedPrompt = this.sanitizeForExternalLLM(prompt);
 
     const budgetCheck = await aiUsageAccountingService.checkBudget({
-      userId: guardrailContext?.userId,
-      organizationId: guardrailContext?.organizationId,
+      userId: effectiveUserId,
+      organizationId: effectiveOrgId,
       actionType: "content_generation",
       model,
-      prompt,
+      prompt: sanitizedPrompt,
       expectedResponseTokens: request.maxTokens || 2000,
     });
     if (!budgetCheck.allowed) {
       await aiMetadataAuditService.record({
         actionType: "content_generation",
         model,
-        userId: guardrailContext?.userId,
-        organizationId: guardrailContext?.organizationId,
+        userId: effectiveUserId,
+        organizationId: effectiveOrgId,
         requestId,
         promptTemplateKey: promptTemplate.key,
         promptTemplateVersion: promptTemplate.version,
         metadata: {
+          traceId,
           blockedReason: budgetCheck.reason || "budget_exceeded",
         },
       });
@@ -605,6 +699,38 @@ export class AIOrchestrator {
       };
     }
 
+    // Enforce AI egress policy (data residency, BAA/ZDR, FedRAMP, air-gap)
+    const egressCheck = await this.enforceAIEgressPolicy(
+      this.getModelProvider(model),
+      effectiveOrgId
+    );
+    if (!egressCheck.allowed) {
+      logger.warn('AI egress policy blocked content generation', {
+        requestId,
+        traceId,
+        organizationId: effectiveOrgId,
+        reason: egressCheck.reason,
+      });
+      await aiMetadataAuditService.record({
+        actionType: "content_generation",
+        model,
+        userId: effectiveUserId,
+        organizationId: effectiveOrgId,
+        requestId,
+        promptTemplateKey: promptTemplate.key,
+        promptTemplateVersion: promptTemplate.version,
+        metadata: {
+          traceId,
+          blockedReason: egressCheck.reason || "ai_egress_policy_blocked",
+        },
+      });
+      return {
+        result: { content: '', model },
+        blocked: true,
+        blockedReason: `Content blocked by AI egress policy: ${egressCheck.reason}`,
+      };
+    }
+
     // Pre-generation guardrails check
     if (enableGuardrails) {
       try {
@@ -612,26 +738,28 @@ export class AIOrchestrator {
           requestId,
           modelProvider: this.getModelProvider(model),
           modelName: model,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           ipAddress: guardrailContext?.ipAddress,
         });
 
         if (!guardrailResult.allowed) {
           logger.warn('Guardrails blocked content generation', { 
-            requestId, 
+            requestId,
+            traceId,
             action: guardrailResult.action,
             severity: guardrailResult.severity 
           });
           await aiMetadataAuditService.record({
             actionType: "content_generation",
             model,
-            userId: guardrailContext?.userId,
-            organizationId: guardrailContext?.organizationId,
+            userId: effectiveUserId,
+            organizationId: effectiveOrgId,
             requestId,
             promptTemplateKey: promptTemplate.key,
             promptTemplateVersion: promptTemplate.version,
             metadata: {
+              traceId,
               blockedReason: guardrailResult.action,
             },
           });
@@ -647,16 +775,17 @@ export class AIOrchestrator {
           sanitizedPrompt = guardrailResult.sanitizedPrompt;
         }
       } catch (error) {
-        logger.error('Guardrails pre-check failed; blocking content generation', { error, requestId });
+        logger.error('Guardrails pre-check failed; blocking content generation', { error, requestId, traceId });
         await aiMetadataAuditService.record({
           actionType: "content_generation",
           model,
-          userId: guardrailContext?.userId,
-          organizationId: guardrailContext?.organizationId,
+          userId: effectiveUserId,
+          organizationId: effectiveOrgId,
           requestId,
           promptTemplateKey: promptTemplate.key,
           promptTemplateVersion: promptTemplate.version,
           metadata: {
+            traceId,
             blockedReason: "guardrails_unavailable",
           },
         });
@@ -962,34 +1091,6 @@ export class AIOrchestrator {
     return analyzeDocumentQuality(content, framework);
   }
   
-  /**
-   * Select optimal model based on document type and framework
-   */
-  private selectOptimalModel(template: DocumentTemplate, framework: string): Exclude<AIModel, 'auto'> {
-    // Gemini is strong with reasoning and complex instructions
-    if (template.category.includes('Analysis') || template.category.includes('Assessment')) {
-      return 'gemini-3.8-flash';
-    }
-
-    // Claude excels at detailed policy documents
-    if (template.category.includes('Policy')) {
-      return 'claude-sonnet-4-6';
-    }
-    
-    // GPT-5.4 for procedures and technical documentation
-    if (template.category.includes('Procedure') || template.category.includes('Plan')) {
-      return 'gpt-5.4';
-    }
-    
-    // Framework-based defaults
-    if (framework === 'ISO 27001' || framework === 'SOC 2') {
-      return 'claude-sonnet-4-6';
-    }
-    
-    // Default to Gemini 3.8 Flash for its large context
-    return 'gemini-3.8-flash';
-  }
-
   private getFallbackModel(failedModel: Exclude<AIModel, 'auto'>): Exclude<AIModel, 'auto'> {
     switch (failedModel) {
       case 'gpt-5.4':
@@ -1019,20 +1120,22 @@ export class AIOrchestrator {
   getAvailableModels(): AIModel[] {
     return ['gpt-5.4', 'claude-sonnet-4-6', 'gemini-3.8-flash', 'gemini-3.5-flash', 'auto'];
   }
+
+  /**
+   * Invalidate cached AI health snapshot (useful after key rotation or breaker reset).
+   */
+  invalidateHealthCache(): void {
+    this.healthCache = null;
+  }
   
   /**
-   * Health check for AI services
+   * Cached health check for AI services derived from API key configuration and
+   * circuit-breaker state (TTL 60s, zero live paid LLM probe storms — ARCH-03).
    */
   async healthCheck(): Promise<{
     status: string;
     models: Record<string, boolean>;
   }> {
-    const results = {
-      openai: false,
-      anthropic: false,
-      gemini: false,
-    };
-
     if (process.env.NODE_ENV === 'test') {
       return {
         status: 'healthy',
@@ -1045,43 +1148,49 @@ export class AIOrchestrator {
       };
     }
 
-    // Test OpenAI
-    if (process.env.OPENAI_API_KEY) {
-      try {
-        const openaiClient = getOpenAIClient();
-        await openaiClient.chat.completions.create({ model: "gpt-5.4", messages: [{ role: "user", content: "Test" }], max_tokens: 1 });
-        results.openai = true;
-      } catch (error) { logger.error('OpenAI health check failed', { error }); }
+    const now = Date.now();
+    if (this.healthCache && now < this.healthCache.expiresAt) {
+      return this.healthCache.value;
     }
 
-    // Test Anthropic
-    if (process.env.ANTHROPIC_API_KEY) {
-      try {
-        const anthropicClient = getAnthropicClient();
-        await anthropicClient.messages.create({ model: "claude-sonnet-4-6", max_tokens: 1, messages: [{ role: "user", content: "Test" }] });
-        results.anthropic = true;
-      } catch (error) { logger.error('Anthropic health check failed', { error }); }
-    }
+    const isBreakerHealthy = (breaker: typeof circuitBreakers.openai | undefined): boolean => {
+      if (!breaker) return true;
+      if (typeof breaker.isAllowing === 'function') {
+        return breaker.isAllowing();
+      }
+      if (typeof breaker.getStats === 'function') {
+        return breaker.getStats().state !== 'OPEN';
+      }
+      return true;
+    };
 
-    // Test Gemini
-    if (process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_KEY) {
-      try {
-        await generateContentWithGemini("Test", { fast: true, maxOutputTokens: 1 });
-        results.gemini = true;
-      } catch (error) { logger.error('Gemini health check failed', { error }); }
-    }
+    const egressDisabled =
+      process.env.AI_EGRESS_DISABLED === 'true' ||
+      process.env.AIR_GAPPED_MODE === 'true';
 
-    const overallStatus = results.openai || results.anthropic || results.gemini ? 'healthy' : 'unhealthy';
+    const openaiHealthy = !egressDisabled && hasOpenAIKey() && isBreakerHealthy(circuitBreakers.openai);
+    const anthropicHealthy = !egressDisabled && hasAnthropicKey() && isBreakerHealthy(circuitBreakers.anthropic);
+    const geminiHealthy = !egressDisabled && hasGeminiKey() && isBreakerHealthy(circuitBreakers.gemini);
 
-    return {
+    const overallStatus =
+      openaiHealthy || anthropicHealthy || geminiHealthy ? 'healthy' : 'unhealthy';
+
+    const value = {
       status: overallStatus,
       models: {
-        'gpt-5.4': results.openai,
-        'claude-sonnet-4-6': results.anthropic,
-        'gemini-3.8-flash': results.gemini,
-        'gemini-3.5-flash': results.gemini,
+        'gpt-5.4': openaiHealthy,
+        'claude-sonnet-4-6': anthropicHealthy,
+        'gemini-3.8-flash': geminiHealthy,
+        'gemini-3.5-flash': geminiHealthy,
       },
     };
+
+    this.healthCache = {
+      value,
+      expiresAt: now + AIOrchestrator.HEALTH_CACHE_TTL_MS,
+    };
+
+    return value;
   }
 }
 

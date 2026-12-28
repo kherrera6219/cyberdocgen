@@ -4,22 +4,32 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
 import { useToast } from "@/hooks/use-toast";
 import { Form } from "@/components/ui/form";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Users, Shield, FileText, Settings, Building2 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { type InsertCompanyProfile } from "@shared/schema";
+import type { InsertCompanyProfile } from "@shared/types/schema";
 
-import { 
-  enhancedCompanyProfileSchema, 
-  type CompanyProfileFormData 
+import {
+  enhancedCompanyProfileSchema,
+  type CompanyProfileFormData,
 } from "@/components/company-profile/schema";
 import { BasicInfoTab } from "@/components/company-profile/BasicInfoTab";
 import { PersonnelTab } from "@/components/company-profile/PersonnelTab";
 import { FrameworksTab } from "@/components/company-profile/FrameworksTab";
 import { FedRampTab } from "@/components/company-profile/FedRampTab";
 import { ControlsTab } from "@/components/company-profile/ControlsTab";
+
+type Soc2TrustService = "security" | "availability" | "processing" | "confidentiality" | "privacy";
+const VALID_SOC2_TRUST_SERVICES = new Set<Soc2TrustService>([
+  "security",
+  "availability",
+  "processing",
+  "confidentiality",
+  "privacy",
+]);
 
 export default function EnhancedCompanyProfile() {
   const { user } = useAuth();
@@ -66,6 +76,10 @@ export default function EnhancedCompanyProfile() {
 
   const createProfileMutation = useMutation({
     mutationFn: async (data: CompanyProfileFormData) => {
+      const soc2Services = data.soc2TrustServices.filter((s): s is Soc2TrustService =>
+        VALID_SOC2_TRUST_SERVICES.has(s as Soc2TrustService)
+      );
+
       // Transform form data to match schema
       const profileData: InsertCompanyProfile = {
         organizationId: (user as any)?.organizationId || "default-org",
@@ -78,7 +92,17 @@ export default function EnhancedCompanyProfile() {
         dataClassification: data.dataClassification,
         businessApplications: data.businessApplications,
         complianceFrameworks: data.selectedFrameworks,
-        contactInfo: data.contactInfo,
+        contactInfo: data.contactInfo ?? null,
+        websiteUrl: null,
+        organizationStructure: null,
+        productsAndServices: null,
+        geographicOperations: null,
+        securityInfrastructure: null,
+        businessContinuity: null,
+        vendorManagement: null,
+        uploadedDocs: null,
+        aiResearchData: null,
+        isActive: true,
         keyPersonnel: {
           ceo: data.ceoName ? { name: data.ceoName } : undefined,
           ciso: data.cisoName ? { name: data.cisoName, email: data.cisoEmail } : undefined,
@@ -97,8 +121,8 @@ export default function EnhancedCompanyProfile() {
             version: "revision-5" as const,
             selectedControlFamilies: data.nistControlFamilies,
           } : undefined,
-          soc2: data.soc2TrustServices.length > 0 ? {
-            trustServices: data.soc2TrustServices,
+          soc2: soc2Services.length > 0 ? {
+            trustServices: soc2Services,
             reportType: "type2" as const,
           } : undefined,
         },
@@ -113,10 +137,10 @@ export default function EnhancedCompanyProfile() {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/company-profiles"] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Error",
-        description: error.message || "Failed to create company profile",
+        description: getUserFriendlyErrorMessage(error, "Failed to create company profile"),
         variant: "destructive",
       });
     },
@@ -165,31 +189,31 @@ export default function EnhancedCompanyProfile() {
         <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6 sm:space-y-8">
           <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
             <TabsList className="grid w-full grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-1" aria-label="Company profile sections">
-                <TabsTrigger value="basic" data-testid="tab-basic" aria-label="Basic company information" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
-                  <Building2 className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
-                  <span className="hidden sm:inline">Basic Info</span>
-                  <span className="sm:hidden">Basic</span>
-                </TabsTrigger>
-                <TabsTrigger value="personnel" data-testid="tab-personnel" aria-label="Key personnel information" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
-                  <Users className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
-                  <span className="hidden sm:inline">Key Personnel</span>
-                  <span className="sm:hidden">Personnel</span>
-                </TabsTrigger>
-                <TabsTrigger value="frameworks" data-testid="tab-frameworks" aria-label="Compliance frameworks selection" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
-                  <Shield className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
-                  <span className="hidden lg:inline">Frameworks</span>
-                  <span className="lg:hidden">Frameworks</span>
-                </TabsTrigger>
-                <TabsTrigger value="fedramp" data-testid="tab-fedramp" aria-label="FedRAMP configuration" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
-                  <FileText className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
-                  <span className="hidden lg:inline">FedRAMP</span>
-                  <span className="lg:hidden">FedRAMP</span>
-                </TabsTrigger>
-                <TabsTrigger value="controls" data-testid="tab-controls" aria-label="Control families configuration" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
-                  <Settings className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
-                  <span className="hidden lg:inline">Controls</span>
-                  <span className="lg:hidden">Controls</span>
-                </TabsTrigger>
+              <TabsTrigger value="basic" data-testid="tab-basic" aria-label="Basic company information" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
+                <Building2 className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Basic Info</span>
+                <span className="sm:hidden">Basic</span>
+              </TabsTrigger>
+              <TabsTrigger value="personnel" data-testid="tab-personnel" aria-label="Key personnel information" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
+                <Users className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Key Personnel</span>
+                <span className="sm:hidden">Personnel</span>
+              </TabsTrigger>
+              <TabsTrigger value="frameworks" data-testid="tab-frameworks" aria-label="Compliance frameworks selection" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
+                <Shield className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
+                <span className="hidden lg:inline">Frameworks</span>
+                <span className="lg:hidden">Frameworks</span>
+              </TabsTrigger>
+              <TabsTrigger value="fedramp" data-testid="tab-fedramp" aria-label="FedRAMP configuration" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
+                <FileText className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
+                <span className="hidden lg:inline">FedRAMP</span>
+                <span className="lg:hidden">FedRAMP</span>
+              </TabsTrigger>
+              <TabsTrigger value="controls" data-testid="tab-controls" aria-label="Control families configuration" className="flex items-center gap-1 sm:gap-2 text-xs sm:text-sm">
+                <Settings className="h-3 w-3 sm:h-4 sm:w-4" aria-hidden="true" />
+                <span className="hidden lg:inline">Controls</span>
+                <span className="lg:hidden">Controls</span>
+              </TabsTrigger>
             </TabsList>
 
             <TabsContent value="basic" className="mt-6">
@@ -215,8 +239,8 @@ export default function EnhancedCompanyProfile() {
 
           <div className="flex justify-end pt-4 sm:pt-6 border-t border-gray-200 dark:border-gray-700">
             <button
-               type="submit"
-               className="inline-flex justify-center rounded-md border border-transparent bg-primary py-2 px-4 text-sm font-medium text-white shadow-sm hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
+              type="submit"
+              className="inline-flex justify-center rounded-md border border-transparent bg-primary py-2 px-4 text-sm font-medium text-white shadow-sm hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
             >
               Save Profile
             </button>

@@ -23,6 +23,9 @@ import {
   Building
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDateTime } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 
 interface TrustDoc {
   id: string;
@@ -71,7 +74,7 @@ export default function TrustCenter() {
   const [isCheckModalOpen, setIsCheckModalOpen] = useState(false);
 
   // Queries
-  const { data: docData, isLoading: docsLoading } = useQuery<TrustDocsResponse>({
+  const { data: docData, isLoading: docsLoading, isError: docsError, error: docsErrorObj, refetch: refetchDocs } = useQuery<TrustDocsResponse>({
     queryKey: ["/api/trust-center/documents"]
   });
 
@@ -172,10 +175,10 @@ export default function TrustCenter() {
       setTimeout(() => {
         queryClient.invalidateQueries({ queryKey: ["/api/trust-center/downloads-audit"] });
       }, 1000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       toast({
         title: "Download Failed",
-        description: err.message || "Failed to download secure resource.",
+        description: getUserFriendlyErrorMessage(err, "Failed to download secure resource."),
         variant: "destructive"
       });
     }
@@ -226,6 +229,14 @@ export default function TrustCenter() {
       </div>
 
       {/* Trust Badges Showcase */}
+      {docsError && (
+        <ErrorCard
+          title="Failed to load Trust Center documents"
+          message={getUserFriendlyErrorMessage(docsErrorObj, "Unable to fetch Trust Center resources.")}
+          onRetry={() => refetchDocs()}
+        />
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <Card className="bg-card/45 backdrop-blur-md border border-border/40 shadow-lg hover:shadow-xl hover:border-blue-500/30 transition-all duration-300">
           <CardHeader className="flex flex-row items-center gap-4 pb-2">
@@ -371,7 +382,7 @@ export default function TrustCenter() {
                           </td>
                           <td className="p-3">{log.fileName}</td>
                           <td className="p-3 font-mono text-xs">{log.ipAddress}</td>
-                          <td className="p-3 text-xs">{new Date(log.downloadedAt).toLocaleString()}</td>
+                          <td className="p-3 text-xs">{formatLocalDateTime(log.downloadedAt)}</td>
                         </tr>
                       ))}
                     </tbody>

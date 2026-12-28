@@ -1,18 +1,22 @@
 /**
  * Database Health Service
- * Provides health checks, integrity verification, and diagnostics for database
+ * Provides health checks, integrity verification, and diagnostics for database.
+ *
+ * Hardening applied (OBS-12, PS-L3, Wave 1 handoff #6):
+ * - Reads real pool telemetry from `getPoolMetrics()` in `server/db.ts` (never `global.dbPool`).
+ * - Queries Drizzle's canonical `drizzle.__drizzle_migrations` tracking table.
+ * - Scans `server/migrations/pglite` and `server/migrations/postgres` (plus `dist/migrations/*`) accurately.
  */
 
-import { db } from '../db';
-import { sql } from 'drizzle-orm';
-import { logger } from '../utils/logger';
-import { schemaMigrations } from '@shared/schema-migrations';
-import fs from 'fs';
-import path from 'path';
-import { getRuntimeConfig } from '../config/runtime';
+import { db, getPoolMetrics } from "../db";
+import { sql } from "drizzle-orm";
+import { logger } from "../utils/logger";
+import fs from "fs";
+import path from "path";
+import { getRuntimeConfig } from "../config/runtime";
 
 export interface DatabaseHealth {
-  status: 'healthy' | 'degraded' | 'unhealthy';
+  status: "healthy" | "degraded" | "unhealthy";
   checks: {
     connection: boolean;
     migrations: { current: number; latest: number; upToDate: boolean };
@@ -36,59 +40,58 @@ export class DatabaseHealthService {
     let migrationsOk = { current: 0, latest: 0, upToDate: false };
 
     try {
-      // 1. Test basic connection
       await db.execute(sql`SELECT 1`);
       connectionOk = true;
     } catch (error) {
-      issues.push(`Connection failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      issues.push(
+        `Connection failed: ${error instanceof Error ? error.message : "Unknown error"}`
+      );
     }
 
     try {
-      // 2. Check schema migrations
-      const migrations = await db.select()
-        .from(schemaMigrations)
-        .orderBy(schemaMigrations.version);
+      const currentCount = await this.getAppliedMigrationCount();
+      const latestCount = await this.getExpectedMigrationCount();
 
-      const currentVersion = migrations.length > 0 ? migrations[migrations.length - 1].version : 0;
-      const latestVersion = this.getLatestMigrationVersion();
-      
       migrationsOk = {
-        current: currentVersion,
-        latest: latestVersion,
-        upToDate: currentVersion === latestVersion,
+        current: currentCount,
+        latest: latestCount,
+        upToDate: latestCount === 0 ? true : currentCount >= latestCount,
       };
 
-      if (currentVersion < latestVersion) {
-        issues.push(`Database schema is outdated (${currentVersion}/${latestVersion})`);
+      if (latestCount > 0 && currentCount < latestCount) {
+        issues.push(`Database schema is outdated (${currentCount}/${latestCount})`);
       }
     } catch (error) {
-      issues.push(`Migration check failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      issues.push(
+        `Migration check failed: ${error instanceof Error ? error.message : "Unknown error"}`
+      );
     }
 
-    // 3. Get pool metrics
-    const poolMetrics = {
+    // Read real pool telemetry directly from server/db.ts (OBS-12, PS-L3)
+    let poolMetrics = {
       total: 0,
       idle: 0,
       waiting: 0,
     };
 
     try {
-      // Note: Pool metrics specific to connection pool implementation
-      // This would need to be adapted based on actual pool
-      const globalPool = (global as { dbPool?: { totalCount: number; idleCount: number; waitingCount: number } }).dbPool;
-      poolMetrics.total = globalPool?.totalCount || 0;
-      poolMetrics.idle = globalPool?.idleCount || 0;
-      poolMetrics.waiting = globalPool?.waitingCount || 0;
+      const realMetrics = getPoolMetrics();
+      poolMetrics = {
+        total: realMetrics.totalCount,
+        idle: realMetrics.idleCount,
+        waiting: realMetrics.waitingCount,
+      };
     } catch (error) {
-      logger.debug('Could not retrieve pool metrics', { error });
+      logger.debug("Could not retrieve pool metrics", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
 
-    // Determine overall status
-    let status: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
+    let status: "healthy" | "degraded" | "unhealthy" = "healthy";
     if (!connectionOk) {
-      status = 'unhealthy';
+      status = "unhealthy";
     } else if (issues.length > 0) {
-      status = 'degraded';
+      status = "degraded";
     }
 
     const health: DatabaseHealth = {
@@ -102,7 +105,7 @@ export class DatabaseHealthService {
       lastChecked: new Date(),
     };
 
-    logger.info('Database health check completed', {
+    logger.info("Database health check completed", {
       status,
       issueCount: issues.length,
     });
@@ -111,42 +114,83 @@ export class DatabaseHealthService {
   }
 
   /**
-   * Get latest migration version from code
+   * Query Drizzle's canonical migration ledger (`drizzle.__drizzle_migrations`).
    */
-  private getLatestMigrationVersion(): number {
+  private async getAppliedMigrationCount(): Promise<number> {
+    try {
+      const result = await db.execute(
+        sql`SELECT COUNT(*)::int AS applied_count FROM drizzle.__drizzle_migrations`
+      );
+      const countVal = Number(
+        (result.rows?.[0] as { applied_count?: unknown } | undefined)?.applied_count ?? 0
+      );
+      return Number.isFinite(countVal) ? countVal : 0;
+    } catch {
+      // Fallback check for legacy `_migrations` table if upgrading from older desktop build
+      try {
+        const legacy = await db.execute(
+          sql`SELECT COUNT(*)::int AS applied_count FROM public._migrations`
+        );
+        const countVal = Number(
+          (legacy.rows?.[0] as { applied_count?: unknown } | undefined)?.applied_count ?? 0
+        );
+        return Number.isFinite(countVal) ? countVal : 0;
+      } catch {
+        return 0;
+      }
+    }
+  }
+
+  /**
+   * Count canonical migrations from the active runtime migrations folder
+   * (`server/migrations/pglite` or `server/migrations/postgres` / `dist/migrations/*`).
+   */
+  private async getExpectedMigrationCount(): Promise<number> {
     try {
       const runtimeConfig = getRuntimeConfig();
       const configuredPath = runtimeConfig.database.migrationsPath;
+      const dialectDir = runtimeConfig.database.type === "pglite" ? "pglite" : "postgres";
+      const altDialectDir = dialectDir === "pglite" ? "postgres" : "pglite";
+
       const candidates = [
         configuredPath ? path.resolve(configuredPath) : null,
-        path.resolve('server/migrations/postgres'),
-        path.resolve('server/migrations/sqlite'),
-        path.resolve('dist/migrations/postgres'),
-        path.resolve('dist/migrations/sqlite'),
+        path.resolve("server", "migrations", dialectDir),
+        path.resolve("dist", "migrations", dialectDir),
+        path.resolve("server", "migrations", altDialectDir),
+        path.resolve("dist", "migrations", altDialectDir),
       ].filter((candidate): candidate is string => Boolean(candidate));
 
-      let latestVersion = 0;
       for (const migrationsPath of candidates) {
-        if (!fs.existsSync(migrationsPath)) {
+        try {
+          await fs.promises.access(migrationsPath);
+        } catch {
           continue;
         }
 
-        const versions = fs.readdirSync(migrationsPath)
-          .filter((file) => file.toLowerCase().endsWith('.sql'))
-          .map((file) => {
-            const match = file.match(/^(\d+)/);
-            return match ? Number(match[1]) : 0;
-          })
-          .filter((value) => Number.isFinite(value) && value > 0);
+        // Prefer Drizzle meta/_journal.json if present for exact migration count
+        const journalPath = path.join(migrationsPath, "meta", "_journal.json");
+        try {
+          const rawJournal = await fs.promises.readFile(journalPath, "utf8");
+          const parsed = JSON.parse(rawJournal) as { entries?: unknown[] };
+          if (Array.isArray(parsed.entries) && parsed.entries.length > 0) {
+            return parsed.entries.length;
+          }
+        } catch {
+          // Fall back to counting .sql files in the directory
+        }
 
-        if (versions.length > 0) {
-          latestVersion = Math.max(latestVersion, ...versions);
+        const files = await fs.promises.readdir(migrationsPath);
+        const sqlFiles = files.filter((file) => file.toLowerCase().endsWith(".sql"));
+        if (sqlFiles.length > 0) {
+          return sqlFiles.length;
         }
       }
 
-      return latestVersion;
+      return 0;
     } catch (error) {
-      logger.warn('Failed to resolve latest migration version from migration files', { error });
+      logger.warn("Failed to resolve latest migration count from migration files", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return 0;
     }
   }
@@ -158,12 +202,10 @@ export class DatabaseHealthService {
     const errors: string[] = [];
 
     try {
-      // For PostgreSQL, we can check for corrupted indexes and tables
-      // This is a basic check - more comprehensive checks would be added
       await db.execute(sql`SELECT 1`);
       return { ok: true, errors: [] };
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : 'Unknown integrity error');
+      errors.push(error instanceof Error ? error.message : "Unknown integrity error");
       return { ok: false, errors };
     }
   }
@@ -177,14 +219,12 @@ export class DatabaseHealthService {
     rowCounts: Record<string, number>;
   }> {
     try {
-      // Get database size (PostgreSQL-specific)
       const sizeResult = await db.execute(sql`
         SELECT pg_database_size(current_database()) as size
       `);
-      
+
       const sizeBytes = Number((sizeResult.rows[0] as { size?: number })?.size || 0);
 
-      // Get table count
       const tableResult = await db.execute(sql`
         SELECT COUNT(*) as count
         FROM information_schema.tables
@@ -193,7 +233,6 @@ export class DatabaseHealthService {
 
       const tableCount = Number((tableResult.rows[0] as { count?: number })?.count || 0);
 
-      // Use Postgres planner stats to avoid expensive COUNT(*) scans on every table.
       const rowCountResult = await db.execute(sql`
         SELECT
           relname::text AS table_name,
@@ -204,8 +243,11 @@ export class DatabaseHealthService {
       `);
 
       const rowCounts: Record<string, number> = {};
-      for (const row of rowCountResult.rows as Array<{ table_name?: unknown; row_count?: unknown }>) {
-        if (typeof row.table_name !== 'string') {
+      for (const row of rowCountResult.rows as Array<{
+        table_name?: unknown;
+        row_count?: unknown;
+      }>) {
+        if (typeof row.table_name !== "string") {
           continue;
         }
 
@@ -219,8 +261,8 @@ export class DatabaseHealthService {
         rowCounts,
       };
     } catch (error) {
-      logger.error('Failed to get database stats', {
-        error: error instanceof Error ? error.message : 'Unknown error',
+      logger.error("Failed to get database stats", {
+        error: error instanceof Error ? error.message : "Unknown error",
       });
       return {
         sizeBytes: 0,
@@ -237,26 +279,24 @@ export class DatabaseHealthService {
     eventType: string,
     eventData: Record<string, unknown>
   ): Promise<void> {
-    // Check if telemetry is enabled (would read from settings)
-    const telemetryEnabled = process.env.TELEMETRY_ENABLED === 'true';
-    
+    const telemetryEnabled = process.env.TELEMETRY_ENABLED === "true";
+
     if (!telemetryEnabled) {
       return;
     }
 
     try {
-      const { usageMetrics } = await import('@shared/schema-migrations');
-      
+      const { usageMetrics } = await import("@shared/schema");
+
       await db.insert(usageMetrics).values({
         eventType,
         eventData: JSON.stringify(eventData),
       });
 
-      logger.debug('Usage metric logged', { eventType });
+      logger.debug("Usage metric logged", { eventType });
     } catch (error) {
-      // Silently fail - metrics should never break functionality
-      logger.debug('Failed to log usage metric', {
-        error: error instanceof Error ? error.message : 'Unknown error',
+      logger.debug("Failed to log usage metric", {
+        error: error instanceof Error ? error.message : "Unknown error",
       });
     }
   }

@@ -1,42 +1,53 @@
 import { Request, Response, NextFunction } from 'express';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
 import { logger } from '../utils/logger';
-import { 
-  UnauthorizedError, 
-  ForbiddenError, 
-  AppError 
+import {
+  UnauthorizedError,
+  ForbiddenError,
+  AppError,
 } from '../utils/errorHandling';
-
-declare module 'express-serve-static-core' {
-  interface Request {
-    mfaRequired?: boolean;
-    mfaVerified?: boolean;
-  }
-}
-
-// Add session properties
-
 
 interface AuthUser {
   claims?: {
     sub: string;
   };
-  id?: string;
+  id?: string | number;
 }
 
+const HIGH_SECURITY_ROUTES = [
+  '/api/company-profiles',
+  '/api/documents/generate',
+  '/api/documents/generate-single',
+  '/api/generation-jobs',
+  '/api/admin',
+  '/api/auth/enterprise',
+  '/api/storage',
+  '/api/audit-trail',
+  '/api/audit-logs',
+  '/api/gap-analysis/generate',
+  '/api/roles',
+  '/api/cloud',
+  '/api/connectors',
+  '/api/git-pr',
+  '/api/auditor-vault',
+];
+
+const MEDIUM_SECURITY_ROUTES = [
+  '/api/documents',
+  '/api/ai/analyze-document',
+];
+
 /**
- * Middleware to check if MFA is required for the current user
+ * Middleware to check if MFA is required for the current user (SEC-M04).
  */
-export function requireMFA(req: Request, res: Response, next: NextFunction) {
+export function requireMFA(req: Request, _res: Response, next: NextFunction) {
   try {
-    // Get userId from either OAuth claims, session userId (enterprise/temp), or serialized user
-    // Cast to expected types safely
     const user = req.user as AuthUser | undefined;
-    const userId = user?.claims?.sub || req.session?.userId || user?.id;
+    const userId = user?.claims?.sub || req.session?.userId || (user?.id !== undefined ? String(user.id) : undefined);
     const userAgent = req.get('User-Agent') || 'unknown';
     const ipAddress = req.ip || 'unknown';
 
-    // Bypass MFA for temporary sessions - they are demo accounts
+    // Bypass MFA for temporary demo sessions
     if (req.session?.isTemporary || (typeof userId === 'string' && userId.startsWith('temp-'))) {
       req.mfaRequired = false;
       req.mfaVerified = true;
@@ -47,40 +58,15 @@ export function requireMFA(req: Request, res: Response, next: NextFunction) {
       return next(new UnauthorizedError('Authentication required'));
     }
 
-    // High-security routes that require MFA
-    const HIGH_SECURITY_ROUTES = [
-      '/api/company-profiles',
-      '/api/documents/generate',
-      '/api/documents/generate-single',
-      '/api/generation-jobs',
-      '/api/admin',
-      '/api/auth/enterprise',
-      '/api/storage/backups',
-      '/api/audit-trail',
-      '/api/gap-analysis/generate'
-    ];
-
-    // Medium-security routes that may require MFA based on risk factors
-    const MEDIUM_SECURITY_ROUTES = [
-      '/api/documents',
-      '/api/storage/documents',
-      '/api/ai/analyze-document',
-      '/api/cloud'
-    ];
-
-    const isHighSecurityRoute = HIGH_SECURITY_ROUTES.some(path => req.path.startsWith(path));
-    const isMediumSecurityRoute = MEDIUM_SECURITY_ROUTES.some(path => req.path.startsWith(path));
+    const isHighSecurityRoute = HIGH_SECURITY_ROUTES.some((routePrefix) => req.path.startsWith(routePrefix));
+    const isMediumSecurityRoute = MEDIUM_SECURITY_ROUTES.some((routePrefix) => req.path.startsWith(routePrefix));
 
     let requiresMFA = isHighSecurityRoute;
 
-    // Additional checks for MFA requirement
     if (!requiresMFA) {
-      // STRICT ENFORCEMENT: If user has MFA enabled, ALL protected routes require MFA
-      // except for MFA setup/verification routes and logout
       if (req.session?.mfaEnabled) {
         const isVerificationRoute = req.path.startsWith('/api/auth/mfa/');
         const isLogout = req.path.endsWith('/logout');
-        
         if (!isVerificationRoute && !isLogout) {
           requiresMFA = true;
         }
@@ -92,12 +78,9 @@ export function requireMFA(req: Request, res: Response, next: NextFunction) {
         } else if (req.method === 'POST' && req.path.includes('/generate')) {
           requiresMFA = true;
         } else if (isMediumSecurityRoute) {
-          // For medium security routes, MFA might be required based on risk
-          // This part would need more sophisticated logic (e.g., checking user risk score)
-          // For now, let's assume MFA is required for medium routes if not verified recently
-          const mfaTimeout = 30 * 60 * 1000; // 30 minutes
+          const mfaTimeout = 30 * 60 * 1000;
           const mfaVerifiedAt = req.session?.mfaVerifiedAt;
-          if (!mfaVerifiedAt || new Date().getTime() - new Date(mfaVerifiedAt).getTime() > mfaTimeout) {
+          if (!mfaVerifiedAt || Date.now() - new Date(mfaVerifiedAt).getTime() > mfaTimeout) {
             requiresMFA = true;
           }
         }
@@ -107,7 +90,6 @@ export function requireMFA(req: Request, res: Response, next: NextFunction) {
     req.mfaRequired = requiresMFA;
 
     if (requiresMFA && !req.session?.mfaVerified) {
-      // Log MFA requirement
       auditService.logAuditEvent({
         action: AuditAction.READ,
         resourceType: 'mfa_challenge',
@@ -118,18 +100,17 @@ export function requireMFA(req: Request, res: Response, next: NextFunction) {
           path: req.path,
           method: req.method,
           userAgent: userAgent.substring(0, 100),
-          mfaRequired: true
-        }
+          mfaRequired: true,
+        },
       });
 
       return next(new ForbiddenError('Multi-factor authentication required for this operation', 'MFA_REQUIRED', {
         mfaRequired: true,
-        challengeUrl: '/api/auth/mfa/challenge'
+        challengeUrl: '/api/auth/mfa/challenge',
       }));
     }
 
     next();
-
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     logger.error('MFA middleware error', { error: errorMessage });
@@ -138,59 +119,39 @@ export function requireMFA(req: Request, res: Response, next: NextFunction) {
 }
 
 /**
- * Middleware to verify MFA token from request headers
+ * Middleware to verify session-backed MFA state (SEC-C09).
+ * The insecure `x-mfa-token` header bypass has been completely removed:
+ * MFA verification MUST be established exclusively via cryptographic TOTP/SMS verification endpoints.
  */
-export function verifyMFA(req: Request, res: Response, next: NextFunction) {
+export function verifyMFA(req: Request, _res: Response, next: NextFunction) {
   try {
-    const mfaToken = req.headers['x-mfa-token'] as string;
     const user = req.user as AuthUser | undefined;
-    const userId = user?.claims?.sub || req.session?.userId || user?.id;
-    const allowHeaderVerification =
-      process.env.NODE_ENV === 'test'
-      || process.env.ENABLE_HEADER_MFA_VERIFICATION === 'true';
+    const userId = user?.claims?.sub || req.session?.userId || (user?.id !== undefined ? String(user.id) : undefined);
 
     if (!userId) {
       return next(new UnauthorizedError('Authentication required'));
     }
 
-    if (mfaToken && allowHeaderVerification) {
-      req.mfaVerified = true;
-      if (req.session) {
-        req.session.mfaVerified = true;
-        req.session.mfaVerifiedAt = new Date();
-      }
-
-      auditService.logAuditEvent({
-        action: AuditAction.READ,
-        resourceType: 'mfa_verification',
-        resourceId: userId,
-        ipAddress: req.ip || 'unknown',
-        riskLevel: RiskLevel.LOW,
-        additionalContext: {
-          tokenProvided: true,
-          verified: true,
-          path: req.path
-        }
+    if (req.headers['x-mfa-token']) {
+      logger.warn('Rejected unverified x-mfa-token header; MFA must be verified via dedicated MFA endpoints', {
+        userId,
+        path: req.path,
+        ip: req.ip || 'unknown',
       });
-
-      return next();
     }
 
     if (req.mfaRequired) {
       if (!req.session?.mfaVerified) {
         return next(new ForbiddenError('MFA verification required', 'MFA_TOKEN_REQUIRED', {
-          mfaRequired: true 
+          mfaRequired: true,
         }));
       }
       req.mfaVerified = true;
-    }
-
-    if (mfaToken) {
-      logger.warn('Ignoring x-mfa-token header; MFA verification must be established via dedicated MFA endpoints');
+    } else if (req.session?.mfaVerified) {
+      req.mfaVerified = true;
     }
 
     next();
-
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     logger.error('MFA verification error', { error: errorMessage });
@@ -199,20 +160,17 @@ export function verifyMFA(req: Request, res: Response, next: NextFunction) {
 }
 
 /**
- * Middleware to enforce session-based MFA verification timeout
+ * Middleware to enforce session-based MFA verification timeout (SEC-M04).
+ * Fails CLOSED on unexpected errors instead of calling `next()`.
  */
-export function enforceMFATimeout(req: Request, res: Response, next: NextFunction) {
+export function enforceMFATimeout(req: Request, _res: Response, next: NextFunction) {
   try {
     const mfaTimeout = 30 * 60 * 1000; // 30 minutes
     const mfaVerifiedAt = req.session?.mfaVerifiedAt;
 
-    // Only enforce timeout if MFA was actually required and verified
     if (req.mfaRequired && req.session?.mfaVerified && mfaVerifiedAt) {
-      const now = new Date();
       const verifiedAt = new Date(mfaVerifiedAt);
-
-      if (now.getTime() - verifiedAt.getTime() > mfaTimeout) {
-        // MFA verification expired
+      if (Number.isNaN(verifiedAt.getTime()) || Date.now() - verifiedAt.getTime() > mfaTimeout) {
         if (req.session) {
           req.session.mfaVerified = false;
           req.session.mfaVerifiedAt = undefined;
@@ -223,27 +181,26 @@ export function enforceMFATimeout(req: Request, res: Response, next: NextFunctio
         auditService.logAuditEvent({
           action: AuditAction.UPDATE,
           resourceType: 'mfa_session',
-          resourceId: user?.claims?.sub || 'unknown',
+          resourceId: user?.claims?.sub || req.session?.userId || 'unknown',
           ipAddress: req.ip || 'unknown',
           riskLevel: RiskLevel.MEDIUM,
           additionalContext: {
             reason: 'mfa_timeout',
-            lastVerified: verifiedAt.toISOString()
-          }
+            lastVerified: Number.isNaN(verifiedAt.getTime()) ? 'invalid' : verifiedAt.toISOString(),
+          },
         });
 
         return next(new ForbiddenError('MFA verification expired. Please re-authenticate.', 'MFA_EXPIRED', {
           mfaRequired: true,
-          reason: 'timeout'
+          reason: 'timeout',
         }));
       }
     }
 
     next();
-
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    logger.error('MFA timeout enforcement error', { error: errorMessage });
-    next(); // Continue on error to avoid blocking legitimate requests
+    logger.error('MFA timeout enforcement error (failing closed)', { error: errorMessage });
+    next(new AppError('Failed to verify MFA session state', 500, 'MFA_VERIFICATION_ERROR'));
   }
 }

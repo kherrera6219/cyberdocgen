@@ -1,8 +1,25 @@
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - "alerts.yml"
 
 scrape_configs:
-  - job_name: 'cyberdocgen'
+  - job_name: "cyberdocgen"
+    metrics_path: "/metrics"
+    scheme: "http"
+    # Authenticate scrapes against /metrics using METRICS_API_KEY mounted from a secret file.
+    # Supports Authorization: Bearer <key> (Prometheus 2.26+) and/or custom x-metrics-key header.
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/metrics_api_key
+    # For Prometheus 2.50+/3.x deployments using x-metrics-key directly, mount the same secret:
+    # http_headers:
+    #   x-metrics-key:
+    #     secrets_file: /etc/prometheus/secrets/metrics_api_key
     static_configs:
-      - targets: ['app:5000']
-    metrics_path: '/metrics'
+      - targets: ["app:5000"]
+        labels:
+          service: "cyberdocgen"
+          tier: "backend"

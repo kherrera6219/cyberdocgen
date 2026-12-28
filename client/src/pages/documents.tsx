@@ -21,8 +21,10 @@ import {
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTrigger, DialogTitle, DialogHeader, DialogDescription } from "@/components/ui/dialog";
 import { VisuallyHidden } from "@/components/ui/visually-hidden";
-import { EmptyStateCard } from "@/components/ui/loading-error-states";
-import type { Document } from "@shared/schema";
+import { EmptyStateCard, ErrorCard } from "@/components/ui/loading-error-states";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate } from "@/i18n";
+import type { Document } from "@shared/types/schema";
 import { useToast } from "@/hooks/use-toast";
 
 export default function Documents() {
@@ -35,7 +37,7 @@ export default function Documents() {
   const [statusFilter, setStatusFilter] = useState("all");
 
   // Get documents
-  const { data: documents = [], isLoading } = useQuery<Document[]>({
+  const { data: documents = [], isLoading, isError, error, refetch } = useQuery<Document[]>({
     queryKey: ["/api/documents"],
   });
 
@@ -98,6 +100,21 @@ export default function Documents() {
           <div className="h-6 sm:h-8 bg-gray-200 dark:bg-gray-700 rounded w-1/2 sm:w-1/4"></div>
           <div className="h-48 sm:h-64 bg-gray-200 dark:bg-gray-700 rounded"></div>
         </div>
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="space-y-4 sm:space-y-6">
+        <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold text-gray-900 dark:text-white">
+          {frameworkFilter ? `${frameworkFilter} Documents` : 'Document Library'}
+        </h1>
+        <ErrorCard
+          title="Failed to load documents"
+          message={getUserFriendlyErrorMessage(error, "Unable to fetch your compliance documents.")}
+          onRetry={() => refetch()}
+        />
       </div>
     );
   }
@@ -268,7 +285,7 @@ export default function Documents() {
                         </Badge>
                       </div>
                       <span className="text-xs text-gray-500 dark:text-gray-400">
-                        {new Date(doc.updatedAt).toLocaleDateString()}
+                        {formatLocalDate(doc.updatedAt)}
                       </span>
                     </div>
                   </div>
@@ -319,7 +336,7 @@ export default function Documents() {
                           </div>
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-                          {new Date(doc.updatedAt).toLocaleDateString()}
+                          {formatLocalDate(doc.updatedAt)}
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                           <div className="flex items-center space-x-2">

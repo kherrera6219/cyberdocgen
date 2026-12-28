@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../db';
 import { systemConfigurations } from '@shared/schema';
-import { encryptionService, DataClassification } from './encryption';
+import { encryptionService, DataClassification, type EncryptedData } from './encryption';
 import { auditService, AuditAction, RiskLevel } from './auditService';
 import { logger } from '../utils/logger';
 
@@ -18,6 +18,20 @@ export interface PDFDefaults {
   defaultAllowAnnotations: boolean;
   defaultWatermarkText: string;
   defaultWatermarkOpacity: number;
+}
+
+export interface ConfigActorContext {
+  userId?: string;
+  ipAddress?: string;
+}
+
+function isEncryptedEnvelope(value: unknown): value is EncryptedData {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as EncryptedData).encryptedValue === 'string' &&
+    typeof (value as EncryptedData).iv === 'string'
+  );
 }
 
 export class SystemConfigService {
@@ -60,15 +74,13 @@ export class SystemConfigService {
     try {
       const configKey = `oauth_${provider}`;
       const credentialsJson = JSON.stringify(credentials);
-      
-      // Encrypt the credentials
+
       const encryptedData = await encryptionService.encryptSensitiveField(
         credentialsJson,
         DataClassification.RESTRICTED
       );
       const encryptedValue = JSON.stringify(encryptedData);
 
-      // Upsert configuration
       await db.insert(systemConfigurations)
         .values({
           configKey,
@@ -88,7 +100,6 @@ export class SystemConfigService {
           },
         });
 
-      // Audit log
       await auditService.logAuditEvent({
         userId,
         action: AuditAction.UPDATE,
@@ -111,7 +122,7 @@ export class SystemConfigService {
 
       return true;
     } catch (error: any) {
-      logger.error(`Failed to set ${provider} OAuth credentials`, { 
+      logger.error(`Failed to set ${provider} OAuth credentials`, {
         error: error.message,
         provider,
         userId,
@@ -130,7 +141,6 @@ export class SystemConfigService {
       });
 
       if (!config || !config.isActive) {
-        // Return system defaults
         return {
           defaultEncryptionLevel: 'AES256',
           defaultAllowPrinting: false,
@@ -147,8 +157,7 @@ export class SystemConfigService {
       return JSON.parse(decryptedValue);
     } catch (error: any) {
       logger.error('Failed to get PDF defaults', { error: error.message });
-      
-      // Return system defaults on error
+
       return {
         defaultEncryptionLevel: 'AES256',
         defaultAllowPrinting: false,
@@ -172,15 +181,13 @@ export class SystemConfigService {
     try {
       const configKey = 'pdf_defaults';
       const defaultsJson = JSON.stringify(defaults);
-      
-      // Encrypt the defaults (less sensitive than OAuth but still encrypted)
+
       const encryptedData = await encryptionService.encryptSensitiveField(
         defaultsJson,
         DataClassification.INTERNAL
       );
       const encryptedValue = JSON.stringify(encryptedData);
 
-      // Upsert configuration
       await db.insert(systemConfigurations)
         .values({
           configKey,
@@ -200,7 +207,6 @@ export class SystemConfigService {
           },
         });
 
-      // Audit log
       await auditService.logAuditEvent({
         userId,
         action: AuditAction.UPDATE,
@@ -223,7 +229,7 @@ export class SystemConfigService {
 
       return true;
     } catch (error: any) {
-      logger.error('Failed to set PDF defaults', { 
+      logger.error('Failed to set PDF defaults', {
         error: error.message,
         userId,
       });
@@ -288,56 +294,122 @@ export class SystemConfigService {
     }
   }
 
-  // ─── Generic Config Accessors (used by LDAP, etc.) ─────────────────────────
+  // ─── Encrypted Generic Config Accessors (LDAP, GitHub PATs, etc.) ──────────
 
   /**
-   * Get a generic configuration value by key (unencrypted JSON stored in description field).
-   * Used for non-sensitive structured settings like LDAP config.
+   * Get a generic configuration value by key, decrypting from `configValueEncrypted`.
+   * Includes automatic one-time migration fallback for legacy plaintext rows stored in `description`.
    */
   async get(configKey: string): Promise<Record<string, any> | null> {
     try {
+      const key = `generic_${configKey}`;
       const config = await db.query.systemConfigurations.findFirst({
-        where: eq(systemConfigurations.configKey, `generic_${configKey}`),
+        where: eq(systemConfigurations.configKey, key),
       });
       if (!config || !config.isActive) return null;
-      // Store value in description (unencrypted for non-secret config)
-      if (config.description && config.description.startsWith('{')) {
-        return JSON.parse(config.description);
+
+      // Primary path: decrypt AES-256-GCM envelope from configValueEncrypted
+      if (config.configValueEncrypted && config.configValueEncrypted !== '{}') {
+        const parsed = JSON.parse(config.configValueEncrypted);
+        if (isEncryptedEnvelope(parsed)) {
+          const decrypted = await encryptionService.decryptSensitiveField(
+            parsed,
+            DataClassification.RESTRICTED
+          );
+          return JSON.parse(decrypted);
+        }
       }
+
+      // Legacy fallback: plaintext JSON previously stored in `description` — migrate immediately
+      if (config.description && config.description.trim().startsWith('{')) {
+        const legacyValue = JSON.parse(config.description) as Record<string, any>;
+        logger.warn(
+          `[SystemConfigService] Legacy plaintext configuration detected for '${configKey}'; migrating to AES-256-GCM encryption`
+        );
+        try {
+          await this.set(configKey, legacyValue, {
+            userId: config.updatedBy || config.createdBy || 'system',
+            ipAddress: '127.0.0.1',
+          });
+        } catch (migrationErr) {
+          logger.warn(
+            `[SystemConfigService] Deferred migration of legacy config '${configKey}'`,
+            { error: migrationErr instanceof Error ? migrationErr.message : String(migrationErr) }
+          );
+        }
+        return legacyValue;
+      }
+
       return null;
     } catch (error: any) {
-      logger.error(`[SystemConfigService] Failed to get config '${configKey}':`, error.message);
+      logger.error(`[SystemConfigService] Failed to get config '${configKey}':`, { error: error.message });
       return null;
     }
   }
 
   /**
    * Set a generic configuration value by key.
+   * Always encrypts the entire payload with AES-256-GCM (DataClassification.RESTRICTED)
+   * into `configValueEncrypted`, clears any plaintext from `description`, and audits the mutation.
    */
-  async set(configKey: string, value: Record<string, any>): Promise<void> {
+  async set(
+    configKey: string,
+    value: Record<string, any>,
+    actorOrUserId?: ConfigActorContext | string,
+    ipAddressArg?: string
+  ): Promise<void> {
     try {
       const key = `generic_${configKey}`;
+      const actor: ConfigActorContext =
+        typeof actorOrUserId === 'string'
+          ? { userId: actorOrUserId, ipAddress: ipAddressArg }
+          : (actorOrUserId ?? {});
+      const actorUserId = actor.userId || 'system';
+      const actorIp = actor.ipAddress || ipAddressArg || '127.0.0.1';
+
       const json = JSON.stringify(value);
+      const encryptedEnvelope = await encryptionService.encryptSensitiveField(
+        json,
+        DataClassification.RESTRICTED
+      );
+      const encryptedValue = JSON.stringify(encryptedEnvelope);
+      const safeDescription = `Encrypted system configuration (${configKey})`;
+
       await db.insert(systemConfigurations)
         .values({
           configKey: key,
           configType: 'custom',
-          configValueEncrypted: '{}',
-          description: json,
+          configValueEncrypted: encryptedValue,
+          description: safeDescription,
           isActive: true,
-          createdBy: 'system',
-          updatedBy: 'system',
+          createdBy: actorUserId,
+          updatedBy: actorUserId,
         })
         .onConflictDoUpdate({
           target: systemConfigurations.configKey,
           set: {
-            description: json,
-            updatedBy: 'system',
+            configValueEncrypted: encryptedValue,
+            description: safeDescription,
+            isActive: true,
+            updatedBy: actorUserId,
             updatedAt: new Date(),
           },
         });
+
+      await auditService.logAuditEvent({
+        userId: actor.userId ?? undefined,
+        action: AuditAction.UPDATE,
+        resourceType: 'system_config',
+        resourceId: key,
+        ipAddress: actorIp,
+        riskLevel: RiskLevel.HIGH,
+        additionalContext: {
+          configKey,
+          encrypted: true,
+        },
+      });
     } catch (error: any) {
-      logger.error(`[SystemConfigService] Failed to set config '${configKey}':`, error.message);
+      logger.error(`[SystemConfigService] Failed to set config '${configKey}':`, { error: error.message });
       throw error;
     }
   }
@@ -345,12 +417,32 @@ export class SystemConfigService {
   /**
    * Delete a generic configuration by key.
    */
-  async delete(configKey: string): Promise<void> {
+  async delete(
+    configKey: string,
+    actorOrUserId?: ConfigActorContext | string,
+    ipAddressArg?: string
+  ): Promise<void> {
     try {
+      const key = `generic_${configKey}`;
+      const actor: ConfigActorContext =
+        typeof actorOrUserId === 'string'
+          ? { userId: actorOrUserId, ipAddress: ipAddressArg }
+          : (actorOrUserId ?? {});
+
       await db.delete(systemConfigurations)
-        .where(eq(systemConfigurations.configKey, `generic_${configKey}`));
+        .where(eq(systemConfigurations.configKey, key));
+
+      await auditService.logAuditEvent({
+        userId: actor.userId ?? undefined,
+        action: AuditAction.DELETE,
+        resourceType: 'system_config',
+        resourceId: key,
+        ipAddress: actor.ipAddress || ipAddressArg || '127.0.0.1',
+        riskLevel: RiskLevel.HIGH,
+        additionalContext: { configKey },
+      });
     } catch (error: any) {
-      logger.error(`[SystemConfigService] Failed to delete config '${configKey}':`, error.message);
+      logger.error(`[SystemConfigService] Failed to delete config '${configKey}':`, { error: error.message });
       throw error;
     }
   }
@@ -365,7 +457,7 @@ export class SystemConfigService {
   ): Promise<boolean> {
     try {
       const configKey = `oauth_${provider}`;
-      
+
       const result = await db.delete(systemConfigurations)
         .where(eq(systemConfigurations.configKey, configKey));
 
@@ -373,7 +465,6 @@ export class SystemConfigService {
         return false;
       }
 
-      // Audit log
       await auditService.logAuditEvent({
         userId,
         action: AuditAction.DELETE,
@@ -396,7 +487,7 @@ export class SystemConfigService {
 
       return true;
     } catch (error: any) {
-      logger.error(`Failed to delete ${provider} OAuth credentials`, { 
+      logger.error(`Failed to delete ${provider} OAuth credentials`, {
         error: error.message,
         provider,
         userId,

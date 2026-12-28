@@ -1,6 +1,9 @@
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import { useToast } from "@/hooks/use-toast";
 import { useOrganizationOptional } from "@/contexts/OrganizationContext";
 import { Button } from "@/components/ui/button";
@@ -26,7 +29,7 @@ import {
   FileSpreadsheet,
   File,
 } from "lucide-react";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 
 interface DocumentWorkspaceProps {
   organizationId?: string;
@@ -63,12 +66,7 @@ function formatDocumentDate(value: unknown): string {
     return "Unknown date";
   }
 
-  const parsedDate = value instanceof Date ? value : new Date(String(value));
-  if (Number.isNaN(parsedDate.getTime())) {
-    return "Unknown date";
-  }
-
-  return parsedDate.toLocaleDateString();
+  return formatLocalDate(value as Date | string, { fallback: "Unknown date" });
 }
 
 export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
@@ -81,7 +79,7 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
   const [selectedStatus, setSelectedStatus] = useState("all");
   const [selectedDocument, setSelectedDocument] = useState<Document | null>(null);
 
-  const { data: documents = [], isLoading } = useQuery<Document[]>({
+  const { data: documents = [], isLoading, isError, error, refetch } = useQuery<Document[]>({
     queryKey: ["/api/documents"],
     queryFn: async () => {
       const response = await apiRequest("GET", "/api/documents");
@@ -110,10 +108,10 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/documents"] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Generation Failed",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Failed to generate document."),
         variant: "destructive",
       });
     },
@@ -132,10 +130,10 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/documents"] });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast({
         title: "Delete Failed",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(error, "Failed to delete document."),
         variant: "destructive",
       });
     },
@@ -319,7 +317,13 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
         </div>
 
         {/* Documents Grid */}
-        {isLoading ? (
+        {isError ? (
+          <ErrorCard
+            title="Failed to load documents"
+            message={getUserFriendlyErrorMessage(error, "Unable to fetch workspace documents.")}
+            onRetry={() => refetch()}
+          />
+        ) : isLoading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {Array.from({ length: 3 }).map((_, index) => (
               <Card key={`document-skeleton-${index}`} className="animate-pulse">

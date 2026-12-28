@@ -1,0 +1,142 @@
+# Pre-deployment PostgreSQL migration Job
+# Runs idempotent Drizzle SQL migrations under pg_advisory_lock(8842109) BEFORE rolling out
+# application replicas, eliminating multi-replica DDL startup races.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cyberdocgen-db-migrate
+  namespace: cyberdocgen
+  labels:
+    app: cyberdocgen
+    app.kubernetes.io/component: db-migration
+  annotations:
+    # Compatible with Helm pre-upgrade/pre-install hooks and Argo CD PreSync hooks
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: cyberdocgen
+        app.kubernetes.io/component: db-migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: db-migrate
+          image: ghcr.io/kherrera6219/cyberdocgen:2.4.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - node
+            - -e
+            - |
+              (async () => {
+                const crypto = require('crypto');
+                const fs = require('fs');
+                const path = require('path');
+                const { Pool } = require('pg');
+                const pool = new Pool({
+                  connectionString: process.env.DATABASE_URL,
+                  ssl: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'false' ? { rejectUnauthorized: false } : undefined,
+                });
+                const client = await pool.connect();
+                try {
+                  await client.query('SELECT pg_advisory_lock(8842109)');
+                  const migrationsDir = path.resolve(process.cwd(), 'dist', 'migrations', 'postgres');
+                  const journalPath = path.join(migrationsDir, 'meta', '_journal.json');
+                  if (fs.existsSync(journalPath)) {
+                    const { drizzle } = require('drizzle-orm/node-postgres');
+                    const { migrate } = require('drizzle-orm/node-postgres/migrator');
+                    await migrate(drizzle(client), { migrationsFolder: migrationsDir });
+                    console.log('[migrate] Applied PostgreSQL migrations via drizzle-orm migrator.');
+                  } else {
+                    await client.query(`
+                      CREATE SCHEMA IF NOT EXISTS drizzle;
+                      CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
+                        id SERIAL PRIMARY KEY,
+                        hash text NOT NULL UNIQUE,
+                        created_at bigint
+                      );
+                    `);
+                    const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
+                    for (const file of files) {
+                      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+                      const hash = crypto.createHash('sha256').update(sql).digest('hex');
+                      const { rows } = await client.query(
+                        'SELECT 1 FROM drizzle.__drizzle_migrations WHERE hash = $1',
+                        [hash]
+                      );
+                      if (rows.length > 0) {
+                        console.log('[migrate] Skipping already-applied migration:', file);
+                        continue;
+                      }
+                      console.log('[migrate] Applying migration:', file);
+                      await client.query('BEGIN');
+                      try {
+                        await client.query(sql);
+                        await client.query(
+                          'INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)',
+                          [hash, Date.now()]
+                        );
+                        await client.query('COMMIT');
+                      } catch (err) {
+                        await client.query('ROLLBACK');
+                        throw err;
+                      }
+                    }
+                    console.log('[migrate] All PostgreSQL migrations applied successfully.');
+                  }
+                } finally {
+                  await client.query('SELECT pg_advisory_unlock(8842109)').catch(() => {});
+                  client.release();
+                  await pool.end();
+                }
+              })().catch((err) => {
+                console.error('[migrate] Migration failed:', err);
+                process.exit(1);
+              });
+          envFrom:
+            - configMapRef:
+                name: cyberdocgen-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: database-url
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

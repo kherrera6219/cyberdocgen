@@ -3,6 +3,11 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ErrorBoundary } from "../../client/src/components/ErrorBoundary";
 
+vi.mock("@/lib/queryClient", () => ({
+  apiRequest: vi.fn().mockResolvedValue(undefined),
+  queryClient: { resetQueries: vi.fn() },
+}));
+
 // Component that throws an error for testing
 const ThrowError = ({ shouldThrow }: { shouldThrow: boolean }) => {
   if (shouldThrow) {
@@ -11,12 +16,23 @@ const ThrowError = ({ shouldThrow }: { shouldThrow: boolean }) => {
   return <div>No error</div>;
 };
 
+const suppressExpectedRenderError = (event: ErrorEvent) => {
+  if (event.error instanceof Error && event.error.message === "Test error") {
+    event.preventDefault();
+  }
+};
+
 describe("ErrorBoundary", () => {
   const originalConsoleError = console.error;
 
   beforeEach(() => {
     // Suppress console.error during tests
     console.error = vi.fn();
+    window.addEventListener("error", suppressExpectedRenderError);
+  });
+
+  afterEach(() => {
+    window.removeEventListener("error", suppressExpectedRenderError);
   });
 
   afterAll(() => {
@@ -41,7 +57,9 @@ describe("ErrorBoundary", () => {
     );
 
     expect(screen.getByText("Something went wrong")).toBeInTheDocument();
-    expect(screen.getByText("An unexpected error occurred. Please try again or reload the page.")).toBeInTheDocument();
+    expect(
+      screen.getByText("An unexpected error occurred. Please try again or reload the page.")
+    ).toBeInTheDocument();
   });
 
   it("should display error message in development mode", () => {

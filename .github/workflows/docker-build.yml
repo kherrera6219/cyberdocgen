@@ -1,4 +1,4 @@
-name: Docker Build & Publish
+name: Docker Build, Scan & Publish
 
 on:
   push:
@@ -12,61 +12,141 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Minimal top-level permissions; write scopes are granted only to the publish job
 permissions:
   contents: read
-  packages: write   # required for GHCR push
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build:
-    name: Build Docker Image
+  # ---------------------------------------------------------------------------
+  # Stage 1: Verify lint/test gate, build local image, and run Trivy CVE scan
+  # ---------------------------------------------------------------------------
+  build-and-scan:
+    name: Build & Trivy CVE Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        with:
+          node-version: "22.14.0"
+          cache: "npm"
+
+      - name: Run pre-container quality checks (typecheck & lint)
+        run: |
+          npm ci --ignore-scripts
+          npx tsc --noEmit
+          npm run lint
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v3.7.1 # dependabot-managed
 
-      # Only authenticate and push on push events (not pull requests)
+      - name: Build container image locally for scanning
+        uses: docker/build-push-action@v6.10.0 # dependabot-managed
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: cyberdocgen:scan-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+            BUILD_REF=${{ github.ref_name }}
+
+      - name: Run Trivy container vulnerability scan (SARIF upload)
+        uses: aquasecurity/trivy-action@0.28.0 # dependabot-managed
+        with:
+          image-ref: cyberdocgen:scan-${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      - name: Upload Trivy SARIF report to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3.27.0 # dependabot-managed
+        with:
+          sarif_file: trivy-results.sarif
+
+      - name: Fail build on CRITICAL or HIGH container CVEs
+        uses: aquasecurity/trivy-action@0.28.0 # dependabot-managed
+        with:
+          image-ref: cyberdocgen:scan-${{ github.sha }}
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+  # ---------------------------------------------------------------------------
+  # Stage 2: Publish verified immutable tags to GHCR & sign with Cosign
+  # ---------------------------------------------------------------------------
+  publish-and-sign:
+    name: Push & Cosign Sign
+    needs: [build-and-scan]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.7.1 # dependabot-managed
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.3.0 # dependabot-managed
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (tags & labels)
+      # Always publish immutable sha-<short> and semver tags; never publish unverified :latest
+      - name: Extract Docker metadata (immutable tags & OCI labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.6.1 # dependabot-managed
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
+            type=sha,prefix=sha-,format=short
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        id: build-push
+        uses: docker/build-push-action@v6.10.0 # dependabot-managed
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # Build args for version tracking
           build-args: |
             BUILD_SHA=${{ github.sha }}
             BUILD_REF=${{ github.ref_name }}
 
-      - name: Image digest
-        if: github.event_name != 'pull_request'
-        run: echo "Pushed image digest ${{ steps.build-push.outputs.digest }}"
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.7.0 # dependabot-managed
+
+      - name: Sign container image digest with Cosign (keyless OIDC)
+        env:
+          IMAGE_DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${IMAGE_DIGEST}"
+
+      - name: Print pushed image digest
+        run: |
+          echo "Pushed and signed image digest: ${{ steps.build-push.outputs.digest }}"

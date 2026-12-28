@@ -3,6 +3,7 @@ import { isAuthenticated } from '../replitAuth';
 import { objectStorageService } from '../services/objectStorageService';
 import { auditService, AuditAction } from '../services/auditService';
 import { metricsCollector } from '../monitoring/metrics';
+import { getRuntimeConfig } from '../config/runtime';
 import {
   type MultiTenantRequest,
   getCompanyProfileWithOrgCheck,
@@ -13,28 +14,67 @@ import {
   secureHandler,
   requireAuth,
   AppError,
+  ValidationError,
 } from '../utils/errorHandling';
 
-function getContentType(extension: string | undefined): string {
-  const contentTypes: Record<string, string> = {
-    pdf: 'application/pdf',
-    doc: 'application/msword',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xls: 'application/vnd.ms-excel',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    png: 'image/png',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    gif: 'image/gif',
-    svg: 'image/svg+xml',
-    txt: 'text/plain',
-    json: 'application/json',
-    xml: 'application/xml',
-    csv: 'text/csv',
-    html: 'text/html',
-  };
+// Strict allowlist of safe document/evidence extensions (blocks .html, .htm, .svg, .exe, .js, .sh, etc. - SEC-H10)
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  'pdf',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'csv',
+  'txt',
+  'md',
+  'json',
+  'xml',
+  'yaml',
+  'yml',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'zip',
+  'tar',
+  'gz',
+]);
 
-  return contentTypes[extension || ''] || 'application/octet-stream';
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/csv',
+  'text/plain',
+  'text/markdown',
+  'application/json',
+  'application/xml',
+  'text/xml',
+  'application/x-yaml',
+  'text/yaml',
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'application/zip',
+  'application/gzip',
+  'application/x-tar',
+  'application/octet-stream',
+]);
+
+const MAX_FILE_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB cap
+
+function sanitizeDownloadFilename(rawName: string): string {
+  const base = rawName.split('/').pop()?.split('\\').pop() || 'download';
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  return cleaned.slice(0, 180) || 'download';
+}
+
+function getActiveStorageProviderName(): string {
+  return getRuntimeConfig().storage.type;
 }
 
 class StorageError extends AppError {
@@ -67,7 +107,7 @@ function normalizeStoragePath(value: string, fieldName: string, allowNested: boo
     throw new AppError(`${fieldName} must not contain path separators`, 400, STORAGE_PATH_ERROR_CODE);
   }
 
-  if (normalized === '.' || normalized.includes('..')) {
+  if (normalized === '.' || normalized.includes('..') || normalized.includes('\0')) {
     throw new AppError(`${fieldName} contains invalid path segments`, 400, STORAGE_PATH_ERROR_CODE);
   }
 
@@ -123,7 +163,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         storageAction: 'storage_upload',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: result.path,
       },
     });
@@ -160,7 +200,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         storageAction: 'storage_download',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
       },
     });
 
@@ -197,7 +237,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         storageAction: 'storage_upload',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: result.path,
       },
     });
@@ -234,7 +274,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         storageAction: 'storage_download',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
       },
     });
 
@@ -243,12 +283,13 @@ export function registerStorageRoutes(router: Router) {
   }));
 
   /**
-   * Upload file from bytes
+   * Upload file from bytes (enforces extension + MIME allowlist — SEC-H10)
    */
   router.post('/files', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
     const rawFilename = String(req.body.filename || '');
     const rawFolder = String(req.body.folder || 'files');
     const fileData = req.body.data;
+    const declaredMime = typeof req.body.contentType === 'string' ? req.body.contentType.trim().toLowerCase() : undefined;
     const userId = requireAuth(req);
     const organizationId = getOrganizationIdOrThrow(req);
 
@@ -257,11 +298,30 @@ export function registerStorageRoutes(router: Router) {
     }
 
     const filename = normalizeStoragePath(rawFilename, 'filename', false);
+    const fileExt = filename.includes('.') ? filename.split('.').pop()?.toLowerCase() : undefined;
+
+    if (!fileExt || !ALLOWED_UPLOAD_EXTENSIONS.has(fileExt)) {
+      throw new ValidationError(
+        `File extension '.${fileExt || 'none'}' is not permitted for upload`,
+        { code: 'DISALLOWED_FILE_TYPE' }
+      );
+    }
+
+    if (declaredMime && !ALLOWED_MIME_TYPES.has(declaredMime)) {
+      throw new ValidationError(`MIME type '${declaredMime}' is not permitted for upload`, {
+        code: 'DISALLOWED_MIME_TYPE',
+      });
+    }
+
     const folder = normalizeStoragePath(rawFolder, 'folder', true);
     const scopedFolder = buildOrgScopedPath(organizationId, folder);
     const relativePath = `${folder}/${filename}`;
 
     const buffer = Buffer.from(fileData, 'base64');
+    if (buffer.length > MAX_FILE_UPLOAD_BYTES) {
+      throw new AppError('Uploaded file exceeds maximum allowed size', 413, 'PAYLOAD_TOO_LARGE');
+    }
+
     const result = await objectStorageService.uploadFileFromBytes(filename, buffer, scopedFolder);
 
     if (!result.success) {
@@ -277,10 +337,10 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         storageAction: 'file_upload',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: relativePath,
         folder,
-        fileType: filename.split('.').pop(),
+        fileType: fileExt,
       },
     });
 
@@ -290,6 +350,8 @@ export function registerStorageRoutes(router: Router) {
 
   /**
    * Download file as bytes
+   * SEC-H09 / SEC-H10: Force application/octet-stream, attachment disposition, nosniff, and sanitized filename
+   * to prevent stored XSS / active script execution from uploaded files.
    */
   router.get('/files/:path(*)', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
     const relativePath = normalizeStoragePath(req.params.path, 'path', true);
@@ -312,18 +374,17 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'file_download',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: relativePath,
       },
     });
 
     metricsCollector.incrementCounter('storage_download', 'file');
 
-    const fileExt = relativePath.split('.').pop()?.toLowerCase();
-    const contentType = getContentType(fileExt);
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${relativePath.split('/').pop()}"`);
+    const safeFilename = sanitizeDownloadFilename(relativePath);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(result.data);
   }));
 
@@ -348,7 +409,7 @@ export function registerStorageRoutes(router: Router) {
 
     const files = (result.files || [])
       .map((objectPath) => stripOrgPrefix(organizationId, objectPath))
-      .filter((path): path is string => Boolean(path));
+      .filter((p): p is string => Boolean(p));
 
     await auditService.logAudit({
       entityType: 'document',
@@ -359,7 +420,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'storage_list',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         folder: relativeFolder || 'all',
         resultCount: files.length,
       },
@@ -393,7 +454,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'storage_delete',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: relativePath,
       },
     });
@@ -424,7 +485,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'storage_stats',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         totalFiles: result.data?.totalFiles || 0,
       },
     });
@@ -457,7 +518,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'backup_upload',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: result.path,
         dataSize: JSON.stringify(backupData).length,
       },
@@ -490,7 +551,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'backup_download',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
       },
     });
 
@@ -522,7 +583,7 @@ export function registerStorageRoutes(router: Router) {
       ipAddress: req.ip || '',
       metadata: {
         action: 'audit_log_upload',
-        storageProvider: 'replit',
+        storageProvider: getActiveStorageProviderName(),
         path: result.path,
         logCount: Array.isArray(auditLogs) ? auditLogs.length : 0,
       },

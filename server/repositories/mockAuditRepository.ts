@@ -1,71 +1,77 @@
 import { db } from "../db";
 import { mockAudits, type MockAudit, type InsertMockAudit } from "@shared/schema";
 import { eq, and, desc } from "drizzle-orm";
-import { logger } from "../utils/logger";
+import { normalizePagination, type PaginationParams } from "./utils";
 
 export interface IMockAuditRepository {
-  getMockAudit(id: string): Promise<MockAudit | undefined>;
-  getMockAudits(organizationId: string): Promise<MockAudit[]>;
+  getMockAudit(id: string, organizationId?: string): Promise<MockAudit | undefined>;
+  getMockAudits(organizationId: string, pagination?: PaginationParams): Promise<MockAudit[]>;
   createMockAudit(audit: InsertMockAudit): Promise<MockAudit>;
-  updateMockAudit(id: string, audit: Partial<InsertMockAudit>): Promise<MockAudit | undefined>;
-  deleteMockAudit(id: string): Promise<boolean>;
+  updateMockAudit(
+    id: string,
+    audit: Partial<InsertMockAudit>,
+    organizationId?: string
+  ): Promise<MockAudit | undefined>;
+  deleteMockAudit(id: string, organizationId?: string): Promise<boolean>;
 }
 
 export function createMockAuditRepository(dbClient: typeof db): IMockAuditRepository {
   return {
-    async getMockAudit(id: string): Promise<MockAudit | undefined> {
-      try {
-        const [result] = await dbClient.select().from(mockAudits).where(eq(mockAudits.id, id));
-        return result;
-      } catch (error) {
-        logger.error("Failed to get mock audit:", error);
-        return undefined;
-      }
+    async getMockAudit(id: string, organizationId?: string): Promise<MockAudit | undefined> {
+      const whereClause = organizationId
+        ? and(eq(mockAudits.id, id), eq(mockAudits.organizationId, organizationId))
+        : eq(mockAudits.id, id);
+
+      const [result] = await dbClient.select().from(mockAudits).where(whereClause).limit(1);
+      return result;
     },
 
-    async getMockAudits(organizationId: string): Promise<MockAudit[]> {
-      try {
-        return await dbClient.select()
-          .from(mockAudits)
-          .where(eq(mockAudits.organizationId, organizationId))
-          .orderBy(desc(mockAudits.createdAt));
-      } catch (error) {
-        logger.error("Failed to get mock audits:", error);
-        return [];
-      }
+    async getMockAudits(
+      organizationId: string,
+      pagination?: PaginationParams
+    ): Promise<MockAudit[]> {
+      const { limit, offset } = normalizePagination(pagination, { limit: 25, maxLimit: 100 });
+      return await dbClient
+        .select()
+        .from(mockAudits)
+        .where(eq(mockAudits.organizationId, organizationId))
+        .orderBy(desc(mockAudits.createdAt))
+        .limit(limit)
+        .offset(offset);
     },
 
     async createMockAudit(audit: InsertMockAudit): Promise<MockAudit> {
-      try {
-        const [result] = await dbClient.insert(mockAudits).values(audit).returning();
-        return result;
-      } catch (error) {
-        logger.error("Failed to create mock audit:", error);
-        throw error;
-      }
+      const [result] = await dbClient.insert(mockAudits).values(audit).returning();
+      return result;
     },
 
-    async updateMockAudit(id: string, audit: Partial<InsertMockAudit>): Promise<MockAudit | undefined> {
-      try {
-        const [result] = await dbClient.update(mockAudits)
-          .set({ ...audit, updatedAt: new Date() })
-          .where(eq(mockAudits.id, id))
-          .returning();
-        return result;
-      } catch (error) {
-        logger.error("Failed to update mock audit:", error);
-        return undefined;
-      }
+    async updateMockAudit(
+      id: string,
+      audit: Partial<InsertMockAudit>,
+      organizationId?: string
+    ): Promise<MockAudit | undefined> {
+      const whereClause = organizationId
+        ? and(eq(mockAudits.id, id), eq(mockAudits.organizationId, organizationId))
+        : eq(mockAudits.id, id);
+
+      const [result] = await dbClient
+        .update(mockAudits)
+        .set({ ...audit, updatedAt: new Date() })
+        .where(whereClause)
+        .returning();
+      return result;
     },
 
-    async deleteMockAudit(id: string): Promise<boolean> {
-      try {
-        await dbClient.delete(mockAudits).where(eq(mockAudits.id, id));
-        return true;
-      } catch (error) {
-        logger.error("Failed to delete mock audit:", error);
-        return false;
-      }
-    }
+    async deleteMockAudit(id: string, organizationId?: string): Promise<boolean> {
+      const whereClause = organizationId
+        ? and(eq(mockAudits.id, id), eq(mockAudits.organizationId, organizationId))
+        : eq(mockAudits.id, id);
+
+      const deleted = await dbClient
+        .delete(mockAudits)
+        .where(whereClause)
+        .returning({ id: mockAudits.id });
+      return Array.isArray(deleted) ? deleted.length > 0 : ((deleted as any)?.rowCount ?? 0) > 0;
+    },
   };
 }

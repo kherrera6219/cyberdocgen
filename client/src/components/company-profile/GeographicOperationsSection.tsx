@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { AccordionItem, AccordionTrigger, AccordionContent } from "@/components/ui/accordion";
 import { Building, Shield, Building2, UserCheck, Briefcase, MapPin, Plus, Trash2, ShieldAlert, Truck } from "lucide-react";
 import { HelpTooltip } from "@/components/help/ContextualHelp";
-import { InsertCompanyProfile } from "@shared/schema";
+import type { InsertCompanyProfile } from "@shared/types/schema";
 
 export function GeographicOperationsSection({ form }: { form: UseFormReturn<InsertCompanyProfile> }) {
   const officeLocations = useWatch({ control: form.control, name: "geographicOperations.officeLocations" }) || [];
@@ -233,7 +233,7 @@ export function GeographicOperationsSection({ form }: { form: UseFormReturn<Inse
                             onClick={() => {
                               const current = form.getValues("geographicOperations.dataCenterLocations") || [];
                               form.setValue("geographicOperations.dataCenterLocations", 
-                                current.filter((_: string, i: number) => i !== index)
+                                current.filter((_, i) => i !== index)
                               );
                             }}
                           >

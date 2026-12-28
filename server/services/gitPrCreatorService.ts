@@ -30,6 +30,7 @@ import { auditService } from './auditService';
 import { aiOrchestrator } from './aiOrchestrator';
 import { agentToolLoggerService } from './agentToolLoggerService';
 import { systemConfigService } from './systemConfigService';
+import { encryptionService, DataClassification, type EncryptedData } from './encryption';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -80,6 +81,77 @@ export interface GeneratePrOptions {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+const GITHUB_FETCH_TIMEOUT_MS = 15_000;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504]);
+const MAX_RETRY_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRetryDelayMs(attempt: number): number {
+  const baseMs = process.env.NODE_ENV === 'test' ? 10 : 250;
+  const exponential = Math.min(5_000, baseMs * Math.pow(2, attempt));
+  const jitter = 0.5 + Math.random() * 0.5;
+  return Math.round(exponential * jitter);
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  maxRetries: number = MAX_RETRY_ATTEMPTS
+): Promise<Response> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+      });
+
+      if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt === maxRetries) {
+        return response;
+      }
+
+      const delayMs = getRetryDelayMs(attempt);
+      logger.warn?.('GitHub API returned transient status; retrying with backoff', {
+        url,
+        status: response.status,
+        attempt: attempt + 1,
+        delayMs,
+      });
+      await sleep(delayMs);
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxRetries) {
+        throw error;
+      }
+
+      const delayMs = getRetryDelayMs(attempt);
+      logger.warn?.('GitHub API request failed with network/timeout error; retrying', {
+        url,
+        attempt: attempt + 1,
+        delayMs,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('GitHub API request failed after retries');
+}
+
+function isEncryptedData(value: unknown): value is EncryptedData {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as EncryptedData).encryptedValue === 'string' &&
+    typeof (value as EncryptedData).iv === 'string' &&
+    typeof (value as EncryptedData).authTag === 'string'
+  );
+}
+
 /** Sanitises a finding summary into a valid git branch segment */
 function toBranchSlug(text: string): string {
   return text
@@ -104,6 +176,55 @@ function redactSecrets(content: string): string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class GitPrCreatorService {
+  /**
+   * Persist the GitHub access token encrypted at rest (DataClassification.RESTRICTED).
+   */
+  async saveGithubAccessToken(token: string): Promise<void> {
+    const encrypted = await encryptionService.encryptSensitiveField(
+      token,
+      DataClassification.RESTRICTED
+    );
+    await systemConfigService.set('github_access_token', { encrypted });
+  }
+
+  /**
+   * Read and decrypt the GitHub access token from SystemConfigService.
+   * Backward-compatible with legacy plaintext token records.
+   */
+  async getGithubAccessToken(): Promise<string | null> {
+    const raw: unknown = await systemConfigService.get('github_access_token');
+    if (!raw) {
+      return null;
+    }
+
+    if (typeof raw === 'object' && raw !== null) {
+      const record = raw as Record<string, unknown>;
+      if (isEncryptedData(record.encrypted)) {
+        return encryptionService.decryptSensitiveField(
+          record.encrypted,
+          DataClassification.RESTRICTED
+        );
+      }
+      if (isEncryptedData(record)) {
+        return encryptionService.decryptSensitiveField(
+          record,
+          DataClassification.RESTRICTED
+        );
+      }
+      if (typeof record.token === 'string' && record.token.length > 0) {
+        logger.warn?.('Loaded legacy plaintext GitHub token from system config; re-save to encrypt at rest.');
+        return record.token;
+      }
+    }
+
+    if (typeof raw === 'string' && raw.length > 0) {
+      logger.warn?.('Loaded legacy plaintext GitHub token from system config; re-save to encrypt at rest.');
+      return raw;
+    }
+
+    return null;
+  }
+
   /**
    * Generate a pull request draft from a repository finding.
    *
@@ -200,7 +321,7 @@ export class GitPrCreatorService {
 
       // 10. Optionally push to remote
       if (options.pushRemote) {
-        await this.pushToRemote(draft, organizationId);
+        await this.pushToRemote(draft, organizationId, options.baseBranch ?? 'main');
       }
 
       logger.info('Git PR draft generated', {
@@ -370,14 +491,85 @@ ${parsed.breakingChanges ? '- [ ] Breaking change documentation updated' : ''}
   }
 
   /**
+   * Compensating cleanup to delete an orphaned remote branch if PR creation fails.
+   */
+  private async deleteRemoteBranch(
+    owner: string,
+    repo: string,
+    branchName: string,
+    githubToken: string,
+    draftId: string
+  ): Promise<void> {
+    const encodedBranchPath = branchName
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+
+    try {
+      const deleteRes = await fetchWithRetry(
+        `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${encodedBranchPath}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `token ${githubToken}`,
+            'User-Agent': 'CyberDocGen/1.0',
+          },
+        }
+      );
+
+      if (deleteRes.ok || deleteRes.status === 404) {
+        logger.info('Cleaned up orphaned remote branch after PR creation failure', {
+          owner,
+          repo,
+          branchName,
+          draftId,
+        });
+      } else {
+        logger.warn('Failed to delete orphaned remote branch', {
+          owner,
+          repo,
+          branchName,
+          status: deleteRes.status,
+          draftId,
+        });
+      }
+    } catch (cleanupError) {
+      logger.warn('Error while deleting orphaned remote branch', {
+        owner,
+        repo,
+        branchName,
+        draftId,
+        error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      });
+    }
+  }
+
+  /**
    * Push the draft branch to a remote VCS provider.
-   * Reads GitHub/GitLab credentials from SystemConfigService.
+   * Reads encrypted GitHub credentials from SystemConfigService.
    * This is intentionally a separate step — the user must opt in.
    */
-  private async pushToRemote(draft: GitPrDraft, organizationId: string): Promise<void> {
+  private async pushToRemote(
+    draft: GitPrDraft,
+    organizationId: string,
+    baseBranch: string = 'main'
+  ): Promise<void> {
+    let branchCreated = false;
+    let owner = '';
+    let repo = '';
+    let githubToken: string | null = null;
+
     try {
-      const githubToken = await systemConfigService.get('github_access_token');
-      const repoUrl = await systemConfigService.get('github_repo_url');
+      githubToken = await this.getGithubAccessToken();
+      const repoUrlConfig = await systemConfigService.get('github_repo_url');
+      const repoUrl =
+        typeof repoUrlConfig === 'string'
+          ? repoUrlConfig
+          : typeof repoUrlConfig?.url === 'string'
+          ? repoUrlConfig.url
+          : repoUrlConfig
+          ? String(repoUrlConfig)
+          : '';
 
       if (!githubToken || !repoUrl) {
         logger.warn('Remote push skipped — GitHub credentials not configured', {
@@ -388,43 +580,49 @@ ${parsed.breakingChanges ? '- [ ] Breaking change documentation updated' : ''}
       }
 
       // Extract owner/repo from URL
-      const match = String(repoUrl).match(/github\.com[/:]([^/]+)\/([^/.]+)/);
+      const match = repoUrl.match(/github\.com[/:]([^/]+)\/([^/.]+)/);
       if (!match) {
         logger.warn('Remote push skipped — could not parse GitHub repo URL', { repoUrl });
         return;
       }
 
-      const [, owner, repo] = match;
+      [, owner, repo] = match;
 
-      // Get default branch SHA
-      const headRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/main`,
-        { headers: { Authorization: `token ${String(githubToken)}`, 'User-Agent': 'CyberDocGen/1.0' } }
+      // Get base branch SHA
+      const headRes = await fetchWithRetry(
+        `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(baseBranch)}`,
+        {
+          headers: {
+            Authorization: `token ${githubToken}`,
+            'User-Agent': 'CyberDocGen/1.0',
+          },
+        }
       );
 
       if (!headRes.ok) {
-        logger.warn('Remote push skipped — could not get main branch SHA', {
+        logger.warn('Remote push skipped — could not get base branch SHA', {
           status: headRes.status,
+          baseBranch,
         });
         return;
       }
 
       const headData = await headRes.json() as { object: { sha: string } };
-      const mainSha: string = headData.object.sha;
+      const baseSha: string = headData.object.sha;
 
       // Create branch
-      const branchRes = await fetch(
+      const branchRes = await fetchWithRetry(
         `https://api.github.com/repos/${owner}/${repo}/git/refs`,
         {
           method: 'POST',
           headers: {
-            Authorization: `token ${String(githubToken)}`,
+            Authorization: `token ${githubToken}`,
             'Content-Type': 'application/json',
             'User-Agent': 'CyberDocGen/1.0',
           },
           body: JSON.stringify({
             ref: `refs/heads/${draft.branchName}`,
-            sha: mainSha,
+            sha: baseSha,
           }),
         }
       );
@@ -434,13 +632,15 @@ ${parsed.breakingChanges ? '- [ ] Breaking change documentation updated' : ''}
         return;
       }
 
+      branchCreated = true;
+
       // Create PR
-      const prRes = await fetch(
+      const prRes = await fetchWithRetry(
         `https://api.github.com/repos/${owner}/${repo}/pulls`,
         {
           method: 'POST',
           headers: {
-            Authorization: `token ${String(githubToken)}`,
+            Authorization: `token ${githubToken}`,
             'Content-Type': 'application/json',
             'User-Agent': 'CyberDocGen/1.0',
           },
@@ -448,22 +648,26 @@ ${parsed.breakingChanges ? '- [ ] Breaking change documentation updated' : ''}
             title: draft.title,
             body: draft.body,
             head: draft.branchName,
-            base: 'main',
+            base: baseBranch,
             draft: true,
           }),
         }
       );
 
-      if (prRes.ok) {
-        const prData = await prRes.json() as { html_url: string };
-        draft.remoteUrl = prData.html_url;
-        draft.status = 'pushed';
-        logger.info('PR pushed to GitHub', { url: draft.remoteUrl, draftId: draft.draftId });
-      } else {
-        logger.warn('PR creation on GitHub failed', { status: prRes.status, draftId: draft.draftId });
+      if (!prRes.ok) {
+        throw new Error(`PR creation on GitHub failed with status ${prRes.status}`);
       }
 
+      const prData = await prRes.json() as { html_url: string };
+      draft.remoteUrl = prData.html_url;
+      draft.status = 'pushed';
+      logger.info('PR pushed to GitHub', { url: draft.remoteUrl, draftId: draft.draftId });
+
     } catch (error) {
+      if (branchCreated && owner && repo && githubToken) {
+        await this.deleteRemoteBranch(owner, repo, draft.branchName, githubToken, draft.draftId);
+      }
+
       // Non-fatal — draft is still stored locally
       logger.warn('Remote push failed (non-fatal)', {
         error: error instanceof Error ? error.message : String(error),

@@ -1,12 +1,12 @@
 import { Router, Response } from 'express';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
-import { secureHandler } from '../utils/errorHandling';
+import { secureHandler, AppError } from '../utils/errorHandling';
 import { requireOrganization, type MultiTenantRequest } from '../middleware/multiTenant';
 import { cloudIntegrationService } from '../services/cloudIntegrationService';
 import { microsoftGraphService } from '../services/microsoftGraphService';
 import { adobeIntegrationService } from '../services/adobeIntegrationService';
 import { encryptionService, DataClassification } from '../services/encryption';
-import { getRuntimeConfig } from '../config/runtime';
+import { getRuntimeConfig, isLocalMode } from '../config/runtime';
 import crypto from 'crypto';
 
 const router = Router();
@@ -26,11 +26,20 @@ interface CloudOAuthSession {
 }
 
 /**
- * Get trusted redirect URI for a provider
+ * Get trusted redirect URI for a provider (SEC-H13: forbid Host header fallback in prod cloud mode)
  */
 function getRedirectUri(req: MultiTenantRequest, provider: 'google' | 'microsoft'): string {
   const configuredBaseUrl = getRuntimeConfig().server.baseUrl?.trim();
-  const baseUrl = configuredBaseUrl || `${req.protocol}://${req.get('host')}`;
+  if (configuredBaseUrl) {
+    const normalized = configuredBaseUrl.replace(/\/+$/, '');
+    return `${normalized}/api/cloud/auth/${provider}/callback`;
+  }
+
+  if (process.env.NODE_ENV === 'production' && !isLocalMode()) {
+    throw new AppError('Server BASE_URL is not configured for OAuth callbacks', 500, 'CONFIG_ERROR');
+  }
+
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
   const normalized = baseUrl.replace(/\/+$/, '');
   return `${normalized}/api/cloud/auth/${provider}/callback`;
 }
@@ -184,8 +193,8 @@ router.get('/integrations', isAuthenticated, requireOrganization, secureHandler(
   res.json({
     success: true,
     data: {
-      integrations
-    }
+      integrations,
+    },
   });
 }));
 
@@ -206,7 +215,7 @@ router.post('/sync/:integrationId', isAuthenticated, requireOrganization, secure
   const result = await cloudIntegrationService.syncFiles(integrationId, userId, req.organizationId);
   res.json({
     success: true,
-    data: result
+    data: result,
   });
 }));
 
@@ -218,8 +227,8 @@ router.get('/files', isAuthenticated, requireOrganization, secureHandler(async (
   res.json({
     success: true,
     data: {
-      files
-    }
+      files,
+    },
   });
 }));
 
@@ -232,7 +241,7 @@ router.post('/pdf/secure/:fileId', isAuthenticated, requireOrganization, secureH
   const result = await cloudIntegrationService.applyPDFSecurity(fileId, req.body, userId, req.organizationId!);
   res.json({
     success: true,
-    data: { result }
+    data: { result },
   });
 }));
 
@@ -245,7 +254,7 @@ router.delete('/integrations/:integrationId', isAuthenticated, requireOrganizati
   const success = await cloudIntegrationService.deleteIntegration(integrationId, userId);
   res.json({
     success,
-    message: success ? 'Integration deleted' : 'Integration not found'
+    message: success ? 'Integration deleted' : 'Integration not found',
   });
 }));
 
@@ -255,17 +264,18 @@ router.delete('/integrations/:integrationId', isAuthenticated, requireOrganizati
 router.get('/microsoft/sharepoint/sites', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
   const { q = 'compliance' } = req.query;
   const userId = getRequiredUserId(req);
-  
-  // Get integration to get access token
+
   const integrations = await cloudIntegrationService.getUserIntegrations(userId);
-  const microsoftIntegration = integrations.find(i => i.provider === 'onedrive');
-  
+  const microsoftIntegration = integrations.find(
+    (i) => i.provider === 'onedrive' && i.organizationId === req.organizationId
+  );
+
   if (!microsoftIntegration) {
     res.status(400).json({ success: false, message: 'Microsoft integration not found' });
     return;
   }
 
-  const encryptedData = typeof microsoftIntegration.accessTokenEncrypted === 'string' 
+  const encryptedData = typeof microsoftIntegration.accessTokenEncrypted === 'string'
     ? JSON.parse(microsoftIntegration.accessTokenEncrypted)
     : microsoftIntegration.accessTokenEncrypted;
   const accessToken = await encryptionService.decryptSensitiveField(encryptedData, DataClassification.RESTRICTED);
@@ -279,23 +289,23 @@ router.get('/microsoft/sharepoint/sites', isAuthenticated, requireOrganization, 
  */
 router.get('/microsoft/teams/channels', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
   const userId = getRequiredUserId(req);
-  
+
   const integrations = await cloudIntegrationService.getUserIntegrations(userId);
-  const microsoftIntegration = integrations.find(i => i.provider === 'onedrive');
-  
+  const microsoftIntegration = integrations.find(
+    (i) => i.provider === 'onedrive' && i.organizationId === req.organizationId
+  );
+
   if (!microsoftIntegration) {
     res.status(400).json({ success: false, message: 'Microsoft integration not found' });
     return;
   }
 
-  const encryptedData = typeof microsoftIntegration.accessTokenEncrypted === 'string' 
+  const encryptedData = typeof microsoftIntegration.accessTokenEncrypted === 'string'
     ? JSON.parse(microsoftIntegration.accessTokenEncrypted)
     : microsoftIntegration.accessTokenEncrypted;
   const accessToken = await encryptionService.decryptSensitiveField(encryptedData, DataClassification.RESTRICTED);
 
   const teams = await microsoftGraphService.getJoinedTeams(accessToken);
-  // For simplicity, we'll return teams and expect another call for channels, 
-  // or we could map them here.
   res.json({ success: true, data: { teams } });
 }));
 
@@ -304,7 +314,7 @@ router.get('/microsoft/teams/channels', isAuthenticated, requireOrganization, se
  */
 router.post('/adobe/sign', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
   const { documentId, recipientEmail, recipientName, message } = req.body;
-  
+
   if (!documentId || !recipientEmail) {
     res.status(400).json({ success: false, message: 'Missing required fields' });
     return;
@@ -314,15 +324,15 @@ router.post('/adobe/sign', isAuthenticated, requireOrganization, secureHandler(a
     documentId,
     recipientEmail,
     recipientName,
-    message
+    message,
   });
 
-  res.json({ 
-    success: true, 
-    data: { 
+  res.json({
+    success: true,
+    data: {
       agreementId,
-      message: 'Signature request sent via Adobe Sign' 
-    } 
+      message: 'Signature request sent via Adobe Sign',
+    },
   });
 }));
 

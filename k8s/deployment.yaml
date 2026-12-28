@@ -5,8 +5,12 @@ metadata:
   namespace: cyberdocgen
   labels:
     app: cyberdocgen
+    app.kubernetes.io/name: cyberdocgen
+    app.kubernetes.io/version: "2.4.0"
 spec:
   replicas: 3
+  revisionHistoryLimit: 10
+  progressDeadlineSeconds: 300
   selector:
     matchLabels:
       app: cyberdocgen
@@ -19,56 +23,144 @@ spec:
     metadata:
       labels:
         app: cyberdocgen
+        app.kubernetes.io/name: cyberdocgen
+        app.kubernetes.io/version: "2.4.0"
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: cyberdocgen
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: cyberdocgen
       containers:
-      - name: cyberdocgen
-        image: ghcr.io/kherrera6219/cyberdocgen:latest
-        imagePullPolicy: Always
-        ports:
-        - containerPort: 5000
-          name: http
-        env:
-        - name: NODE_ENV
-          value: "production"
-        - name: PORT
-          value: "5000"
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: cyberdocgen-secrets
-              key: database-url
-        - name: SESSION_SECRET
-          valueFrom:
-            secretKeyRef:
-              name: cyberdocgen-secrets
-              key: session-secret
-        livenessProbe:
-          httpGet:
-            path: /live
-            port: http
-          initialDelaySeconds: 30
-          periodSeconds: 10
-          timeoutSeconds: 5
-          failureThreshold: 3
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: http
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          successThreshold: 1
-          failureThreshold: 3
-        resources:
-          requests:
-            cpu: "250m"
-            memory: "512Mi"
-          limits:
-            cpu: "1000m"
-            memory: "1024Mi"
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1000
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
+        - name: cyberdocgen
+          # Always deploy immutable version or digest tags (never :latest):
+          # e.g. ghcr.io/kherrera6219/cyberdocgen:2.4.0@sha256:<verified-digest>
+          image: ghcr.io/kherrera6219/cyberdocgen:2.4.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5000
+              name: http
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: cyberdocgen-config
+          env:
+            - name: PORT
+              value: "5000"
+            - name: LOCAL_SERVER
+              value: "true"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: database-url
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: session-secret
+            - name: ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: encryption-key
+            - name: DATA_INTEGRITY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: data-integrity-secret
+            - name: AUDIT_LOG_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: audit-log-secret
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: openai-api-key
+                  optional: true
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: anthropic-api-key
+                  optional: true
+            - name: GOOGLE_GENERATIVE_AI_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: google-generative-ai-key
+                  optional: true
+            - name: METRICS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: metrics-api-key
+                  optional: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          startupProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 5
+            successThreshold: 1
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1024Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

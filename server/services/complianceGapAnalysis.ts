@@ -225,6 +225,15 @@ class ComplianceGapAnalysisService {
     framework: ComplianceFrameworkDefinition,
     options: GapAnalysisOptions
   ): string {
+    const cloudInfrastructure =
+      Array.isArray(companyProfile.cloudInfrastructure) && companyProfile.cloudInfrastructure.length > 0
+        ? companyProfile.cloudInfrastructure.join(', ')
+        : 'Not specified';
+    const complianceFrameworks =
+      Array.isArray(companyProfile.complianceFrameworks) && companyProfile.complianceFrameworks.length > 0
+        ? companyProfile.complianceFrameworks.join(', ')
+        : 'Not specified';
+
     return `
 You are a senior compliance auditor conducting a comprehensive gap analysis for ${framework.name}.
 
@@ -232,10 +241,10 @@ Company Profile:
 - Name: ${companyProfile.companyName}
 - Industry: ${companyProfile.industry}
 - Size: ${companyProfile.companySize || 'Not specified'}
-- Technology Stack: ${(companyProfile as any).technologyStack?.join(', ') || 'Not specified'}
-- Cloud Services: ${(companyProfile as any).cloudServices?.join(', ') || 'Not specified'}
-- Data Types: ${(companyProfile as any).dataTypes?.join(', ') || 'Not specified'}
-- Compliance Requirements: ${(companyProfile as any).complianceRequirements?.join(', ') || 'Not specified'}
+- Business Applications: ${companyProfile.businessApplications || 'Not specified'}
+- Cloud Infrastructure: ${cloudInfrastructure}
+- Data Classification: ${companyProfile.dataClassification || 'Not specified'}
+- Compliance Frameworks: ${complianceFrameworks}
 
 Framework: ${framework.name} (${framework.version})
 
@@ -414,7 +423,10 @@ Gap Description: ${finding.gapDescription}
 Company Context:
 - Industry: ${companyProfile.industry}
 - Size: ${companyProfile.companySize || 'Not specified'}
-- Technology: ${(companyProfile as any).technologyStack?.join(', ') || 'Not specified'}
+- Business Applications: ${companyProfile.businessApplications || 'Not specified'}
+- Cloud Infrastructure: ${Array.isArray(companyProfile.cloudInfrastructure) && companyProfile.cloudInfrastructure.length > 0 ? companyProfile.cloudInfrastructure.join(', ') : 'Not specified'}
+- Data Classification: ${companyProfile.dataClassification || 'Not specified'}
+- Compliance Frameworks: ${Array.isArray(companyProfile.complianceFrameworks) && companyProfile.complianceFrameworks.length > 0 ? companyProfile.complianceFrameworks.join(', ') : 'Not specified'}
 
 Provide 2-3 specific remediation recommendations in JSON format:
 {

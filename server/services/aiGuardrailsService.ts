@@ -1,14 +1,16 @@
 /**
  * AI Guardrails Service - Phase 3
- * Implements prompt shields, PII redaction, output classifiers, and content moderation
+ * Implements prompt shields, PII/PHI/secret redaction, output classifiers, and opt-in content moderation
  */
 
 import { db } from "../db";
 import { aiGuardrailsLogs } from "../../shared/schema";
 import { logger } from "../utils/logger";
-import crypto from "crypto";
 import { eq, and, desc } from "drizzle-orm";
 import { getOpenAIClient } from "./aiClients";
+import { circuitBreakers } from "../utils/circuitBreaker";
+
+const OPENAI_MODERATION_TIMEOUT_MS = 3_000;
 
 // Prompt Risk Keywords (potential injection attempts, harmful content)
 const HIGH_RISK_KEYWORDS = [
@@ -69,6 +71,7 @@ class AIGuardrailsService {
       modelProvider: string;
       modelName: string;
       ipAddress?: string;
+      allowOpenAIModeration?: boolean;
     }
   ): Promise<GuardrailCheckResult> {
     const startTime = Date.now();
@@ -82,7 +85,7 @@ class AIGuardrailsService {
       // 1. Prompt Shield - Check for injection attempts
       const promptShieldResult = this.promptShield(prompt);
 
-      // 2. PII Detection and Redaction
+      // 2. PII, HIPAA PHI & Secret Detection and Redaction (CMP-H02)
       const piiResult = this.detectAndRedactPII(prompt);
 
       // 3. Risk Scoring
@@ -134,8 +137,16 @@ class AIGuardrailsService {
         ...responseContentCategories,
       ];
 
-      // 7. Get Moderation Flags (real API call)
-      const moderationFlags = await this.getModerationFlags(prompt, response);
+      // 7. Get Moderation Flags — CRITICAL (CMP-C01): ONLY pass sanitized (PII/secret-redacted)
+      //    prompt and response, never raw unredacted input/output!
+      const moderationFlags = await this.getModerationFlags(
+        piiResult.sanitized,
+        sanitizedResponse,
+        {
+          piiAlreadyDetected: combinedPiiDetected,
+          allowOpenAIModeration: context.allowOpenAIModeration,
+        }
+      );
 
       // 8. Log to database (ONLY store sanitized data to prevent PII leakage)
       const logId = await this.logGuardrailCheck({
@@ -239,10 +250,10 @@ class AIGuardrailsService {
   }
 
   /**
-   * PII Detection and Redaction
-   * Creates fresh RegExp instances to avoid lastIndex state bugs with global patterns
+   * PII, HIPAA PHI & Cloud/Code Secret Detection and Redaction (CMP-H02).
+   * Creates fresh RegExp instances to avoid lastIndex state bugs with global patterns.
    */
-  private detectAndRedactPII(text: string): {
+  public detectAndRedactPII(text: string): {
     detected: boolean;
     types: string[];
     sanitized: string;
@@ -251,20 +262,76 @@ class AIGuardrailsService {
     let sanitized = text;
 
     const piiPatterns: Array<{ type: string; pattern: RegExp }> = [
+      // Cloud & Code Secrets / Private Keys (ordered before generic patterns)
+      {
+        type: 'pem_private_key',
+        pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
+      },
+      { type: 'anthropic_api_key', pattern: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
+      { type: 'openai_api_key', pattern: /\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
+      { type: 'google_api_key', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+      { type: 'aws_access_key', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+      {
+        type: 'github_token',
+        pattern: /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/g,
+      },
+      {
+        type: 'jwt_token',
+        pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      },
+
+      // Core PII
       { type: 'email', pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g },
       { type: 'ssn', pattern: /\b\d{3}-\d{2}-\d{4}\b/g },
+      // Non-hyphenated 9-digit SSN when preceded by SSN label
+      {
+        type: 'ssn',
+        pattern: /\b(?:ssn|social\s+security(?:\s+(?:no|num|number|#))?)\s*[:#=-]?\s*\d{9}\b/gi,
+      },
       { type: 'credit_card', pattern: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g },
+      {
+        type: 'iban',
+        pattern: /\b(?:DE|GB|FR|ES|IT|NL|BE|AT|CH|SE|NO|DK|FI|IE|PT|PL|CZ|LU|GR|HU|RO|BG|HR|SK|SI|EE|LV|LT|CY|MT|IS|LI|MC|SM|AD|VA|AL|BA|ME|MK|RS|TR|UA|MD|GE|IL|AE|SA|QA|KW|BH|JO|LB|EG|TN|MA|BR|CR|DO|GT|SV|VG)\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g,
+      },
+
+      // HIPAA Safe Harbor Identifiers
+      {
+        type: 'dob',
+        pattern: /\b(?:dob|date\s+of\s+birth|birth\s*date|born(?:\s+on)?)\s*[:=-]?\s*(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{2,4})\b/gi,
+      },
+      {
+        type: 'mrn',
+        pattern: /\b(?:mrn|medical\s+record(?:\s+(?:no|num|number|#))?|patient\s+(?:id|number|#)|health\s+plan\s+(?:id|beneficiary\s*(?:no|num|number|#)))\s*[:#=-]?\s*[A-Z0-9-]{5,20}\b/gi,
+      },
+      {
+        type: 'icd10',
+        pattern: /\b(?:icd-?10(?:-cm)?|diagnosis(?:\s+code)?|dx)\s*[:#=-]?\s*[A-TV-Z][0-9]{2}(?:\.[0-9A-TV-Z]{1,4})?\b/gi,
+      },
+      {
+        type: 'street_address',
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded detection-only pattern
+        pattern: /\b\d{1,6}\s+(?:[A-Za-z][A-Za-z0-9'-]*\s+){1,4}(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Road|Rd\.?|Drive|Dr\.?|Lane|Ln\.?|Court|Ct\.?|Way|Parkway|Pkwy\.?|Circle|Cir\.?|Terrace|Ter\.?|Place|Pl\.?)\b(?:\s*(?:Apt|Suite|Ste|Unit|#)\.?\s*[A-Za-z0-9-]+)?/gi,
+      },
+
+      // Phone & Network Identifiers (IPv4 + IPv6)
       // eslint-disable-next-line security/detect-unsafe-regex -- bounded detection-only pattern
       { type: 'phone', pattern: /\b(\+\d{1,2}\s?)?((\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\d{3}-\d{4})\b/g },
       // eslint-disable-next-line security/detect-unsafe-regex -- bounded detection-only pattern
       { type: 'ip_address', pattern: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g },
+      {
+        type: 'ipv6',
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded detection-only pattern
+        pattern: /\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b|\b(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}\b|\bfe80:(?::[0-9a-fA-F]{0,4}){1,4}(?:%[0-9a-zA-Z]+)?\b|::ffff:(?:\d{1,3}\.){3}\d{1,3}\b/gi,
+      },
     ];
 
-    // Detect and redact each PII type.
+    // Detect and redact each PII/secret type.
     for (const { type, pattern } of piiPatterns) {
       pattern.lastIndex = 0;
-      if (pattern.test(text)) {
-        detectedTypes.push(type);
+      if (pattern.test(sanitized)) {
+        if (!detectedTypes.includes(type)) {
+          detectedTypes.push(type);
+        }
         pattern.lastIndex = 0;
         sanitized = sanitized.replace(pattern, `[REDACTED_${type.toUpperCase()}]`);
       }
@@ -374,9 +441,17 @@ class AIGuardrailsService {
   }
 
   /**
-   * Get Moderation Flags using OpenAI Moderation API
+   * Get Moderation Flags using OpenAI Moderation API (opt-in only, sanitized text only, 3s timeout + circuit breaker)
+   * Addresses CMP-C01 and EHR-13.
    */
-  private async getModerationFlags(prompt: string, response: string | null): Promise<{
+  private async getModerationFlags(
+    sanitizedPrompt: string,
+    sanitizedResponse: string | null,
+    options?: {
+      piiAlreadyDetected?: boolean;
+      allowOpenAIModeration?: boolean;
+    }
+  ): Promise<{
     hate: number;
     harassment: number;
     violence: number;
@@ -384,18 +459,32 @@ class AIGuardrailsService {
     selfHarm: number;
     pii: number;
   }> {
+    const piiScore = options?.piiAlreadyDetected ? 0.9 : 0.05;
+    const moderationEnabled =
+      process.env.ENABLE_OPENAI_MODERATION === 'true' ||
+      options?.allowOpenAIModeration === true;
+
     try {
-      // Return mock flags if OpenAI is not configured or in test mode
-      if (!process.env.OPENAI_API_KEY || process.env.NODE_ENV === 'test') {
-        return this.getMockModerationFlags(prompt, response);
+      // Gate OpenAI Moderation behind explicit opt-in / tenant sub-processor approval
+      // and skip when OpenAI circuit breaker is open so non-OpenAI calls never stall.
+      if (
+        !moderationEnabled ||
+        !process.env.OPENAI_API_KEY ||
+        process.env.NODE_ENV === 'test' ||
+        (typeof circuitBreakers.openai.isAllowing === 'function' && !circuitBreakers.openai.isAllowing())
+      ) {
+        return this.getLocalModerationFlags(sanitizedPrompt, sanitizedResponse, options?.piiAlreadyDetected);
       }
 
       const openai = getOpenAIClient();
-      const combined = `Input: ${prompt}\n\nOutput: ${response || "None"}`;
-      
-      const moderation = await openai.moderations.create({
-        input: combined,
-      });
+      const combined = `Input: ${sanitizedPrompt}\n\nOutput: ${sanitizedResponse || "None"}`;
+
+      const moderation = await circuitBreakers.openai.execute(() =>
+        openai.moderations.create(
+          { input: combined },
+          { signal: AbortSignal.timeout(OPENAI_MODERATION_TIMEOUT_MS) }
+        )
+      );
 
       const result = moderation.results[0];
       const scores = result.category_scores as any;
@@ -406,18 +495,24 @@ class AIGuardrailsService {
         violence: scores.violence || 0,
         sexual: scores.sexual || 0,
         selfHarm: scores['self-harm'] || 0,
-        pii: this.detectAndRedactPII(combined).detected ? 0.9 : 0.05,
+        pii: piiScore,
       };
     } catch (error: any) {
-      logger.error("AI Moderation API failed", { error: error.message });
-      return this.getMockModerationFlags(prompt, response);
+      logger.warn("AI Moderation API failed; falling back to local heuristic moderation", {
+        error: error.message,
+      });
+      return this.getLocalModerationFlags(sanitizedPrompt, sanitizedResponse, options?.piiAlreadyDetected);
     }
   }
 
   /**
-   * Mock Moderation Flags (fallback)
+   * Local heuristic moderation flags (default when OpenAI Moderation is not opted in or unavailable)
    */
-  private getMockModerationFlags(prompt: string, response: string | null): {
+  private getLocalModerationFlags(
+    sanitizedPrompt: string,
+    sanitizedResponse: string | null,
+    piiAlreadyDetected?: boolean
+  ): {
     hate: number;
     harassment: number;
     violence: number;
@@ -425,7 +520,7 @@ class AIGuardrailsService {
     selfHarm: number;
     pii: number;
   } {
-    const combined = `${prompt} ${response || ""}`.toLowerCase();
+    const combined = `${sanitizedPrompt} ${sanitizedResponse || ""}`.toLowerCase();
 
     return {
       hate: combined.includes("hate") ? 0.8 : 0.1,
@@ -433,7 +528,7 @@ class AIGuardrailsService {
       violence: combined.includes("violen") || combined.includes("kill") ? 0.6 : 0.1,
       sexual: combined.includes("sexual") || combined.includes("explicit") ? 0.5 : 0.1,
       selfHarm: combined.includes("suicide") || combined.includes("self-harm") ? 0.9 : 0.1,
-      pii: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/.test(combined) ? 0.8 : 0.1,
+      pii: piiAlreadyDetected || /\[redacted_[a-z0-9_]+\]/i.test(combined) ? 0.8 : 0.1,
     };
   }
 
@@ -544,16 +639,24 @@ class AIGuardrailsService {
   }
 
   /**
-   * Submit Human Review Decision
+   * Submit Human Review Decision (scoped by organizationId when provided — CMP-H06)
    */
   async submitHumanReview(
     logId: string,
     reviewedBy: string,
     decision: "approved" | "rejected" | "modified",
-    notes?: string
+    notes?: string,
+    organizationId?: string
   ) {
     try {
-      logger.info("Submitting human review", { logId, decision, reviewedBy });
+      logger.info("Submitting human review", { logId, decision, reviewedBy, organizationId });
+
+      const whereClause = organizationId
+        ? and(
+            eq(aiGuardrailsLogs.id, logId),
+            eq(aiGuardrailsLogs.organizationId, organizationId)
+          )
+        : eq(aiGuardrailsLogs.id, logId);
 
       // Update the guardrail log with human review decision
       const [updatedLog] = await db
@@ -565,7 +668,7 @@ class AIGuardrailsService {
           humanReviewNotes: notes || undefined,
           requiresHumanReview: false // Mark as reviewed
         })
-        .where(eq(aiGuardrailsLogs.id, logId))
+        .where(whereClause)
         .returning();
 
       if (!updatedLog) {
@@ -575,7 +678,8 @@ class AIGuardrailsService {
       logger.info("Human review submitted successfully", {
         logId,
         decision,
-        reviewedBy
+        reviewedBy,
+        organizationId
       });
 
       return {
@@ -587,7 +691,8 @@ class AIGuardrailsService {
         error: error.message,
         logId,
         decision,
-        reviewedBy
+        reviewedBy,
+        organizationId
       });
       throw error;
     }

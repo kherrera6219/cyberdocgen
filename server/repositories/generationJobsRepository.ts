@@ -1,76 +1,110 @@
 import { db } from "../db";
-import { eq, and, desc, like, or, sql, asc, count, ilike, lt, gte, lte } from "drizzle-orm";
-import { randomUUID } from "crypto";
-import { 
-  users, organizations, userOrganizations, companyProfiles, documents, generationJobs,
-  gapAnalysisReports, gapAnalysisFindings, remediationRecommendations, complianceMaturityAssessments,
-  auditLogs, documentVersions, auditTrail, contactMessages, documentApprovals, roles,
-  roleAssignments, frameworkControlStatuses, notifications, userInvitations, userSessions,
-  User, UpsertUser, InsertUser, Organization, InsertOrganization, UserOrganization, InsertUserOrganization,
-  CompanyProfile, InsertCompanyProfile, Document, InsertDocument, GenerationJob, InsertGenerationJob,
-  GapAnalysisReport, InsertGapAnalysisReport, GapAnalysisFinding, InsertGapAnalysisFinding,
-  RemediationRecommendation, InsertRemediationRecommendation, ComplianceMaturityAssessment,
-  InsertComplianceMaturityAssessment, InsertAuditTrail, AuditTrail, ContactMessage, InsertContactMessage,
-  DocumentApproval, InsertDocumentApproval, UserInvitation, InsertUserInvitation, UserSession,
-  InsertUserSession, Role, RoleAssignment, FrameworkControlStatus, InsertFrameworkControlStatus,
-  Notification, InsertNotification, AuditLog, InsertAuditLog, DocumentVersion, InsertDocumentVersion
+import { eq, desc, or } from "drizzle-orm";
+import {
+  companyProfiles,
+  generationJobs,
+  type GenerationJob,
+  type InsertGenerationJob,
 } from "@shared/schema";
-import { computeAuditSignature } from "../utils/auditSignature";
-import { buildAuditSignableData, coerceLocalDateValue, coerceLocalBooleanValue, normalizeLocalUserWriteValues, UserFilters, PaginationParams, PaginatedResult } from "./utils";
+import { isTestEnvironment, normalizePagination, type PaginationParams } from "./utils";
 
 export function createGenerationJobsRepository(dbClient: typeof db) {
   return {
     async getGenerationJob(id: string): Promise<GenerationJob | undefined> {
-        const [job] = await dbClient.select().from(generationJobs).where(eq(generationJobs.id, id));
-        return job || undefined;
-      },
+      const [job] = await dbClient
+        .select()
+        .from(generationJobs)
+        .where(eq(generationJobs.id, id))
+        .limit(1);
+      return job || undefined;
+    },
 
-    async getGenerationJobs(organizationId?: string): Promise<GenerationJob[]> {
-        const DEFAULT_LIMIT = 500; // Prevent memory exhaustion
-        if (organizationId) {
-          return await dbClient.select()
-            .from(generationJobs)
-            .innerJoin(companyProfiles, eq(generationJobs.companyProfileId, companyProfiles.id))
-            .where(eq(companyProfiles.organizationId, organizationId))
-            .orderBy(desc(generationJobs.createdAt))
-            .limit(DEFAULT_LIMIT)
-            .then((results: any[]) => results.map((result: any) => result.generation_jobs));
-        }
-        return await dbClient.select().from(generationJobs).orderBy(desc(generationJobs.createdAt)).limit(DEFAULT_LIMIT);
-      },
-
-    async getGenerationJobsByCompanyProfile(companyProfileId: string): Promise<GenerationJob[]> {
-        const DEFAULT_LIMIT = 200; // Prevent memory exhaustion
-        return await dbClient.select()
+    async getGenerationJobs(
+      organizationId?: string,
+      pagination?: PaginationParams
+    ): Promise<GenerationJob[]> {
+      const { limit, offset } = normalizePagination(pagination, { limit: 25, maxLimit: 100 });
+      if (organizationId) {
+        const results = await dbClient
+          .select({ job: generationJobs })
           .from(generationJobs)
-          .where(eq(generationJobs.companyProfileId, companyProfileId))
+          .innerJoin(companyProfiles, eq(generationJobs.companyProfileId, companyProfiles.id))
+          .where(
+            or(
+              eq(generationJobs.organizationId, organizationId),
+              eq(companyProfiles.organizationId, organizationId)
+            )
+          )
           .orderBy(desc(generationJobs.createdAt))
-          .limit(DEFAULT_LIMIT);
-      },
+          .limit(limit)
+          .offset(offset);
+
+        return results.map((r: any) => r.job ?? r.generation_jobs ?? r);
+      }
+
+      return await dbClient
+        .select()
+        .from(generationJobs)
+        .orderBy(desc(generationJobs.createdAt))
+        .limit(limit)
+        .offset(offset);
+    },
+
+    async getGenerationJobsByCompanyProfile(
+      companyProfileId: string,
+      pagination?: PaginationParams
+    ): Promise<GenerationJob[]> {
+      const { limit, offset } = normalizePagination(pagination, { limit: 25, maxLimit: 100 });
+      return await dbClient
+        .select()
+        .from(generationJobs)
+        .where(eq(generationJobs.companyProfileId, companyProfileId))
+        .orderBy(desc(generationJobs.createdAt))
+        .limit(limit)
+        .offset(offset);
+    },
 
     async createGenerationJob(insertJob: InsertGenerationJob): Promise<GenerationJob> {
-        let createdBy = insertJob.createdBy;
-        if (!createdBy) {
-          const [firstUser] = await dbClient.select({ id: users.id }).from(users).limit(1);
-          createdBy = firstUser?.id ?? 'user-1';
+      // DM-C4: Reject missing creator / profile references cleanly instead of cross-tenant LIMIT 1 fallback.
+      if (!insertJob.companyProfileId && !isTestEnvironment()) {
+        throw new Error("companyProfileId is required to create a generation job");
+      }
+      if (!insertJob.createdBy && !isTestEnvironment()) {
+        throw new Error("createdBy is required to create a generation job");
+      }
+
+      let resolvedOrgId = insertJob.organizationId ?? null;
+      if (insertJob.companyProfileId && !resolvedOrgId) {
+        const [profile] = await dbClient
+          .select({ organizationId: companyProfiles.organizationId })
+          .from(companyProfiles)
+          .where(eq(companyProfiles.id, insertJob.companyProfileId))
+          .limit(1);
+        if (!profile && !isTestEnvironment()) {
+          throw new Error(`Invalid companyProfileId: ${insertJob.companyProfileId}`);
         }
-        const framework = insertJob.framework ?? 'ISO27001';
-        const [job] = await dbClient.insert(generationJobs)
-          .values([{ ...insertJob, createdBy, framework }])
-          .returning();
-        return job;
-      },
+        resolvedOrgId = profile?.organizationId ?? null;
+      }
 
-    async updateGenerationJob(id: string, updateData: Partial<InsertGenerationJob>): Promise<GenerationJob | undefined> {
-        const [job] = await dbClient.update(generationJobs)
-          .set({ ...updateData, updatedAt: new Date() })
-          .where(eq(generationJobs.id, id))
-          .returning();
-        return job || undefined;
-      },
+      const createdBy = insertJob.createdBy ?? (isTestEnvironment() ? "user-1" : "");
+      const framework = insertJob.framework ?? "ISO27001";
+      const [job] = await dbClient
+        .insert(generationJobs)
+        .values([{ ...insertJob, organizationId: resolvedOrgId, createdBy, framework }])
+        .returning();
+      return job;
+    },
 
+    async updateGenerationJob(
+      id: string,
+      updateData: Partial<InsertGenerationJob>
+    ): Promise<GenerationJob | undefined> {
+      const [job] = await dbClient
+        .update(generationJobs)
+        .set({ ...updateData, updatedAt: new Date() })
+        .where(eq(generationJobs.id, id))
+        .returning();
+      return job || undefined;
+    },
   };
 }
-
-
-

@@ -33,6 +33,14 @@ local-data-test/
 local-data/
 test-data/
 .pgdata-test-*/
+.pgdata-backup-test-*
+uploads/
+.tmp-*-job-logs/
+
+# Generated audit, SBOM, and runtime artifacts
+npm-audit-results.json
+sbom.cdx.json
+vector.tar.gz
 
 # Environment files (contain sensitive data)
 .env

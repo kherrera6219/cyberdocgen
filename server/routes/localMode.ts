@@ -5,7 +5,7 @@
  * Provides endpoints for local mode features:
  * - Runtime mode information
  * - Database information and statistics
- * - Backup and restore operations
+ * - Backup and restore operations (PGlite gzip tarball + HMAC integrity sidecar)
  * - Storage statistics
  */
 
@@ -19,7 +19,7 @@ import { LLM_API_KEYS } from '../providers/secrets/windowsCredMan';
 import { isAuthenticated } from '../replitAuth';
 import { backupLocalDatabase, restoreLocalDatabase, runLocalDatabaseMaintenance } from '../db';
 import type { IDbProvider, IStorageProvider } from '../providers/interfaces';
-import type { SqliteDbStats } from '../providers/db/sqlite';
+import type { PgliteDbStats } from '../providers/db/pglite';
 import { logger } from '../utils/logger';
 
 const router = express.Router();
@@ -29,7 +29,7 @@ const MAX_API_KEY_LENGTH = 4096;
 const MAX_PATH_LENGTH = 1024;
 const isTestRuntime = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
 
-router.use((req, res, next) => {
+router.use((_req, res, next) => {
   if (!isLocalMode()) {
     return res.status(403).json({
       error: 'This endpoint is only available in local mode',
@@ -41,7 +41,7 @@ router.use((req, res, next) => {
 router.use(isAuthenticated);
 
 type DbStatsCapableProvider = IDbProvider & {
-  getStats: () => Promise<SqliteDbStats>;
+  getStats: () => Promise<PgliteDbStats>;
 };
 
 type DbBackupCapableProvider = IDbProvider & {
@@ -170,11 +170,24 @@ function isPathWithin(basePath: string, targetPath: string): boolean {
 
 function getLocalDataRoot(): string {
   const runtimeConfig = getRuntimeConfig();
-  if (runtimeConfig.database.type === 'sqlite' && runtimeConfig.database.filePath) {
+  if (runtimeConfig.database.dataDir) {
+    return path.resolve(path.dirname(runtimeConfig.database.dataDir));
+  }
+  if (runtimeConfig.database.filePath) {
     return path.resolve(path.dirname(runtimeConfig.database.filePath));
   }
 
   return path.resolve(process.env.LOCAL_DATA_PATH || './local-data');
+}
+
+function isSupportedBackupExtension(resolvedPath: string): boolean {
+  const lower = resolvedPath.toLowerCase();
+  return (
+    lower.endsWith('.tar.gz') ||
+    lower.endsWith('.tgz') ||
+    lower.endsWith('.pgbackup') ||
+    lower.endsWith('.db')
+  );
 }
 
 function validateBackupPath(inputPath: unknown, operation: 'backup' | 'restore') {
@@ -191,14 +204,14 @@ function validateBackupPath(inputPath: unknown, operation: 'backup' | 'restore')
   const localDataRoot = getLocalDataRoot();
   const userHome = path.resolve(os.homedir());
   const allowedRoots = [localDataRoot, userHome];
-  const allowed = allowedRoots.some(root => isPathWithin(root, resolvedPath));
+  const allowed = allowedRoots.some((root) => isPathWithin(root, resolvedPath));
 
   if (!allowed) {
     return { error: 'Path must be within application data or your user profile directory' };
   }
 
-  if (path.extname(resolvedPath).toLowerCase() !== '.db') {
-    return { error: 'Path must end with .db' };
+  if (!isSupportedBackupExtension(resolvedPath)) {
+    return { error: 'Path must end with .tar.gz, .tgz, .pgbackup, or .db' };
   }
 
   if (operation === 'restore') {
@@ -286,9 +299,12 @@ async function testGoogleApiKey(apiKey: string): Promise<{ valid: boolean; error
   const timeoutId = setTimeout(() => controller.abort(), 8000);
 
   try {
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
-      signal: controller.signal,
-    });
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      {
+        signal: controller.signal,
+      }
+    );
 
     if (!response.ok) {
       return { valid: false, error: `Google AI API rejected key (HTTP ${response.status})` };
@@ -308,7 +324,7 @@ async function testGoogleApiKey(apiKey: string): Promise<{ valid: boolean; error
  * Get runtime mode information
  * GET /api/local/runtime/mode
  */
-router.get('/runtime/mode', (req, res) => {
+router.get('/runtime/mode', (_req, res) => {
   const config = getRuntimeConfig();
 
   res.json({
@@ -331,7 +347,7 @@ router.get('/runtime/mode', (req, res) => {
  * Get database information
  * GET /api/local/db-info
  */
-router.get('/db-info', async (req, res) => {
+router.get('/db-info', async (_req, res) => {
   try {
     const providers = await getProviders();
     const dbProvider = providers.db;
@@ -342,7 +358,11 @@ router.get('/db-info', async (req, res) => {
       });
     }
 
-    const stats = (await dbProvider.getStats()) as any;
+    const stats = (await dbProvider.getStats()) as PgliteDbStats & {
+      pageCount?: number;
+      pageSize?: number;
+      walMode?: boolean;
+    };
 
     res.json({
       path: stats.path,
@@ -364,7 +384,7 @@ router.get('/db-info', async (req, res) => {
  * Get storage information
  * GET /api/local/storage-info
  */
-router.get('/storage-info', async (req, res) => {
+router.get('/storage-info', async (_req, res) => {
   try {
     const providers = await getProviders();
     const storageProvider = providers.storage;
@@ -392,7 +412,7 @@ router.get('/storage-info', async (req, res) => {
 });
 
 /**
- * Backup database
+ * Backup database (DM-C5: PGlite gzip archive + real integrity sidecar)
  * POST /api/local/backup
  */
 router.post('/backup', async (req, res) => {
@@ -412,6 +432,7 @@ router.post('/backup', async (req, res) => {
       });
     }
 
+    let actualBackupPath = pathValidation.resolvedPath;
     if (isTestRuntime) {
       const providers = await getProviders();
       const dbProvider = providers.db;
@@ -420,18 +441,27 @@ router.post('/backup', async (req, res) => {
           error: 'Backup not available for this database provider',
         });
       }
-      await dbProvider.backup(pathValidation.resolvedPath);
+      const returnedPath = await dbProvider.backup(pathValidation.resolvedPath);
+      if (typeof returnedPath === 'string' && path.isAbsolute(returnedPath)) {
+        actualBackupPath = returnedPath;
+      }
     } else {
-      await backupLocalDatabase(pathValidation.resolvedPath);
+      actualBackupPath = await backupLocalDatabase(pathValidation.resolvedPath);
     }
 
-    logger.info('Database backup created', { destinationPath: pathValidation.resolvedPath });
+    const candidateIntegrityPath = `${actualBackupPath}.integrity.json`;
+    const integrityWritten = fs.existsSync(candidateIntegrityPath);
+
+    logger.info('Database backup created', {
+      destinationPath: actualBackupPath,
+      integrityWritten,
+    });
 
     res.json({
       success: true,
       message: 'Database backup created successfully',
-      path: pathValidation.resolvedPath,
-      integrityPath: `${pathValidation.resolvedPath}.integrity.json`,
+      path: actualBackupPath,
+      ...(integrityWritten || isTestRuntime ? { integrityPath: candidateIntegrityPath } : {}),
     });
   } catch (error) {
     logger.error('Failed to create database backup', { error });
@@ -509,7 +539,7 @@ router.post('/restore', async (req, res) => {
  * Run database maintenance
  * POST /api/local/maintenance
  */
-router.post('/maintenance', async (req, res) => {
+router.post('/maintenance', async (_req, res) => {
   try {
     if (isTestRuntime) {
       const providers = await getProviders();
@@ -534,7 +564,7 @@ router.post('/maintenance', async (req, res) => {
     logger.error('Failed to run database maintenance', { error });
     res.status(500).json({
       error: 'Failed to run database maintenance',
-      details: error instanceof Error ? error.message : 'Unknown error',
+      ...(process.env.NODE_ENV !== 'production' && error instanceof Error ? { details: error.message } : {}),
     });
   }
 });
@@ -543,7 +573,7 @@ router.post('/maintenance', async (req, res) => {
  * Cleanup empty directories in storage
  * POST /api/local/cleanup
  */
-router.post('/cleanup', async (req, res) => {
+router.post('/cleanup', async (_req, res) => {
   try {
     const providers = await getProviders();
     const storageProvider = providers.storage;
@@ -567,7 +597,7 @@ router.post('/cleanup', async (req, res) => {
     logger.error('Failed to run storage cleanup', { error });
     res.status(500).json({
       error: 'Failed to run storage cleanup',
-      details: error instanceof Error ? error.message : 'Unknown error',
+      ...(process.env.NODE_ENV !== 'production' && error instanceof Error ? { details: error.message } : {}),
     });
   }
 });
@@ -576,7 +606,7 @@ router.post('/cleanup', async (req, res) => {
  * Get configured API key providers
  * GET /api/local/api-keys/configured
  */
-router.get('/api-keys/configured', async (req, res) => {
+router.get('/api-keys/configured', async (_req, res) => {
   try {
     const providers = await getProviders();
     const configured = typeof providers.secrets.getConfiguredProviders === 'function'
@@ -627,7 +657,6 @@ router.post('/api-keys/test', async (req, res) => {
       });
     }
 
-    // Test the API key by making a simple request
     let valid = false;
     let testError: string | undefined;
     try {

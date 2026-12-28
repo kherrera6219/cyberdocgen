@@ -1,33 +1,22 @@
 /**
  * Repository Parser Service
- * 
+ *
  * Handles secure extraction, indexing, and analysis of uploaded repository ZIP files.
  * Implements production-grade security controls:
- * - Path traversal prevention
- * - Zip bomb protection
- * - File type validation
- * - Size limits
- * - SHA-256 integrity verification
- * - Read-only extraction
- */
-/**
- * Repository Parser Service
- * 
- * Handles secure extraction, indexing, and analysis of uploaded repository ZIP files.
- * Implements production-grade security controls:
- * - Path traversal prevention
- * - Zip bomb protection
- * - File type validation
- * - Size limits
- * - SHA-256 integrity verification
- * - Read-only extraction
+ * - Path traversal prevention with canonical containment check
+ * - Streaming zip bomb protection (actual decompressed byte counting)
+ * - File type & secret-file validation (.env, private keys, keystores blocked)
+ * - Size and entry count limits
+ * - Streaming SHA-256 integrity verification with bounded concurrency
+ * - Read-only extraction and safe cleanup helper
  */
 
 import path from 'path';
 import fs from 'fs/promises';
 import fsSync from 'fs';
 import crypto from 'crypto';
-import AdmZip from 'adm-zip';
+import yauzl from 'yauzl';
+import pLimit from 'p-limit';
 import { logger } from '../utils/logger';
 import { AppError, ValidationError } from '../utils/errorHandling';
 import { auditService } from './auditService';
@@ -46,15 +35,16 @@ const MAX_EXTRACTED_SIZE = 2 * 1024 * 1024 * 1024; // 2GB uncompressed
 const MAX_FILE_COUNT = 50000; // Prevent excessive file operations
 const MAX_PATH_LENGTH = 4096; // Prevent excessively long paths
 const COMPRESSION_RATIO_THRESHOLD = 100; // Detect zip bombs (100:1)
+const FILE_HASH_CONCURRENCY = 8;
 
-//Allowed file extensions for repo content
+// Allowed file extensions for repo content (.env deliberately excluded)
 const ALLOWED_EXTENSIONS = new Set([
   // Source code
   '.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.go', '.rb', '.php', '.c', '.cpp', '.h', '.hpp',
   '.cs', '.rs', '.kt', '.swift', '.m', '.scala', '.clj', '.ex', '.exs', '.erl', '.lua', '.pl',
   '.r', '.jl', '.dart', '.v', '.vhd', '.sv', '.vhdl', '.asm', '.s', '.sql', '.sh', '.bash', '.zsh',
   // Config
-  '.json', '.yaml', '.yml', '.toml', '.ini', '.conf', '.config', '.env', '.properties', '.xml',
+  '.json', '.yaml', '.yml', '.toml', '.ini', '.conf', '.config', '.properties', '.xml',
   // Docs
   '.md', '.txt', '.rst', '.adoc', '.tex',
   // CI/CD & IaC
@@ -65,10 +55,11 @@ const ALLOWED_EXTENSIONS = new Set([
   ''
 ]);
 
-// Dangerous extensions to block
+// Dangerous and secret-bearing extensions to explicitly block
 const BLOCKED_EXTENSIONS = new Set([
   '.exe', '.dll', '.so', '.dylib', '.app', '.dmg', '.pkg', '.deb', '.rpm',
-  '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.scr', '.com'
+  '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.scr', '.com',
+  '.env', '.pem', '.key', '.p12', '.pfx', '.jks'
 ]);
 
 interface ExtractionResult {
@@ -104,12 +95,101 @@ interface FileManifest {
   manifestHash: string;
 }
 
+/**
+ * Restore write permissions recursively before removing a read-only extracted snapshot directory.
+ */
+async function restoreWritePermissionsRecursive(targetPath: string): Promise<void> {
+  let stats: fsSync.Stats;
+  try {
+    stats = await fs.lstat(targetPath);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+
+  if (stats.isDirectory()) {
+    // Ensure directory is writable/executable before reading or modifying its children
+    await fs.chmod(targetPath, 0o700).catch(() => undefined);
+    const entries = await fs.readdir(targetPath, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      await restoreWritePermissionsRecursive(path.join(targetPath, entry.name));
+    }
+  } else if (!stats.isSymbolicLink()) {
+    await fs.chmod(targetPath, 0o600).catch(() => undefined);
+  }
+}
+
+/**
+ * Clean up an extracted repository snapshot directory by restoring write permissions
+ * recursively (0o700 dirs / 0o600 files) before removing it.
+ */
+export async function cleanupSnapshotFiles(extractedPath: string): Promise<void> {
+  if (!extractedPath) {
+    return;
+  }
+
+  try {
+    await restoreWritePermissionsRecursive(extractedPath);
+    await fs.rm(extractedPath, { recursive: true, force: true });
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') {
+      return;
+    }
+    logger.warn('Failed to clean up extracted snapshot files', {
+      extractedPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function openZipInput(zipInput: ZipInput): Promise<yauzl.ZipFile> {
+  return new Promise<yauzl.ZipFile>((resolve, reject) => {
+    const callback = (err: Error | null, zipfile?: yauzl.ZipFile) => {
+      if (err || !zipfile) {
+        reject(
+          new ValidationError('Invalid or corrupted ZIP file', {
+            error: err ? err.message : 'Unable to open ZIP archive',
+          })
+        );
+        return;
+      }
+      resolve(zipfile);
+    };
+
+    if (Buffer.isBuffer(zipInput)) {
+      yauzl.fromBuffer(zipInput, { lazyEntries: true }, callback);
+    } else {
+      yauzl.open(zipInput.filePath, { lazyEntries: true }, callback);
+    }
+  });
+}
+
+function exceedsCompressionRatio(
+  uncompressedBytes: number,
+  compressedBytes: number
+): boolean {
+  if (compressedBytes <= 0) {
+    // Avoid 0/0 = NaN; 0 compressed bytes producing >0 uncompressed bytes is invalid/suspicious
+    return uncompressedBytes > 0;
+  }
+  return uncompressedBytes / compressedBytes > COMPRESSION_RATIO_THRESHOLD;
+}
+
 export class RepoParserService {
   private readonly baseExtractPath: string;
 
   constructor() {
     // Use data/repos for extracted repositories
     this.baseExtractPath = path.join(process.cwd(), 'data', 'repos');
+  }
+
+  /**
+   * Clean up extracted snapshot files (delegates to exported helper)
+   */
+  async cleanupSnapshotFiles(extractedPath: string): Promise<void> {
+    return cleanupSnapshotFiles(extractedPath);
   }
 
   /**
@@ -123,6 +203,9 @@ export class RepoParserService {
     createdBy: string,
     snapshotName: string
   ): Promise<{ snapshotId: string; extractedPath: string; fileCount: number }> {
+    let snapshotId: string | null = null;
+    let extractPath: string | null = null;
+
     try {
       const fileSize = this.getZipInputSize(zipInput);
 
@@ -153,6 +236,9 @@ export class RepoParserService {
         uploadedFileName: fileName,
         uploadedFileHash: fileHash,
       } as InsertRepositorySnapshot).returning();
+
+      snapshotId = snapshot.id;
+      extractPath = path.join(this.baseExtractPath, organizationId, snapshot.id);
 
       logger.info('Repository snapshot created', {
         snapshotId: snapshot.id,
@@ -206,19 +292,47 @@ export class RepoParserService {
         extractedPath: extractionResult.extractedPath,
         fileCount: extractionResult.fileCount,
       };
-
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       logger.error('Failed to upload and extract repository', {
-        error: error instanceof Error ? error.message : String(error),
+        error: errMsg,
         fileName,
         organizationId,
+        snapshotId,
       });
+
+      if (extractPath) {
+        await cleanupSnapshotFiles(extractPath).catch((cleanupErr) => {
+          logger.warn('Cleanup after failed extraction failed', {
+            extractPath,
+            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+          });
+        });
+      }
+
+      if (snapshotId) {
+        try {
+          await db.update(repositorySnapshots)
+            .set({
+              status: 'failed',
+              errorMessage: errMsg,
+              updatedAt: new Date(),
+            })
+            .where(eq(repositorySnapshots.id, snapshotId));
+        } catch (dbErr) {
+          logger.error('Failed to mark repository snapshot as failed', {
+            snapshotId,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+        }
+      }
+
       throw error;
     }
   }
 
   /**
-   * Extract ZIP file securely with comprehensive security checks
+   * Extract ZIP file securely using streaming yauzl with live decompressed-byte accounting
    */
   private async extractZipSecurely(
     zipInput: ZipInput,
@@ -226,155 +340,337 @@ export class RepoParserService {
     organizationId: string,
     fileHash: string = ''
   ): Promise<ExtractionResult> {
-    let zip: AdmZip;
-    
-    try {
-      zip = Buffer.isBuffer(zipInput)
-        ? new AdmZip(zipInput)
-        : new AdmZip(zipInput.filePath);
-    } catch (error) {
-      throw new ValidationError('Invalid or corrupted ZIP file', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+    const zipfile = await openZipInput(zipInput);
+    const compressedArchiveSize = this.getZipInputSize(zipInput);
 
-    const entries = zip.getEntries();
-    
-    // Security: check file count
-    if (entries.length > MAX_FILE_COUNT) {
+    // Quick header-level entry count guard
+    if (zipfile.entryCount > MAX_FILE_COUNT) {
+      zipfile.close();
       throw new ValidationError(
-        `ZIP contains too many files (${entries.length}). Maximum allowed: ${MAX_FILE_COUNT}`,
-        { fileCount: entries.length, maxFiles: MAX_FILE_COUNT }
+        `ZIP contains too many files (${zipfile.entryCount}). Maximum allowed: ${MAX_FILE_COUNT}`,
+        { fileCount: zipfile.entryCount, maxFiles: MAX_FILE_COUNT }
       );
     }
 
-    // Security: check compression ratio (zip bomb detection)
-    const compressedSize = this.getZipInputSize(zipInput);
-    let uncompressedSize = 0;
-    
-    for (const entry of entries) {
-      if (!entry.isDirectory) {
-        uncompressedSize += entry.header.size;
-      }
-    }
-
-    const compressionRatio = uncompressedSize / compressedSize;
-    if (compressionRatio > COMPRESSION_RATIO_THRESHOLD) {
-      throw new ValidationError(
-        'Suspicious compression ratio detected (possible zip bomb)',
-        { ratio: compressionRatio, threshold: COMPRESSION_RATIO_THRESHOLD }
-      );
-    }
-
-    // Security: check total uncompressed size
-    if (uncompressedSize > MAX_EXTRACTED_SIZE) {
-      throw new ValidationError(
-        `Extracted size would exceed maximum of ${MAX_EXTRACTED_SIZE / 1024 / 1024 / 1024}GB`,
-        { size: uncompressedSize, maxSize: MAX_EXTRACTED_SIZE }
-      );
-    }
-
-    // Create extraction directory
-    const extractPath = path.join(this.baseExtractPath, organizationId, snapshotId);
+    const extractPath = path.resolve(this.baseExtractPath, organizationId, snapshotId);
     await fs.mkdir(extractPath, { recursive: true });
 
+    let entriesSeen = 0;
     let fileCount = 0;
-    let totalSize = 0;
+    let totalActualBytes = 0;
 
-    // Extract files with security checks
-    for (const entry of entries) {
-      // Skip directories
-      if (entry.isDirectory) {
-        continue;
-      }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
 
-      // Security: validate and sanitize entry name (prevent path traversal)
-      const sanitizedPath = this.sanitizeEntryPath(entry.entryName);
-      if (!sanitizedPath) {
-        logger.warn('Skipped suspicious file path', { entryName: entry.entryName });
-        continue;
-      }
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          try {
+            zipfile.close();
+          } catch {
+            // Ignore double-close errors
+          }
+          reject(err);
+        };
 
-      // Security: check path length
-      if (sanitizedPath.length > MAX_PATH_LENGTH) {
-        logger.warn('Skipped file with excessively long path', {
-          path: sanitizedPath.substring(0, 100) + '...',
+        const succeed = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+
+        zipfile.on('error', (err) => {
+          fail(
+            new ValidationError('Invalid or corrupted ZIP file', {
+              error: err.message,
+            })
+          );
         });
-        continue;
-      }
 
-      // Security: validate file extension
-      const ext = path.extname(sanitizedPath).toLowerCase();
-      
-      if (BLOCKED_EXTENSIONS.has(ext)) {
-        logger.warn('Blocked dangerous file extension', { path: sanitizedPath, ext });
-        continue;
-      }
+        zipfile.on('end', () => {
+          succeed();
+        });
 
-      // Allow files without extensions or with allowed extensions
-      if (ext && !ALLOWED_EXTENSIONS.has(ext)) {
-        logger.warn('Skipped file with disallowed extension', { path: sanitizedPath, ext });
-        continue;
-      }
+        zipfile.on('entry', (entry: yauzl.Entry) => {
+          if (settled) return;
 
-      // Extract file
-      const fullPath = path.join(extractPath, sanitizedPath);
-      const dir = path.dirname(fullPath);
-      
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(fullPath, entry.getData());
+          entriesSeen++;
+          if (entriesSeen > MAX_FILE_COUNT) {
+            fail(
+              new ValidationError(
+                `ZIP contains too many files (>${MAX_FILE_COUNT}). Maximum allowed: ${MAX_FILE_COUNT}`,
+                { fileCount: entriesSeen, maxFiles: MAX_FILE_COUNT }
+              )
+            );
+            return;
+          }
 
-      // Make file read-only (security: immutable snapshot)
-      await fs.chmod(fullPath, 0o444);
+          // Skip directory entries
+          if (/\/$/.test(entry.fileName)) {
+            zipfile.readEntry();
+            return;
+          }
 
-      fileCount++;
-      totalSize += entry.header.size;
-    }
+          // Header-level fast-fail checks for zip bombs
+          if (
+            entry.uncompressedSize > MAX_EXTRACTED_SIZE ||
+            totalActualBytes + entry.uncompressedSize > MAX_EXTRACTED_SIZE
+          ) {
+            fail(
+              new ValidationError(
+                `Extracted size would exceed maximum of ${MAX_EXTRACTED_SIZE / 1024 / 1024 / 1024}GB`,
+                { size: totalActualBytes + entry.uncompressedSize, maxSize: MAX_EXTRACTED_SIZE }
+              )
+            );
+            return;
+          }
 
-    // Make entire directory read-only
+          if (exceedsCompressionRatio(entry.uncompressedSize, entry.compressedSize)) {
+            fail(
+              new ValidationError(
+                'Suspicious compression ratio detected (possible zip bomb)',
+                {
+                  uncompressedSize: entry.uncompressedSize,
+                  compressedSize: entry.compressedSize,
+                  threshold: COMPRESSION_RATIO_THRESHOLD,
+                }
+              )
+            );
+            return;
+          }
+
+          // Security: validate and sanitize entry name (prevent path traversal)
+          const sanitizedPath = this.sanitizeEntryPath(entry.fileName);
+          if (!sanitizedPath) {
+            logger.warn('Skipped suspicious file path', { entryName: entry.fileName });
+            zipfile.readEntry();
+            return;
+          }
+
+          // Security: check path length
+          if (sanitizedPath.length > MAX_PATH_LENGTH) {
+            logger.warn('Skipped file with excessively long path', {
+              path: sanitizedPath.substring(0, 100) + '...',
+            });
+            zipfile.readEntry();
+            return;
+          }
+
+          // Security: block secret files and dangerous extensions
+          if (this.isBlockedFile(sanitizedPath)) {
+            logger.warn('Blocked sensitive or dangerous file', { path: sanitizedPath });
+            zipfile.readEntry();
+            return;
+          }
+
+          const ext = path.extname(sanitizedPath).toLowerCase();
+          if (ext && !ALLOWED_EXTENSIONS.has(ext)) {
+            logger.warn('Skipped file with disallowed extension', { path: sanitizedPath, ext });
+            zipfile.readEntry();
+            return;
+          }
+
+          // Security: canonical path containment check
+          const fullPath = path.resolve(extractPath, sanitizedPath);
+          const rel = path.relative(extractPath, fullPath);
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            logger.warn('Rejected path escaping extraction root', {
+              entryName: entry.fileName,
+              sanitizedPath,
+            });
+            zipfile.readEntry();
+            return;
+          }
+
+          const dir = path.dirname(fullPath);
+
+          fs.mkdir(dir, { recursive: true })
+            .then(() => {
+              zipfile.openReadStream(entry, (streamErr, readStream) => {
+                if (settled) {
+                  readStream?.destroy();
+                  return;
+                }
+                if (streamErr || !readStream) {
+                  fail(
+                    new ValidationError('Failed to read ZIP entry stream', {
+                      entryName: entry.fileName,
+                      error: streamErr?.message || 'Missing read stream',
+                    })
+                  );
+                  return;
+                }
+
+                const writeStream = fsSync.createWriteStream(fullPath);
+                let entryActualBytes = 0;
+                let aborted = false;
+
+                const abortStream = (err: Error) => {
+                  if (aborted) return;
+                  aborted = true;
+                  readStream.destroy();
+                  writeStream.destroy();
+                  fail(err);
+                };
+
+                readStream.on('data', (chunk: Buffer) => {
+                  if (aborted || settled) return;
+
+                  entryActualBytes += chunk.length;
+                  totalActualBytes += chunk.length;
+
+                  if (totalActualBytes > MAX_EXTRACTED_SIZE) {
+                    abortStream(
+                      new ValidationError(
+                        `Extracted size exceeded maximum of ${MAX_EXTRACTED_SIZE / 1024 / 1024 / 1024}GB`,
+                        { size: totalActualBytes, maxSize: MAX_EXTRACTED_SIZE }
+                      )
+                    );
+                    return;
+                  }
+
+                  if (
+                    exceedsCompressionRatio(entryActualBytes, entry.compressedSize) ||
+                    exceedsCompressionRatio(totalActualBytes, compressedArchiveSize)
+                  ) {
+                    abortStream(
+                      new ValidationError(
+                        'Suspicious compression ratio detected (possible zip bomb)',
+                        {
+                          entryActualBytes,
+                          entryCompressedSize: entry.compressedSize,
+                          totalActualBytes,
+                          compressedArchiveSize,
+                          threshold: COMPRESSION_RATIO_THRESHOLD,
+                        }
+                      )
+                    );
+                  }
+                });
+
+                readStream.on('error', (err) => {
+                  abortStream(
+                    new ValidationError('ZIP stream decompression failed', {
+                      entryName: entry.fileName,
+                      error: err.message,
+                    })
+                  );
+                });
+
+                writeStream.on('error', (err) => {
+                  abortStream(err);
+                });
+
+                writeStream.on('finish', () => {
+                  if (aborted || settled) return;
+
+                  fs.chmod(fullPath, 0o444)
+                    .then(() => {
+                      fileCount++;
+                      zipfile.readEntry();
+                    })
+                    .catch((chmodErr) => {
+                      fail(chmodErr instanceof Error ? chmodErr : new Error(String(chmodErr)));
+                    });
+                });
+
+                readStream.pipe(writeStream);
+              });
+            })
+            .catch((mkdirErr) => {
+              fail(mkdirErr instanceof Error ? mkdirErr : new Error(String(mkdirErr)));
+            });
+        });
+
+        zipfile.readEntry();
+      });
+
+      // Make entire directory read-only
       await this.makeDirectoryReadOnly(extractPath);
 
-    logger.info('ZIP extraction completed securely', {
-      snapshotId,
-      fileCount,
-      totalSize,
-      extractPath,
-    });
+      logger.info('ZIP extraction completed securely', {
+        snapshotId,
+        fileCount,
+        totalSize: totalActualBytes,
+        extractPath,
+      });
 
-    return {
-      extractedPath: extractPath,
-      fileCount,
-      totalSize,
-      fileHash,
-    };
+      return {
+        extractedPath: extractPath,
+        fileCount,
+        totalSize: totalActualBytes,
+        fileHash,
+      };
+    } catch (error) {
+      await cleanupSnapshotFiles(extractPath).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Check whether a sanitized file path matches blocked extensions or secret filenames
+   */
+  private isBlockedFile(sanitizedPath: string): boolean {
+    const baseName = path.posix.basename(sanitizedPath).toLowerCase();
+    const ext = path.posix.extname(baseName).toLowerCase();
+
+    if (BLOCKED_EXTENSIONS.has(ext)) {
+      return true;
+    }
+
+    // Explicitly block .env, .env.*, private keys, and keystores
+    if (
+      baseName === '.env' ||
+      baseName.startsWith('.env.') ||
+      baseName.endsWith('.pem') ||
+      baseName.endsWith('.key') ||
+      baseName.endsWith('.p12') ||
+      baseName.endsWith('.pfx') ||
+      baseName.endsWith('.jks') ||
+      baseName.startsWith('id_rsa') ||
+      baseName.startsWith('id_ed25519')
+    ) {
+      return true;
+    }
+
+    return false;
   }
 
   /**
    * Sanitize ZIP entry path to prevent directory traversal
    */
   private sanitizeEntryPath(entryName: string): string | null {
+    if (!entryName || entryName.includes('\0')) {
+      return null;
+    }
+
     // Normalize path separators
     const normalized = entryName.replace(/\\/g, '/');
 
-    // Check for path traversal attempts
-    if (normalized.includes('../') || normalized.includes('..\\')) {
+    // Reject Windows drive-letter paths (e.g. C:/...) and absolute paths
+    if (/^[a-zA-Z]:/.test(normalized) || path.isAbsolute(normalized) || normalized.startsWith('/')) {
       return null;
     }
 
-    // Check for absolute paths
-    if (path.isAbsolute(normalized)) {
+    const rawSegments = normalized.split('/');
+    const cleanSegments: string[] = [];
+
+    for (const segment of rawSegments) {
+      if (segment === '..') {
+        return null;
+      }
+      if (!segment || segment === '.') {
+        continue;
+      }
+      cleanSegments.push(segment);
+    }
+
+    if (cleanSegments.length === 0) {
       return null;
     }
 
-    // Remove leading slashes
-    const cleaned = normalized.replace(/^\/+/, '');
-
-    // Reject empty or suspicious paths
-    if (!cleaned || cleaned === '.' || cleaned === '..') {
-      return null;
-    }
-
-    return cleaned;
+    return cleanSegments.join('/');
   }
 
   /**
@@ -383,10 +679,10 @@ export class RepoParserService {
   private async makeDirectoryReadOnly(dir: string): Promise<void> {
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
-      
+
       for (const entry of entries) {
         const fullPath = path.join(dir, entry.name);
-        
+
         if (entry.isDirectory()) {
           await this.makeDirectoryReadOnly(fullPath);
           await fs.chmod(fullPath, 0o555); // read + execute for directories
@@ -406,16 +702,14 @@ export class RepoParserService {
   }
 
   /**
-   * Generate file manifest with hashes
+   * Generate file manifest with streaming SHA-256 hashes (bounded concurrency)
    */
   async generateManifest(snapshotId: string, extractedPath: string): Promise<FileManifest> {
     try {
       const files: FileManifest['files'] = [];
-      let totalSize = 0;
-
       await this.indexDirectory(extractedPath, extractedPath, files);
 
-      totalSize = files.reduce((sum, f) => sum + f.fileSize, 0);
+      const totalSize = files.reduce((sum, f) => sum + f.fileSize, 0);
 
       const manifest: FileManifest = {
         snapshotId,
@@ -442,7 +736,6 @@ export class RepoParserService {
       });
 
       return manifest;
-
     } catch (error) {
       logger.error('Failed to generate manifest', {
         snapshotId,
@@ -453,43 +746,75 @@ export class RepoParserService {
   }
 
   /**
-   * Recursively index directory and calculate file hashes
+   * Recursively collect files and stream-hash them with bounded concurrency (p-limit(8))
    */
   private async indexDirectory(
     basePath: string,
     currentPath: string,
     files: FileManifest['files']
   ): Promise<void> {
+    const fileEntries: Array<{ fullPath: string; fileName: string }> = [];
+    await this.collectFileEntries(currentPath, fileEntries);
+
+    const limit = pLimit(FILE_HASH_CONCURRENCY);
+    const indexed = await Promise.all(
+      fileEntries.map(({ fullPath, fileName }) =>
+        limit(async () => {
+          const relativePath = path.relative(basePath, fullPath);
+          const [stats, fileHash] = await Promise.all([
+            fs.stat(fullPath),
+            this.streamFileHash(fullPath),
+          ]);
+          const ext = path.extname(fileName).toLowerCase();
+
+          const language = this.detectLanguage(fileName, ext);
+          const category = this.categorizeFile(relativePath, fileName);
+          const isSecurityRelevant = this.isSecurityRelevant(relativePath, fileName, category);
+
+          return {
+            relativePath,
+            fileName,
+            fileType: ext || 'none',
+            fileSize: stats.size,
+            fileHash,
+            language,
+            category,
+            isSecurityRelevant,
+          };
+        })
+      )
+    );
+
+    files.push(...indexed);
+  }
+
+  private async collectFileEntries(
+    currentPath: string,
+    fileEntries: Array<{ fullPath: string; fileName: string }>
+  ): Promise<void> {
     const entries = await fs.readdir(currentPath, { withFileTypes: true });
 
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
-      
       if (entry.isDirectory()) {
-        await this.indexDirectory(basePath, fullPath, files);
+        await this.collectFileEntries(fullPath, fileEntries);
       } else if (entry.isFile()) {
-        const relativePath = path.relative(basePath, fullPath);
-        const stats = await fs.stat(fullPath);
-        const content = await fs.readFile(fullPath);
-        const fileHash = this.calculateHash(content);
-        const ext = path.extname(entry.name).toLowerCase();
-        
-        const language = this.detectLanguage(entry.name, ext);
-        const category = this.categorizeFile(relativePath, entry.name);
-        const isSecurityRelevant = this.isSecurityRelevant(relativePath, entry.name, category);
-
-        files.push({
-          relativePath,
-          fileName: entry.name,
-          fileType: ext || 'none',
-          fileSize: stats.size,
-          fileHash,
-          language,
-          category,
-          isSecurityRelevant,
-        });
+        fileEntries.push({ fullPath, fileName: entry.name });
       }
     }
+  }
+
+  private streamFileHash(filePath: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const stream = fsSync.createReadStream(filePath);
+
+      stream.on('data', (chunk) => {
+        hash.update(chunk);
+      });
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', reject);
+    });
   }
 
   /**
@@ -587,7 +912,6 @@ export class RepoParserService {
         lowerName.endsWith('.yml') ||
         lowerName.endsWith('.toml') ||
         lowerName.endsWith('.ini') ||
-        lowerName.endsWith('.env') ||
         lowerName === '.gitignore' ||
         lowerName === '.dockerignore') {
       return 'config';
@@ -656,16 +980,7 @@ export class RepoParserService {
       return this.calculateHash(zipInput);
     }
 
-    return new Promise<string>((resolve, reject) => {
-      const hash = crypto.createHash('sha256');
-      const stream = fsSync.createReadStream(zipInput.filePath);
-
-      stream.on('data', (chunk) => {
-        hash.update(chunk);
-      });
-      stream.on('end', () => resolve(hash.digest('hex')));
-      stream.on('error', reject);
-    });
+    return this.streamFileHash(zipInput.filePath);
   }
 
   /**
@@ -746,10 +1061,10 @@ export class RepoParserService {
     try {
       // Batch insert files (chunk to avoid query size limits)
       const BATCH_SIZE = 1000;
-      
+
       for (let i = 0; i < files.length; i += BATCH_SIZE) {
         const batch = files.slice(i, i + BATCH_SIZE);
-        
+
         await db.insert(repositoryFiles).values(
           batch.map(f => ({
             snapshotId,
@@ -767,16 +1082,31 @@ export class RepoParserService {
       }
 
       logger.info('Files indexed in database', { snapshotId, fileCount: files.length });
-
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
       logger.error('Failed to index files', {
         snapshotId,
-        error: error instanceof Error ? error.message : String(error),
+        error: errMsg,
       });
+
+      try {
+        await db.update(repositorySnapshots)
+          .set({
+            status: 'failed',
+            errorMessage: `Failed to index repository files: ${errMsg}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(repositorySnapshots.id, snapshotId));
+      } catch (dbErr) {
+        logger.error('Failed to mark snapshot as failed after indexing error', {
+          snapshotId,
+          error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+        });
+      }
+
       throw new AppError('Failed to index repository files', 500, 'FILE_INDEXING_ERROR');
     }
   }
 }
 
 export const repoParserService = new RepoParserService();
-

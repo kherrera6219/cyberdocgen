@@ -1,25 +1,32 @@
-import { db } from "../db";
+import { db, executeWithRetry } from "../db";
 import { organizations } from "@shared/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { dataRetentionService } from "./dataRetentionService";
 import { logger } from "../utils/logger";
 
-interface RetentionRunSummary {
+export interface RetentionRunSummary {
   runAt: string;
   organizationsScanned: number;
   archived: number;
   deleted: number;
   errors: number;
+  skippedDueToLock?: boolean;
 }
+
+// Deterministic advisory lock key pair for multi-replica retention scheduler deduplication (CRM-13)
+const RETENTION_LOCK_CLASS_ID = 72910;
+const RETENTION_LOCK_OBJ_ID = 42101;
 
 class RetentionSchedulerService {
   private timer: NodeJS.Timeout | null = null;
+  private runningPromise: Promise<RetentionRunSummary> | null = null;
   private lastRun: RetentionRunSummary | null = null;
   private readonly intervalMs: number;
 
   constructor() {
     const configured = Number(process.env.RETENTION_SCHEDULER_INTERVAL_MS || 6 * 60 * 60 * 1000);
-    this.intervalMs = Number.isFinite(configured) && configured >= 60_000 ? configured : 6 * 60 * 60 * 1000;
+    this.intervalMs =
+      Number.isFinite(configured) && configured >= 60_000 ? configured : 6 * 60 * 60 * 1000;
   }
 
   start(): void {
@@ -36,7 +43,9 @@ class RetentionSchedulerService {
 
     this.timer = setInterval(() => {
       this.runNow().catch((error) => {
-        logger.error("Retention scheduler run failed", { error });
+        logger.error("Retention scheduler run failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
     }, this.intervalMs);
     this.timer.unref?.();
@@ -53,69 +62,139 @@ class RetentionSchedulerService {
     logger.info("Retention scheduler stopped");
   }
 
+  /**
+   * Graceful shutdown cleanup hook (CRM-13).
+   */
+  dispose(): void {
+    this.stop();
+  }
+
+  private async tryAcquireDistributedLock(): Promise<boolean> {
+    try {
+      const result = await db.execute(
+        sql`SELECT pg_try_advisory_lock(${RETENTION_LOCK_CLASS_ID}, ${RETENTION_LOCK_OBJ_ID}) AS locked`
+      );
+      const row = (result as any)?.rows?.[0] as { locked?: boolean } | undefined;
+      return row?.locked !== false;
+    } catch (error) {
+      logger.warn("Retention scheduler advisory lock unavailable; proceeding locally", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return true;
+    }
+  }
+
+  private async releaseDistributedLock(): Promise<void> {
+    try {
+      await db.execute(
+        sql`SELECT pg_advisory_unlock(${RETENTION_LOCK_CLASS_ID}, ${RETENTION_LOCK_OBJ_ID})`
+      );
+    } catch (error) {
+      logger.debug("Retention scheduler advisory unlock warning", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Run a retention sweep with in-process re-entrancy guard (`runningPromise`),
+   * multi-replica PostgreSQL advisory lock deduplication, and exponential backoff with jitter
+   * on transient DB failures (CRM-13, EHR-05).
+   */
   async runNow(): Promise<RetentionRunSummary> {
-    // Retry the org-list query up to 3 times on transient DB errors before
-    // giving up so a single network blip doesn't skip the entire 6-hour cycle.
-    let activeOrgs: Array<{ id: string }> = [];
-    const MAX_ATTEMPTS = 3;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      try {
-        activeOrgs = await db
-          .select({ id: organizations.id })
-          .from(organizations)
-          .where(eq(organizations.isActive, true));
-        break;
-      } catch (err) {
-        if (attempt === MAX_ATTEMPTS) throw err;
-        const delayMs = attempt * 2000;
-        logger.warn("Retention scheduler: DB query failed, retrying", {
-          attempt,
-          delayMs,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
+    if (this.runningPromise) {
+      logger.info("Retention sweep already in progress; coalescing concurrent trigger");
+      return this.runningPromise;
     }
 
-    let archived = 0;
-    let deleted = 0;
-    let errors = 0;
+    this.runningPromise = this.executeSweep().finally(() => {
+      this.runningPromise = null;
+    });
 
-    for (const org of activeOrgs) {
+    return this.runningPromise;
+  }
+
+  private async executeSweep(): Promise<RetentionRunSummary> {
+    const lockAcquired = await this.tryAcquireDistributedLock();
+    if (!lockAcquired) {
+      const skippedSummary: RetentionRunSummary = {
+        runAt: new Date().toISOString(),
+        organizationsScanned: 0,
+        archived: 0,
+        deleted: 0,
+        errors: 0,
+        skippedDueToLock: true,
+      };
+      logger.info("Retention sweep skipped because another replica holds the distributed lock");
+      return skippedSummary;
+    }
+
+    try {
+      // EHR-05: Exponential backoff with full jitter & retryable error classification
+      const activeOrgs = await executeWithRetry(
+        async () =>
+          db
+            .select({ id: organizations.id })
+            .from(organizations)
+            .where(eq(organizations.isActive, true)),
+        3,
+        500
+      );
+
+      let archived = 0;
+      let deleted = 0;
+      let errors = 0;
+
+      for (const org of activeOrgs) {
+        try {
+          const result = await dataRetentionService.enforceRetentionPolicies(org.id);
+          archived += result.archived;
+          deleted += result.deleted;
+          errors += result.errors;
+        } catch (error) {
+          errors += 1;
+          logger.error("Retention policy enforcement failed for organization", {
+            organizationId: org.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      // DM-H4: Clean up expired sessions, tokens, and stale temp directories
       try {
-        const result = await dataRetentionService.enforceRetentionPolicies(org.id);
-        archived += result.archived;
-        deleted += result.deleted;
-        errors += result.errors;
-      } catch (error) {
+        await dataRetentionService.cleanupEphemeralData();
+      } catch (cleanupErr) {
         errors += 1;
-        logger.error("Retention policy enforcement failed for organization", {
-          organizationId: org.id,
-          error: error instanceof Error ? error.message : String(error),
+        logger.error("Ephemeral retention cleanup failed", {
+          error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
         });
       }
+
+      const summary: RetentionRunSummary = {
+        runAt: new Date().toISOString(),
+        organizationsScanned: activeOrgs.length,
+        archived,
+        deleted,
+        errors,
+      };
+
+      this.lastRun = summary;
+      logger.info("Retention scheduler run completed", summary);
+      return summary;
+    } finally {
+      await this.releaseDistributedLock();
     }
-
-    const summary: RetentionRunSummary = {
-      runAt: new Date().toISOString(),
-      organizationsScanned: activeOrgs.length,
-      archived,
-      deleted,
-      errors,
-    };
-
-    this.lastRun = summary;
-    logger.info("Retention scheduler run completed", summary);
-    return summary;
   }
 
   getStatus(): {
     running: boolean;
+    inProgress: boolean;
     intervalMs: number;
     lastRun: RetentionRunSummary | null;
   } {
     return {
       running: Boolean(this.timer),
+      inProgress: Boolean(this.runningPromise),
       intervalMs: this.intervalMs,
       lastRun: this.lastRun,
     };

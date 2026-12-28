@@ -8,6 +8,13 @@
       "when": 1780027432498,
       "tag": "0000_natural_shen",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1780027500000,
+      "tag": "0001_enterprise_hardening",
+      "breakpoints": true
     }
   ]
 }

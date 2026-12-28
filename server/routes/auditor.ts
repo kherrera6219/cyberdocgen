@@ -1,14 +1,40 @@
 import { Router, Response, NextFunction } from 'express';
-import { isAuthenticated, getRequiredUserId } from '../replitAuth';
+import { z } from 'zod';
+import { isAuthenticated } from '../replitAuth';
 import { db } from '../db';
 import { documents, documentApprovals, gapAnalysisReports, companyProfiles } from '@shared/schema';
 import { eq, desc, count, and } from 'drizzle-orm';
-import { secureHandler } from '../utils/errorHandling';
+import { secureHandler, validateInput, ValidationError } from '../utils/errorHandling';
 import { type MultiTenantRequest, requireOrganization } from '../middleware/multiTenant';
 
+const FORMULA_TRIGGER_REGEX = /^[\s]*[=+\-@\t\r]/;
+
+const auditorDocumentsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(10),
+  offset: z.coerce.number().int().min(0).default(0),
+  status: z.string().trim().max(64).optional(),
+  framework: z.string().trim().max(128).optional(),
+});
+
+const auditorExportQuerySchema = z.object({
+  format: z.enum(['json', 'csv']).default('json'),
+  framework: z.string().trim().max(128).optional(),
+});
+
+/**
+ * Neutralize CSV formula injection (SEC-M05) and properly quote RFC 4180 fields.
+ */
 function escapeCsvValue(value: unknown): string {
-  const normalized = value === null || value === undefined ? '' : String(value);
-  if (normalized.includes(',') || normalized.includes('"') || normalized.includes('\n')) {
+  let normalized = value === null || value === undefined ? '' : String(value);
+  if (FORMULA_TRIGGER_REGEX.test(normalized)) {
+    normalized = `'${normalized}`;
+  }
+  if (
+    normalized.includes(',') ||
+    normalized.includes('"') ||
+    normalized.includes('\n') ||
+    normalized.includes('\r')
+  ) {
     return `"${normalized.replace(/"/g, '""')}"`;
   }
   return normalized;
@@ -38,54 +64,65 @@ export function registerAuditorRoutes(app: Router) {
    *     tags: [Auditor]
    *     summary: Get documents for auditor workspace
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     responses:
    *       200:
    *         description: List of documents for audit
    *       401:
    *         description: Unauthorized
    */
-  router.get('/documents', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { limit = '10', offset = '0', status, framework } = req.query;
-    const organizationId = req.organizationId!;
+  router.get(
+    '/documents',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(auditorDocumentsQuerySchema, { source: 'query' }),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const validated = (res.locals.validated?.query ?? req.query) as z.infer<
+        typeof auditorDocumentsQuerySchema
+      >;
+      const limit = validated.limit ?? 10;
+      const offset = validated.offset ?? 0;
+      const { status, framework } = validated;
+      const organizationId = req.organizationId!;
 
-    const conditions = [eq(companyProfiles.organizationId, organizationId)];
-    if (status) {
-      conditions.push(eq(documents.status, status as string));
-    }
-    if (framework) {
-      conditions.push(eq(documents.framework, framework as string));
-    }
-
-    const documentsList = await db
-      .select({ documents })
-      .from(documents)
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(and(...conditions))
-      .orderBy(desc(documents.updatedAt))
-      .limit(parseInt(limit as string, 10))
-      .offset(parseInt(offset as string, 10))
-      .then(results => results.map(r => r.documents));
-
-    const [{ total }] = await db
-      .select({ total: count() })
-      .from(documents)
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(and(...conditions));
-
-    res.json({
-      success: true,
-      data: {
-        documents: documentsList,
-        pagination: {
-          total,
-          limit: parseInt(limit as string, 10),
-          offset: parseInt(offset as string, 10),
-          hasMore: parseInt(offset as string, 10) + documentsList.length < total
-        }
+      const conditions = [eq(companyProfiles.organizationId, organizationId)];
+      if (status) {
+        conditions.push(eq(documents.status, status));
       }
-    });
-  }));
+      if (framework) {
+        conditions.push(eq(documents.framework, framework));
+      }
+
+      const documentsList = await db
+        .select({ documents })
+        .from(documents)
+        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
+        .where(and(...conditions))
+        .orderBy(desc(documents.updatedAt))
+        .limit(limit)
+        .offset(offset)
+        .then((results) => results.map((r) => r.documents));
+
+      const [{ total }] = await db
+        .select({ total: count() })
+        .from(documents)
+        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
+        .where(and(...conditions));
+
+      res.json({
+        success: true,
+        data: {
+          documents: documentsList,
+          pagination: {
+            total,
+            limit,
+            offset,
+            hasMore: offset + documentsList.length < total,
+          },
+        },
+      });
+    })
+  );
 
   /**
    * @openapi
@@ -94,7 +131,7 @@ export function registerAuditorRoutes(app: Router) {
    *     tags: [Auditor]
    *     summary: Get compliance overview for auditor
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     responses:
    *       200:
    *         description: Compliance overview
@@ -104,22 +141,20 @@ export function registerAuditorRoutes(app: Router) {
   router.get('/overview', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
     const organizationId = req.organizationId!;
 
-    // Get document statistics by status
     const documentStats = await db
       .select({
         status: documents.status,
-        count: count()
+        count: count(),
       })
       .from(documents)
       .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
       .where(eq(companyProfiles.organizationId, organizationId))
       .groupBy(documents.status);
 
-    // Get approval statistics
     const approvalStats = await db
       .select({
         status: documentApprovals.status,
-        count: count()
+        count: count(),
       })
       .from(documentApprovals)
       .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
@@ -127,26 +162,23 @@ export function registerAuditorRoutes(app: Router) {
       .where(eq(companyProfiles.organizationId, organizationId))
       .groupBy(documentApprovals.status);
 
-    // Get gap analysis reports count
     const [{ gapReportsCount }] = await db
       .select({ gapReportsCount: count() })
       .from(gapAnalysisReports)
       .where(eq(gapAnalysisReports.organizationId, organizationId));
 
-    // Get documents by framework
     const frameworkStats = await db
       .select({
         framework: documents.framework,
-        count: count()
+        count: count(),
       })
       .from(documents)
       .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
       .where(eq(companyProfiles.organizationId, organizationId))
       .groupBy(documents.framework);
 
-    // Calculate overall compliance percentage (documents with status 'approved')
     const totalDocs = documentStats.reduce((sum, stat) => sum + stat.count, 0);
-    const approvedDocs = documentStats.find(s => s.status === 'approved')?.count || 0;
+    const approvedDocs = documentStats.find((s) => s.status === 'approved')?.count || 0;
     const compliancePercentage = totalDocs > 0 ? Math.round((approvedDocs / totalDocs) * 100) : 0;
 
     res.json({
@@ -157,8 +189,8 @@ export function registerAuditorRoutes(app: Router) {
         documentsByStatus: documentStats,
         approvalsByStatus: approvalStats,
         gapAnalysisReports: gapReportsCount,
-        documentsByFramework: frameworkStats
-      }
+        documentsByFramework: frameworkStats,
+      },
     });
   }));
 
@@ -169,107 +201,113 @@ export function registerAuditorRoutes(app: Router) {
    *     tags: [Auditor]
    *     summary: Export audit reports
    *     security:
-   *       - sessionAuth: []
+   *       - cookieAuth: []
    *     responses:
    *       200:
    *         description: Audit report exported
    *       401:
    *         description: Unauthorized
    */
-  router.get('/export', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const { format = 'json', framework } = req.query;
-    const organizationId = req.organizationId!;
+  router.get(
+    '/export',
+    isAuthenticated,
+    requireOrganization,
+    validateInput(auditorExportQuerySchema, { source: 'query' }),
+    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+      const validated = (res.locals.validated?.query ?? req.query) as z.infer<
+        typeof auditorExportQuerySchema
+      >;
+      const format = validated.format ?? 'json';
+      const framework = validated.framework;
+      const organizationId = req.organizationId!;
 
-    // Get all documents
-    let whereClause = eq(companyProfiles.organizationId, organizationId);
-    if (framework) {
-      whereClause = and(whereClause, eq(documents.framework, framework as string)) as any;
-    }
-
-    const allDocuments = await db.select({ documents }).from(documents)
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(whereClause)
-      .orderBy(desc(documents.updatedAt))
-      .then(results => results.map(r => r.documents));
-
-    // Get all approvals
-    const allApprovals = await db
-      .select({ document_approvals: documentApprovals })
-      .from(documentApprovals)
-      .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(eq(companyProfiles.organizationId, organizationId))
-      .orderBy(desc(documentApprovals.createdAt))
-      .then(results => results.map(r => r.document_approvals));
-
-    // Generate export data
-    const exportData = {
-      exportDate: new Date().toISOString(),
-      framework: framework || 'All',
-      documents: allDocuments,
-      approvals: allApprovals,
-      summary: {
-        totalDocuments: allDocuments.length,
-        totalApprovals: allApprovals.length,
-        documentsByStatus: allDocuments.reduce((acc, doc) => {
-          acc[doc.status] = (acc[doc.status] || 0) + 1;
-          return acc;
-        }, {} as Record<string, number>)
+      const docConditions = [eq(companyProfiles.organizationId, organizationId)];
+      if (framework) {
+        docConditions.push(eq(documents.framework, framework));
       }
-    };
 
-    // Return based on format
-    if (format === 'json') {
-      res.json({
-        success: true,
-        data: exportData
-      });
-    } else if (format === 'csv') {
-      const documentRows = allDocuments.map((doc) => ({
-        id: doc.id,
-        title: doc.title,
-        framework: doc.framework,
-        category: doc.category,
-        status: doc.status,
-        aiGenerated: doc.aiGenerated,
-        updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : '',
-      }));
-      const approvalRows = allApprovals.map((approval) => ({
-        id: approval.id,
-        documentId: approval.documentId,
-        status: approval.status,
-        requestedBy: approval.requestedBy,
-        approvedAt: approval.approvedAt ? new Date(approval.approvedAt).toISOString() : '',
-        createdAt: approval.createdAt ? new Date(approval.createdAt).toISOString() : '',
-      }));
+      const allDocuments = await db
+        .select({ documents })
+        .from(documents)
+        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
+        .where(and(...docConditions))
+        .orderBy(desc(documents.updatedAt))
+        .then((results) => results.map((r) => r.documents));
 
-      const csvPayload = [
-        '# Audit Export',
-        `exportDate,${escapeCsvValue(exportData.exportDate)}`,
-        `framework,${escapeCsvValue(exportData.framework)}`,
-        `totalDocuments,${exportData.summary.totalDocuments}`,
-        `totalApprovals,${exportData.summary.totalApprovals}`,
-        '',
-        '# Documents',
-        convertRowsToCsv(documentRows),
-        '',
-        '# Approvals',
-        convertRowsToCsv(approvalRows),
-      ]
-        .filter((line) => line.length > 0)
-        .join('\n');
+      const allApprovals = await db
+        .select({ document_approvals: documentApprovals })
+        .from(documentApprovals)
+        .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
+        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
+        .where(eq(companyProfiles.organizationId, organizationId))
+        .orderBy(desc(documentApprovals.createdAt))
+        .then((results) => results.map((r) => r.document_approvals));
 
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="audit-export-${timestamp}.csv"`);
-      res.send(csvPayload);
-    } else {
-      res.status(400).json({
-        success: false,
-        error: `Export format '${format}' is not supported`,
-      });
-    }
-  }));
+      const exportData = {
+        exportDate: new Date().toISOString(),
+        framework: framework || 'All',
+        documents: allDocuments,
+        approvals: allApprovals,
+        summary: {
+          totalDocuments: allDocuments.length,
+          totalApprovals: allApprovals.length,
+          documentsByStatus: allDocuments.reduce((acc, doc) => {
+            acc[doc.status] = (acc[doc.status] || 0) + 1;
+            return acc;
+          }, {} as Record<string, number>),
+        },
+      };
+
+      if (format === 'json') {
+        res.json({
+          success: true,
+          data: exportData,
+        });
+      } else if (format === 'csv') {
+        const documentRows = allDocuments.map((doc) => ({
+          id: doc.id,
+          title: doc.title,
+          framework: doc.framework,
+          category: doc.category,
+          status: doc.status,
+          aiGenerated: doc.aiGenerated,
+          updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : '',
+        }));
+        const approvalRows = allApprovals.map((approval) => ({
+          id: approval.id,
+          documentId: approval.documentId,
+          status: approval.status,
+          requestedBy: approval.requestedBy,
+          approvedAt: approval.approvedAt ? new Date(approval.approvedAt).toISOString() : '',
+          createdAt: approval.createdAt ? new Date(approval.createdAt).toISOString() : '',
+        }));
+
+        const csvPayload = [
+          '# Audit Export',
+          `exportDate,${escapeCsvValue(exportData.exportDate)}`,
+          `framework,${escapeCsvValue(exportData.framework)}`,
+          `totalDocuments,${exportData.summary.totalDocuments}`,
+          `totalApprovals,${exportData.summary.totalApprovals}`,
+          '',
+          '# Documents',
+          convertRowsToCsv(documentRows),
+          '',
+          '# Approvals',
+          convertRowsToCsv(approvalRows),
+        ]
+          .filter((line) => line.length > 0)
+          .join('\n');
+
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="audit-export-${timestamp}.csv"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(csvPayload);
+      } else {
+        throw new ValidationError(`Export format '${format}' is not supported`);
+      }
+    })
+  );
 
   app.use('/api/auditor', router);
 }

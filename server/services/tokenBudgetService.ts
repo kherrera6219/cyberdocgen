@@ -1,4 +1,4 @@
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, or, sql, type SQL } from "drizzle-orm";
 import { aiUsageDisclosures } from "@shared/schema";
 import { db } from "../db";
 import { logger } from "../utils/logger";
@@ -18,11 +18,6 @@ export interface TokenBudgetCheckResult {
   projectedOrgDailyTokens?: number;
   projectedUserMonthlyCostUsd?: number;
   projectedOrgMonthlyCostUsd?: number;
-}
-
-interface UsageAggregate {
-  tokens: number;
-  costUsd: number;
 }
 
 type BudgetEnvName =
@@ -69,69 +64,72 @@ function toNumber(value: unknown): number {
   return 0;
 }
 
+function shouldFailClosedOnBudgetError(): boolean {
+  const explicit = process.env.TOKEN_BUDGET_FAIL_CLOSED?.toLowerCase();
+  if (explicit === "true") {
+    return true;
+  }
+  if (explicit === "false") {
+    return false;
+  }
+  return process.env.NODE_ENV === "production";
+}
+
 class TokenBudgetService {
   private readonly userDailyTokenBudget = readNumericBudget("AI_TOKEN_BUDGET_USER_DAILY", 200000);
   private readonly orgDailyTokenBudget = readNumericBudget("AI_TOKEN_BUDGET_ORG_DAILY", 2000000);
   private readonly userMonthlyCostBudget = readNumericBudget("AI_COST_BUDGET_USER_MONTHLY_USD", 100);
   private readonly orgMonthlyCostBudget = readNumericBudget("AI_COST_BUDGET_ORG_MONTHLY_USD", 1000);
 
-  private async getUserDailyUsage(userId: string, startDate: Date): Promise<UsageAggregate> {
+  /**
+   * Single conditional-aggregation query computing user daily/monthly and org daily/monthly
+   * usage in 1 DB round-trip instead of 4 sequential SUM() queries (PS-H6).
+   */
+  private async getCombinedUsage(
+    userId: string | undefined,
+    organizationId: string | undefined,
+    dayStart: Date,
+    monthStart: Date
+  ): Promise<{
+    userDailyTokens: number;
+    userMonthlyCostUsd: number;
+    orgDailyTokens: number;
+    orgMonthlyCostUsd: number;
+  }> {
+    const scopePredicates: SQL[] = [];
+    if (userId) {
+      scopePredicates.push(eq(aiUsageDisclosures.userId, userId));
+    }
+    if (organizationId) {
+      scopePredicates.push(eq(aiUsageDisclosures.organizationId, organizationId));
+    }
+
+    const scopeFilter =
+      scopePredicates.length === 1 ? scopePredicates[0] : or(...scopePredicates);
+
     const [row] = await db
       .select({
-        tokens: sql<number>`coalesce(sum(${aiUsageDisclosures.tokensUsed}), 0)`,
-        costUsd: sql<number>`coalesce(sum(${aiUsageDisclosures.costEstimate}), 0)`,
+        userDailyTokens: userId
+          ? sql<number>`coalesce(sum(case when ${aiUsageDisclosures.userId} = ${userId} and ${aiUsageDisclosures.createdAt} >= ${dayStart} then ${aiUsageDisclosures.tokensUsed} else 0 end), 0)`
+          : sql<number>`0`,
+        userMonthlyCostUsd: userId
+          ? sql<number>`coalesce(sum(case when ${aiUsageDisclosures.userId} = ${userId} then ${aiUsageDisclosures.costEstimate} else 0 end), 0)`
+          : sql<number>`0`,
+        orgDailyTokens: organizationId
+          ? sql<number>`coalesce(sum(case when ${aiUsageDisclosures.organizationId} = ${organizationId} and ${aiUsageDisclosures.createdAt} >= ${dayStart} then ${aiUsageDisclosures.tokensUsed} else 0 end), 0)`
+          : sql<number>`0`,
+        orgMonthlyCostUsd: organizationId
+          ? sql<number>`coalesce(sum(case when ${aiUsageDisclosures.organizationId} = ${organizationId} then ${aiUsageDisclosures.costEstimate} else 0 end), 0)`
+          : sql<number>`0`,
       })
       .from(aiUsageDisclosures)
-      .where(and(eq(aiUsageDisclosures.userId, userId), gte(aiUsageDisclosures.createdAt, startDate)));
+      .where(and(gte(aiUsageDisclosures.createdAt, monthStart), scopeFilter));
 
     return {
-      tokens: toNumber(row?.tokens),
-      costUsd: toNumber(row?.costUsd),
-    };
-  }
-
-  private async getOrganizationDailyUsage(organizationId: string, startDate: Date): Promise<UsageAggregate> {
-    const [row] = await db
-      .select({
-        tokens: sql<number>`coalesce(sum(${aiUsageDisclosures.tokensUsed}), 0)`,
-        costUsd: sql<number>`coalesce(sum(${aiUsageDisclosures.costEstimate}), 0)`,
-      })
-      .from(aiUsageDisclosures)
-      .where(and(eq(aiUsageDisclosures.organizationId, organizationId), gte(aiUsageDisclosures.createdAt, startDate)));
-
-    return {
-      tokens: toNumber(row?.tokens),
-      costUsd: toNumber(row?.costUsd),
-    };
-  }
-
-  private async getUserMonthlyUsage(userId: string, startDate: Date): Promise<UsageAggregate> {
-    const [row] = await db
-      .select({
-        tokens: sql<number>`coalesce(sum(${aiUsageDisclosures.tokensUsed}), 0)`,
-        costUsd: sql<number>`coalesce(sum(${aiUsageDisclosures.costEstimate}), 0)`,
-      })
-      .from(aiUsageDisclosures)
-      .where(and(eq(aiUsageDisclosures.userId, userId), gte(aiUsageDisclosures.createdAt, startDate)));
-
-    return {
-      tokens: toNumber(row?.tokens),
-      costUsd: toNumber(row?.costUsd),
-    };
-  }
-
-  private async getOrganizationMonthlyUsage(organizationId: string, startDate: Date): Promise<UsageAggregate> {
-    const [row] = await db
-      .select({
-        tokens: sql<number>`coalesce(sum(${aiUsageDisclosures.tokensUsed}), 0)`,
-        costUsd: sql<number>`coalesce(sum(${aiUsageDisclosures.costEstimate}), 0)`,
-      })
-      .from(aiUsageDisclosures)
-      .where(and(eq(aiUsageDisclosures.organizationId, organizationId), gte(aiUsageDisclosures.createdAt, startDate)));
-
-    return {
-      tokens: toNumber(row?.tokens),
-      costUsd: toNumber(row?.costUsd),
+      userDailyTokens: toNumber(row?.userDailyTokens),
+      userMonthlyCostUsd: toNumber(row?.userMonthlyCostUsd),
+      orgDailyTokens: toNumber(row?.orgDailyTokens),
+      orgMonthlyCostUsd: toNumber(row?.orgMonthlyCostUsd),
     };
   }
 
@@ -151,16 +149,21 @@ class TokenBudgetService {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
     try {
+      const usage = await this.getCombinedUsage(
+        input.userId,
+        input.organizationId,
+        dayStart,
+        monthStart
+      );
+
       let projectedUserDailyTokens: number | undefined;
       let projectedOrgDailyTokens: number | undefined;
       let projectedUserMonthlyCostUsd: number | undefined;
       let projectedOrgMonthlyCostUsd: number | undefined;
 
       if (input.userId) {
-        const userDaily = await this.getUserDailyUsage(input.userId, dayStart);
-        const userMonthly = await this.getUserMonthlyUsage(input.userId, monthStart);
-        projectedUserDailyTokens = userDaily.tokens + input.estimatedTokens;
-        projectedUserMonthlyCostUsd = userMonthly.costUsd + input.estimatedCostUsd;
+        projectedUserDailyTokens = usage.userDailyTokens + input.estimatedTokens;
+        projectedUserMonthlyCostUsd = usage.userMonthlyCostUsd + input.estimatedCostUsd;
 
         if (projectedUserDailyTokens > this.userDailyTokenBudget) {
           return {
@@ -182,10 +185,8 @@ class TokenBudgetService {
       }
 
       if (input.organizationId) {
-        const orgDaily = await this.getOrganizationDailyUsage(input.organizationId, dayStart);
-        const orgMonthly = await this.getOrganizationMonthlyUsage(input.organizationId, monthStart);
-        projectedOrgDailyTokens = orgDaily.tokens + input.estimatedTokens;
-        projectedOrgMonthlyCostUsd = orgMonthly.costUsd + input.estimatedCostUsd;
+        projectedOrgDailyTokens = usage.orgDailyTokens + input.estimatedTokens;
+        projectedOrgMonthlyCostUsd = usage.orgMonthlyCostUsd + input.estimatedCostUsd;
 
         if (projectedOrgDailyTokens > this.orgDailyTokenBudget) {
           return {
@@ -214,10 +215,20 @@ class TokenBudgetService {
         projectedOrgMonthlyCostUsd,
       };
     } catch (error) {
-      logger.warn("Token budget enforcement skipped due to evaluation error", {
-        error: error instanceof Error ? error.message : String(error),
-        actionType: input.actionType,
-      });
+      const failClosed = shouldFailClosedOnBudgetError();
+      logger.warn(
+        failClosed
+          ? "Token budget enforcement failed closed due to evaluation error"
+          : "Token budget enforcement skipped due to evaluation error",
+        {
+          error: error instanceof Error ? error.message : String(error),
+          actionType: input.actionType,
+          failClosed,
+        }
+      );
+      if (failClosed) {
+        return { allowed: false, reason: "budget_evaluation_failed_closed" };
+      }
       return { allowed: true, reason: "budget_evaluation_failed_open" };
     }
   }

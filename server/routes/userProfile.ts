@@ -4,11 +4,12 @@ import { z } from 'zod';
 import { db } from '../db';
 import { users } from '@shared/schema';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
+import { sanitizeUser } from '../repositories/utils';
 import { logger } from '../utils/logger';
-import { 
-  secureHandler, 
+import {
+  secureHandler,
   validateInput,
-  NotFoundError 
+  NotFoundError,
 } from '../utils/errorHandling';
 import { type MultiTenantRequest } from '../middleware/multiTenant';
 
@@ -71,13 +72,13 @@ router.get('/me', isAuthenticated, secureHandler(async (req: MultiTenantRequest,
     .limit(1);
 
   if (!user) {
-    throw new NotFoundError("User not found");
+    throw new NotFoundError('User not found');
   }
   res.json({ success: true, data: user });
 }));
 
 /**
- * Update user profile
+ * Update user profile — strips passwordHash & internal lockout fields via sanitizeUser (SEC-H04)
  */
 router.patch('/me', isAuthenticated, validateInput(updateProfileSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
@@ -101,10 +102,11 @@ router.patch('/me', isAuthenticated, validateInput(updateProfileSchema), secureH
     .returning();
 
   if (!updated) {
-    throw new NotFoundError("User not found");
+    throw new NotFoundError('User not found');
   }
+
   logger.info('User profile updated', { userId });
-  res.json({ success: true, data: updated });
+  res.json({ success: true, data: sanitizeUser(updated) });
 }, { audit: { action: 'update', entityType: 'userProfile' } }));
 
 /**
@@ -113,9 +115,13 @@ router.patch('/me', isAuthenticated, validateInput(updateProfileSchema), secureH
 router.patch('/me/preferences', isAuthenticated, validateInput(profilePreferencesSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  const [user] = await db
+    .select({ id: users.id, profilePreferences: users.profilePreferences })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
   if (!user) {
-    throw new NotFoundError("User not found");
+    throw new NotFoundError('User not found');
   }
 
   const currentPrefs = user.profilePreferences || {};
@@ -125,7 +131,7 @@ router.patch('/me/preferences', isAuthenticated, validateInput(profilePreference
     .update(users)
     .set({ profilePreferences: newPrefs, updatedAt: new Date() })
     .where(eq(users.id, userId))
-    .returning();
+    .returning({ profilePreferences: users.profilePreferences });
 
   res.json({ success: true, data: { profilePreferences: updated.profilePreferences } });
 }, { audit: { action: 'update', entityType: 'userPreferences' } }));
@@ -136,9 +142,13 @@ router.patch('/me/preferences', isAuthenticated, validateInput(profilePreference
 router.patch('/me/notifications', isAuthenticated, validateInput(notificationSettingsSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  const [user] = await db
+    .select({ id: users.id, notificationSettings: users.notificationSettings })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
   if (!user) {
-    throw new NotFoundError("User not found");
+    throw new NotFoundError('User not found');
   }
 
   const currentSettings = user.notificationSettings || {};
@@ -148,7 +158,7 @@ router.patch('/me/notifications', isAuthenticated, validateInput(notificationSet
     .update(users)
     .set({ notificationSettings: newSettings, updatedAt: new Date() })
     .where(eq(users.id, userId))
-    .returning();
+    .returning({ notificationSettings: users.notificationSettings });
 
   res.json({ success: true, data: { notificationSettings: updated.notificationSettings } });
 }, { audit: { action: 'update', entityType: 'notificationSettings' } }));

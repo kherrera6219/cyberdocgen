@@ -1,14 +1,22 @@
-import { motion, HTMLMotionProps, AnimatePresence } from "framer-motion";
+import { motion, HTMLMotionProps, AnimatePresence, type Transition } from "framer-motion";
 import React from "react";
 
 /**
  * Accessible Motion Primitives
- * 
- * These components wrap Framer Motion to automatically:
- * 1. Respect prefers-reduced-motion via CSS variables
- * 2. Use centralized design tokens for durations and easings
+ *
+ * These components wrap Framer Motion to:
+ * 1. Respect prefers-reduced-motion via App-level <MotionConfig reducedMotion="user">
+ * 2. Use valid numeric durations and cubic-bezier easing curves
  * 3. Provide a consistent API for common enterprise animations
  */
+
+export const MOTION_DURATIONS = {
+  fast: 0.12,
+  medium: 0.2,
+  slow: 0.35,
+} as const;
+
+export const MOTION_EASE_STANDARD: [number, number, number, number] = [0.2, 0.8, 0.2, 1];
 
 // Motion variant presets
 const variants = {
@@ -29,9 +37,9 @@ const variants = {
   },
 };
 
-const transition = {
-  duration: "var(--motion-duration-medium)",
-  ease: "var(--motion-ease-standard)",
+const defaultTransition: Transition = {
+  duration: MOTION_DURATIONS.medium,
+  ease: MOTION_EASE_STANDARD,
 };
 
 interface MotionProps extends HTMLMotionProps<"div"> {
@@ -52,7 +60,7 @@ export const Motion = React.forwardRef<HTMLDivElement, MotionProps>(
         animate="animate"
         exit="exit"
         variants={selectedVariant}
-        transition={{ ...transition, ...customTransition }}
+        transition={{ ...defaultTransition, ...customTransition }}
         {...props}
       >
         {children}

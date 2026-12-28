@@ -1,18 +1,24 @@
 import { Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
+import { LRUCache } from 'lru-cache';
 import { logger } from '../utils/logger';
+import { globalErrorHandler as canonicalGlobalErrorHandler } from '../utils/errorHandling';
+import { healthCheckHandler } from '../utils/health';
+import { securityHeaders as canonicalSecurityHeaders } from './security';
 
-// Error sanitization for production
+/**
+ * Sanitize error messages for production responses.
+ */
 export function sanitizeError(error: any): { message: string; code?: string } {
   const isDevelopment = process.env.NODE_ENV === 'development';
-  
+
   if (isDevelopment) {
     return {
-      message: error.message || 'Internal server error',
-      code: error.code,
+      message: error?.message || 'Internal server error',
+      code: error?.code,
     };
   }
 
-  // In production, only expose safe error messages
   const safeErrors = new Map<string, string>([
     ['ValidationError', 'Invalid input data'],
     ['UnauthorizedError', 'Authentication required'],
@@ -22,111 +28,51 @@ export function sanitizeError(error: any): { message: string; code?: string } {
     ['RateLimitError', 'Too many requests'],
   ]);
 
-  const errorType = error.constructor.name;
+  const errorType = error?.constructor?.name || '';
   return {
     message: safeErrors.get(errorType) || 'Internal server error',
-    code: error.code && ['VALIDATION_ERROR', 'AUTH_ERROR'].includes(error.code) ? error.code : undefined,
+    code: error?.code && ['VALIDATION_ERROR', 'AUTH_ERROR'].includes(error.code) ? error.code : undefined,
   };
 }
 
-// Global error handler
-export function globalErrorHandler(
-  error: any,
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void {
-  const requestId = req.headers['x-request-id'] as string;
-  const userId = (req as any)?.user?.claims?.sub;
+/**
+ * Delegates directly to canonical sanitized `globalErrorHandler` without logging raw req.body/req.headers (OBS-08, EHR-01).
+ */
+export const globalErrorHandler = canonicalGlobalErrorHandler;
 
-  // Log the full error for internal tracking
-  logger.error('Unhandled error', {
-    error: error.message,
-    stack: error.stack,
-    requestId,
-    userId,
-    url: req.url,
-    method: req.method,
-    body: req.body,
-    headers: req.headers,
-  }, req);
-
-  // Send sanitized error to client
-  const sanitized = sanitizeError(error);
-  const statusCode = error.statusCode || error.status || 500;
-
-  res.status(statusCode).json({
-    success: false,
-    error: sanitized.message,
-    code: sanitized.code,
-    requestId,
-    timestamp: new Date().toISOString(),
-  });
-}
-
-// Request ID middleware
+/**
+ * Request ID middleware using cryptographically secure `crypto.randomUUID()` (SEC-L02).
+ */
 export function requestIdMiddleware(req: Request, res: Response, next: NextFunction): void {
-  const requestId = req.headers['x-request-id'] as string || 
-    `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-  
+  const headerId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
+  const requestId = req.requestId || headerId || crypto.randomUUID();
+
+  req.requestId = requestId;
   req.headers['x-request-id'] = requestId;
   res.setHeader('X-Request-ID', requestId);
-  
+
   next();
 }
 
-// Response caching middleware
-export function cacheMiddleware(duration: number = 300) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    if (req.method !== 'GET') {
-      return next();
-    }
-
-    const cacheKey = `${req.originalUrl}_${(req as any)?.user?.claims?.sub || 'anonymous'}`;
-    
-    // Simple in-memory cache (in production, use Redis)
-    const cachedResponse = cache.get(cacheKey);
-    if (cachedResponse) {
-      res.setHeader('X-Cache', 'HIT');
-      res.json(cachedResponse);
-      return;
-    }
-
-    // Override res.json to cache the response
-    const originalJson = res.json;
-    res.json = function(data: any) {
-      if (res.statusCode === 200) {
-        cache.set(cacheKey, data, duration);
-        res.setHeader('X-Cache', 'MISS');
-      }
-      return originalJson.call(this, data);
-    };
-
-    next();
-  };
-}
-
-// Simple in-memory cache (replace with Redis in production)
+/**
+ * Bounded LRU response cache preventing heap exhaustion & cross-tenant poisoning (PS-H4, CRM-07).
+ */
 class SimpleCache {
-  private store = new Map<string, { data: any; expires: number }>();
+  private store = new LRUCache<string, { value: unknown }>({
+    max: 500,
+    ttl: 5 * 60 * 1000, // default 5 minutes
+  });
 
   get(key: string): any {
-    const item = this.store.get(key);
-    if (!item || item.expires < Date.now()) {
-      this.store.delete(key);
-      return null;
-    }
-    return item.data;
+    const entry = this.store.get(key);
+    return entry === undefined ? null : entry.value;
   }
 
   set(key: string, data: any, ttlSeconds: number): void {
-    this.store.set(key, {
-      data,
-      expires: Date.now() + (ttlSeconds * 1000),
-    });
+    const ttlMs = Math.max(1, Math.floor(ttlSeconds * 1000));
+    this.store.set(key, { value: data }, { ttl: ttlMs });
   }
 
-  // Invalidate cache entries by pattern (prefix matching)
   invalidateByPattern(pattern: string): number {
     let invalidated = 0;
     for (const key of this.store.keys()) {
@@ -138,7 +84,6 @@ class SimpleCache {
     return invalidated;
   }
 
-  // Invalidate specific key
   invalidate(key: string): boolean {
     return this.store.delete(key);
   }
@@ -147,68 +92,82 @@ class SimpleCache {
     this.store.clear();
   }
 
-  // Get cache stats for monitoring
-  getStats(): { size: number; keys: string[] } {
+  getStats(): { size: number; max: number; keys: string[] } {
     return {
       size: this.store.size,
-      keys: Array.from(this.store.keys())
+      max: this.store.max,
+      keys: Array.from(this.store.keys()),
     };
   }
 }
 
 const cache = new SimpleCache();
 
-// Export cache for use in routes
-export { cache };
+/**
+ * Tenant-isolated response caching middleware (PS-H4).
+ * Includes `organizationId` and `userId` in every cache key so multi-org users
+ * switching `X-Organization-Id` can never receive cross-tenant cached responses.
+ */
+export function cacheMiddleware(duration: number = 300) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method !== 'GET') {
+      return next();
+    }
 
-// Health check endpoint
-export function healthCheck(req: Request, res: Response): void {
-  const health = {
-    status: 'healthy',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-    memory: process.memoryUsage(),
-    version: process.env.npm_package_version || '1.0.0',
-    environment: process.env.NODE_ENV || 'development',
-    database: 'connected', // Add actual database health check
-    objectStorage: 'connected', // Add actual object storage health check
+    const orgId = req.organizationId || 'no-org';
+    const userId = req.user?.claims?.sub || (req.user?.id !== undefined ? String(req.user.id) : undefined) || req.session?.userId || 'anonymous';
+    const cacheKey = `${orgId}:${userId}:${req.originalUrl}`;
+
+    const cachedResponse = cache.get(cacheKey);
+    if (cachedResponse !== null) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cachedResponse);
+      return;
+    }
+
+    const originalJson = res.json;
+    res.json = function (data: any) {
+      if (res.statusCode === 200) {
+        cache.set(cacheKey, data, duration);
+        res.setHeader('X-Cache', 'MISS');
+      }
+      return originalJson.call(this, data);
+    };
+
+    next();
   };
-
-  res.json(health);
 }
 
-// Graceful shutdown handler
-export function setupGracefulShutdown(server: any): void {
+export { cache };
+
+/**
+ * Delegates to canonical health check handler (removes hardcoded stub).
+ */
+export const healthCheck = healthCheckHandler;
+
+/**
+ * Delegates to canonical security headers middleware.
+ */
+export const securityHeaders = canonicalSecurityHeaders;
+
+/**
+ * Kept as compatibility export; primary shutdown coordination lives in `server/index.ts`.
+ */
+export function setupGracefulShutdown(server: { close: (cb?: () => void) => void }): void {
   const shutdown = (signal: string) => {
     logger.info(`Received ${signal}, shutting down gracefully`);
-    
     server.close(() => {
       logger.info('Server closed');
       process.exit(0);
     });
 
-    // Force shutdown after 30 seconds
-    setTimeout(() => {
+    const forceTimer = setTimeout(() => {
       logger.error('Forced shutdown after timeout');
       process.exit(1);
-    }, 30000);
+    }, 25_000);
+    forceTimer.unref?.();
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
-}
-
-// Security headers middleware
-export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  
-  if (process.env.NODE_ENV === 'production') {
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  }
-  
-  next();
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }

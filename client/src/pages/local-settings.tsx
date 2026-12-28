@@ -38,6 +38,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { toast } from '@/hooks/use-toast';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 
 interface DatabaseInfo {
   path: string;
@@ -162,7 +163,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Backup failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Backup failed: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -181,7 +182,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Maintenance failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Maintenance failed: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -200,7 +201,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Cleanup failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Cleanup failed: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -218,7 +219,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Restore failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Restore failed: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     },
@@ -247,7 +248,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Failed to save network settings: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Failed to save network settings: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     }
@@ -271,7 +272,7 @@ export default function LocalSettingsPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: `Failed to compile diagnostics: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        description: `Failed to compile diagnostics: ${getUserFriendlyErrorMessage(error, 'Please try again.')}`,
         variant: 'destructive',
       });
     }

@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cyberdocgen-pdb
+  namespace: cyberdocgen
+  labels:
+    app: cyberdocgen
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: cyberdocgen

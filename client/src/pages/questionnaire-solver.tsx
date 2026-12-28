@@ -1,10 +1,13 @@
 import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { openExternalUrl } from "@/lib/safeUrl";
+import { formatLocalDateTime } from "@/i18n";
 import { useOrganization } from "@/contexts/OrganizationContext";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -18,7 +21,6 @@ import {
 import { toast } from "@/hooks/use-toast";
 import {
   Brain,
-  Upload,
   FileSpreadsheet,
   Loader2,
   CheckCircle2,
@@ -34,8 +36,6 @@ import {
   CloudUpload,
   AlertTriangle,
 } from "lucide-react";
-
-// ─── Types ────────────────────────────────────────────────────────────────────
 
 interface SolverJob {
   id: string;
@@ -57,8 +57,6 @@ interface QuestionResult {
   citation: string;
 }
 
-// ─── Status Badge ─────────────────────────────────────────────────────────────
-
 function StatusBadge({ status }: { status: SolverJob["status"] }) {
   const cfg = {
     pending: { color: "bg-slate-500/20 text-slate-400 border-slate-500/30", icon: Clock, label: "Pending" },
@@ -69,21 +67,17 @@ function StatusBadge({ status }: { status: SolverJob["status"] }) {
   const Icon = cfg.icon;
   return (
     <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${cfg.color}`}>
-      <Icon className={`w-3.5 h-3.5 ${"spin" in cfg && cfg.spin ? "animate-spin" : ""}`} />
+      <Icon className={`w-3.5 h-3.5 ${"spin" in cfg && cfg.spin ? "animate-spin" : ""}`} aria-hidden="true" />
       {cfg.label}
     </span>
   );
 }
-
-// ─── Confidence Pill ──────────────────────────────────────────────────────────
 
 function ConfidencePill({ score }: { score: number }) {
   const color =
     score >= 80 ? "text-emerald-400" : score >= 60 ? "text-amber-400" : "text-red-400";
   return <span className={`font-bold text-sm ${color}`}>{score}%</span>;
 }
-
-// ─── Drop Zone ────────────────────────────────────────────────────────────────
 
 function DropZone({ onFile }: { onFile: (f: File) => void }) {
   const [dragging, setDragging] = useState(false);
@@ -99,6 +93,15 @@ function DropZone({ onFile }: { onFile: (f: File) => void }) {
   return (
     <div
       id="questionnaire-drop-zone"
+      role="button"
+      tabIndex={0}
+      aria-label="Upload security questionnaire file (CSV, XLSX, or XLS)"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          inputRef.current?.click();
+        }
+      }}
       className={`relative flex flex-col items-center justify-center gap-4 p-12 rounded-3xl border-2 border-dashed transition-all duration-300 cursor-pointer ${
         dragging
           ? "border-indigo-400 bg-indigo-500/10 scale-[1.01]"
@@ -110,7 +113,7 @@ function DropZone({ onFile }: { onFile: (f: File) => void }) {
       onClick={() => inputRef.current?.click()}
     >
       <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 flex items-center justify-center shadow-xl">
-        <CloudUpload className="w-8 h-8 text-white" />
+        <CloudUpload className="w-8 h-8 text-white" aria-hidden="true" />
       </div>
 
       <div className="text-center">
@@ -121,13 +124,13 @@ function DropZone({ onFile }: { onFile: (f: File) => void }) {
       </div>
 
       <div className="flex items-center gap-2 mt-2">
-        <FileSpreadsheet className="w-4 h-4 text-slate-500" />
+        <FileSpreadsheet className="w-4 h-4 text-slate-500" aria-hidden="true" />
         <span className="text-xs text-slate-500">CSV</span>
         <span className="text-xs text-slate-700">•</span>
-        <FileSpreadsheet className="w-4 h-4 text-slate-500" />
+        <FileSpreadsheet className="w-4 h-4 text-slate-500" aria-hidden="true" />
         <span className="text-xs text-slate-500">XLSX</span>
         <span className="text-xs text-slate-700">•</span>
-        <FileSpreadsheet className="w-4 h-4 text-slate-500" />
+        <FileSpreadsheet className="w-4 h-4 text-slate-500" aria-hidden="true" />
         <span className="text-xs text-slate-500">XLS</span>
       </div>
 
@@ -142,8 +145,6 @@ function DropZone({ onFile }: { onFile: (f: File) => void }) {
   );
 }
 
-// ─── Main Page ────────────────────────────────────────────────────────────────
-
 export default function QuestionnaireSolverPage() {
   const { profile } = useOrganization();
   const organizationId = profile?.organizationId;
@@ -151,48 +152,44 @@ export default function QuestionnaireSolverPage() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [expandedJob, setExpandedJob] = useState<string | null>(null);
 
-  // ─── Data Fetching ──────────────────────────────────────────────────────────
-  const { data: jobs = [], isLoading, refetch } = useQuery<SolverJob[]>({
+  const { data: jobs = [], isLoading, isError, error, refetch } = useQuery<SolverJob[]>({
     queryKey: ["questionnaire-solver", organizationId],
-    queryFn: () => apiRequest("/api/questionnaire-solver").then((r) => r.data ?? r),
+    queryFn: () => apiRequest("/api/questionnaire-solver").then((r) => r?.data ?? r ?? []),
     enabled: !!organizationId,
     refetchInterval: (query) => {
-      const jobs = query.state.data;
-      const hasActive = jobs?.some((j) =>
+      const currentJobs = query.state.data;
+      const hasActive = currentJobs?.some((j) =>
         j.status === "pending" || j.status === "processing"
       );
       return hasActive ? 3000 : false;
     },
   });
 
-  // ─── Upload Mutation ────────────────────────────────────────────────────────
   const uploadMutation = useMutation({
     mutationFn: async (file: File) => {
       const formData = new FormData();
       formData.append("file", file);
-      const res = await fetch("/api/questionnaire-solver/upload", {
+      return await apiRequest("/api/questionnaire-solver/upload", {
         method: "POST",
         body: formData,
-        credentials: "include",
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ message: res.statusText }));
-        throw new Error(err.message || "Upload failed");
-      }
-      return res.json();
     },
     onSuccess: (data) => {
+      const resolvedJobId = data?.data?.jobId ?? data?.jobId;
       queryClient.invalidateQueries({ queryKey: ["questionnaire-solver"] });
       toast({
         title: "Questionnaire uploaded",
-        description: `AI solver started — Job ID: ${data.jobId?.slice(0, 8)}...`,
+        description: `AI solver started — Job ID: ${resolvedJobId?.slice(0, 8)}...`,
       });
     },
-    onError: (err: Error) =>
-      toast({ title: "Upload failed", description: err.message, variant: "destructive" }),
+    onError: (err: unknown) =>
+      toast({
+        title: "Upload failed",
+        description: getUserFriendlyErrorMessage(err, "Failed to upload questionnaire."),
+        variant: "destructive",
+      }),
   });
 
-  // ─── Delete Mutation ────────────────────────────────────────────────────────
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiRequest(`/api/questionnaire-solver/${id}`, "DELETE"),
     onSuccess: () => {
@@ -200,16 +197,18 @@ export default function QuestionnaireSolverPage() {
       setDeleteId(null);
       toast({ title: "Job deleted" });
     },
-    onError: () =>
-      toast({ title: "Error", description: "Failed to delete solver job.", variant: "destructive" }),
+    onError: (err: unknown) =>
+      toast({
+        title: "Error",
+        description: getUserFriendlyErrorMessage(err, "Failed to delete solver job."),
+        variant: "destructive",
+      }),
   });
 
-  // ─── Download Handler ───────────────────────────────────────────────────────
   const handleDownload = (jobId: string) => {
-    window.open(`/api/questionnaire-solver/${jobId}/download`, "_blank");
+    openExternalUrl(`/api/questionnaire-solver/${encodeURIComponent(jobId)}/download`);
   };
 
-  // ─── Stats ──────────────────────────────────────────────────────────────────
   const completedJobs = jobs.filter((j) => j.status === "completed");
   const avgConfidence = completedJobs.length > 0
     ? Math.round(completedJobs.reduce((s, j) => s + parseFloat(j.averageConfidenceScore || "0"), 0) / completedJobs.length)
@@ -218,12 +217,12 @@ export default function QuestionnaireSolverPage() {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 p-6">
-      {/* ── Header ─────────────────────────────────────────────────────────── */}
+      {/* Header */}
       <div className="flex items-center justify-between mb-8">
         <div>
           <h1 className="text-3xl font-extrabold text-white flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center shadow-lg">
-              <Brain className="w-5 h-5 text-white" />
+              <Brain className="w-5 h-5 text-white" aria-hidden="true" />
             </div>
             AI Questionnaire Solver
           </h1>
@@ -234,14 +233,15 @@ export default function QuestionnaireSolverPage() {
         <Button
           id="questionnaire-refresh-btn"
           variant="ghost"
+          aria-label="Refresh solver jobs"
           onClick={() => refetch()}
           className="text-slate-400 hover:text-white"
         >
-          <RefreshCw className="w-4 h-4" />
+          <RefreshCw className="w-4 h-4" aria-hidden="true" />
         </Button>
       </div>
 
-      {/* ── Summary Cards ───────────────────────────────────────────────────── */}
+      {/* Summary Cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 gap-4 mb-8">
         {[
           { label: "Total Jobs", value: jobs.length, icon: FileQuestion, color: "from-indigo-600 to-indigo-400" },
@@ -253,7 +253,7 @@ export default function QuestionnaireSolverPage() {
             className="relative overflow-hidden rounded-2xl bg-white/5 border border-white/10 p-5 backdrop-blur-sm"
           >
             <div className={`absolute top-3 right-3 w-9 h-9 rounded-xl bg-gradient-to-br ${card.color} flex items-center justify-center opacity-80`}>
-              <card.icon className="w-4.5 h-4.5 text-white" />
+              <card.icon className="w-4.5 h-4.5 text-white" aria-hidden="true" />
             </div>
             <div className="text-3xl font-black text-white">{card.value}</div>
             <div className="text-xs font-semibold text-slate-400 mt-1">{card.label}</div>
@@ -261,11 +261,11 @@ export default function QuestionnaireSolverPage() {
         ))}
       </div>
 
-      {/* ── Upload Zone ─────────────────────────────────────────────────────── */}
+      {/* Upload Zone */}
       <div className="mb-8">
         {uploadMutation.isPending ? (
           <div className="flex flex-col items-center justify-center gap-4 p-12 rounded-3xl border-2 border-indigo-500/40 bg-indigo-500/5">
-            <Loader2 className="w-10 h-10 text-indigo-400 animate-spin" />
+            <Loader2 className="w-10 h-10 text-indigo-400 animate-spin" aria-hidden="true" />
             <p className="text-white font-semibold">Uploading &amp; starting AI solver...</p>
             <p className="text-slate-400 text-sm">This may take a minute depending on file size.</p>
           </div>
@@ -274,21 +274,27 @@ export default function QuestionnaireSolverPage() {
         )}
       </div>
 
-      {/* ── Jobs List ───────────────────────────────────────────────────────── */}
+      {/* Jobs List */}
       <div>
         <h2 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-          <Sparkles className="w-5 h-5 text-violet-400" />
+          <Sparkles className="w-5 h-5 text-violet-400" aria-hidden="true" />
           Solver Jobs
         </h2>
 
-        {isLoading ? (
+        {isError ? (
+          <ErrorCard
+            title="Failed to load solver jobs"
+            message={getUserFriendlyErrorMessage(error, "Unable to load questionnaire solver jobs.")}
+            onRetry={() => refetch()}
+          />
+        ) : isLoading ? (
           <div className="text-center py-16 text-slate-500">
-            <Loader2 className="w-8 h-8 animate-spin mx-auto mb-3" />
+            <Loader2 className="w-8 h-8 animate-spin mx-auto mb-3" aria-hidden="true" />
             Loading jobs...
           </div>
         ) : jobs.length === 0 ? (
           <div className="text-center py-16">
-            <Brain className="w-12 h-12 text-slate-700 mx-auto mb-4" />
+            <Brain className="w-12 h-12 text-slate-700 mx-auto mb-4" aria-hidden="true" />
             <p className="text-slate-500 text-lg font-semibold">No solver jobs yet</p>
             <p className="text-slate-600 text-sm mt-1">
               Upload a CSV or XLSX questionnaire to get started.
@@ -315,12 +321,12 @@ export default function QuestionnaireSolverPage() {
                   >
                     <div className="flex items-start gap-4">
                       <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-700 to-indigo-700 flex items-center justify-center flex-shrink-0">
-                        <FileSpreadsheet className="w-5 h-5 text-white" />
+                        <FileSpreadsheet className="w-5 h-5 text-white" aria-hidden="true" />
                       </div>
                       <div>
                         <div className="text-white font-bold">{job.fileName}</div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {new Date(job.createdAt).toLocaleString()} •{" "}
+                          {formatLocalDateTime(job.createdAt)} •{" "}
                           <span className="font-mono">{job.id.slice(0, 8)}</span>
                         </div>
                       </div>
@@ -349,20 +355,22 @@ export default function QuestionnaireSolverPage() {
                             id={`download-job-${job.id}`}
                             variant="ghost"
                             size="sm"
+                            aria-label={`Download answers for ${job.fileName}`}
                             onClick={() => handleDownload(job.id)}
                             className="text-emerald-400 hover:text-emerald-300 h-8 w-8 p-0"
                           >
-                            <Download className="w-3.5 h-3.5" />
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
                           </Button>
                         )}
                         <Button
                           id={`delete-job-${job.id}`}
                           variant="ghost"
                           size="sm"
+                          aria-label={`Delete ${job.fileName}`}
                           onClick={() => setDeleteId(job.id)}
                           className="text-slate-400 hover:text-red-400 h-8 w-8 p-0"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </Button>
                       </div>
                     </div>
@@ -409,7 +417,7 @@ export default function QuestionnaireSolverPage() {
 
                   {job.status === "failed" && (
                     <div className="px-5 pb-4 flex items-center gap-2 text-red-400 text-xs">
-                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
                       Solver failed — check server logs for details.
                     </div>
                   )}
@@ -420,7 +428,7 @@ export default function QuestionnaireSolverPage() {
         )}
       </div>
 
-      {/* ── Delete Confirm ──────────────────────────────────────────────────── */}
+      {/* Delete Confirm */}
       <AlertDialog open={!!deleteId} onOpenChange={(v) => !v && setDeleteId(null)}>
         <AlertDialogContent className="bg-slate-900 border-slate-700 text-slate-100">
           <AlertDialogHeader>

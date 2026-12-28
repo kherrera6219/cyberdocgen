@@ -15,29 +15,41 @@ jobs:
   cloud-validation:
     name: Cloud Validation Sweep
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
-          node-version: "22"
+          node-version: "22.14.0"
           cache: "npm"
+
+      - name: Install system build dependencies (matching ci.yml)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libsecret-1-dev python3 make g++
 
       - name: Install dependencies
         run: npm ci
 
       - name: Run cloud validation sweep
         env:
+          LOCAL_SERVER: "true"
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           DATA_INTEGRITY_SECRET: ${{ secrets.DATA_INTEGRITY_SECRET }}
+          AUDIT_LOG_SECRET: ${{ secrets.AUDIT_LOG_SECRET }}
+          ALLOWED_ORIGINS: ${{ secrets.ALLOWED_ORIGINS }}
+          BASE_URL: ${{ secrets.BASE_URL }}
         run: npm run cloud:validate:strict -- --timeout-ms=${{ inputs.timeout_ms }}
 
       - name: Upload cloud validation reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: cloud-validation-reports
           path: artifacts/cloud-validation/

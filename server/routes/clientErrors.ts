@@ -4,6 +4,7 @@ import { apiLimiter } from '../middleware/rateLimiter';
 import { validateBody } from '../middleware/routeValidation';
 import { getUserId } from '../replitAuth';
 import { logger } from '../utils/logger';
+import { captureException } from '../monitoring/sentry';
 import { secureHandler } from '../utils/errorHandling';
 
 const clientErrorSchema = z.object({
@@ -37,7 +38,9 @@ function sanitizeUrl(rawUrl: string | null | undefined): string | undefined {
 
 export function registerClientErrorRoutes(router: Router) {
   /**
-   * Report client-side error for logging
+   * Report client-side error for server-side logging & Sentry forwarding (OBS-13).
+   * Forwards validated client errors (including sanitized stack) to Sentry server-side
+   * while NEVER echoing stacks back in HTTP responses.
    */
   router.post(
     '/',
@@ -49,19 +52,37 @@ export function registerClientErrorRoutes(router: Router) {
       const sanitizedMessage = truncate(message, 1000) || 'Unknown client error';
       const sanitizedStack = truncate(stack, 4000);
       const sanitizedComponentStack = truncate(componentStack, 2000);
+      const sanitizedErrorId = truncate(errorId, 128);
+      const sanitizedTimestamp = truncate(timestamp, 128);
       const sanitizedUrl = sanitizeUrl(url);
       const sanitizedUserAgent = truncate(userAgent, 512);
 
       logger.error('Client error report', {
         userId,
-        errorId: truncate(errorId, 128),
+        errorId: sanitizedErrorId,
         message: sanitizedMessage,
         stack: process.env.NODE_ENV === 'production' ? undefined : sanitizedStack,
         componentStack: process.env.NODE_ENV === 'production' ? undefined : sanitizedComponentStack,
-        timestamp: truncate(timestamp, 128),
+        timestamp: sanitizedTimestamp,
         userAgent: sanitizedUserAgent,
         url: sanitizedUrl,
         ip: req.ip,
+      });
+
+      // Forward validated client error with stack to Sentry server-side (OBS-13)
+      const clientError = new Error(`[ClientError] ${sanitizedMessage}`);
+      clientError.name = 'ClientReportedError';
+      if (sanitizedStack) {
+        clientError.stack = sanitizedStack;
+      }
+      captureException(clientError, {
+        source: 'client-error-endpoint',
+        userId,
+        errorId: sanitizedErrorId,
+        componentStack: sanitizedComponentStack,
+        url: sanitizedUrl,
+        userAgent: sanitizedUserAgent,
+        clientTimestamp: sanitizedTimestamp,
       });
 
       res.json({ success: true, message: 'Error reported' });

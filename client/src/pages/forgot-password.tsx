@@ -10,6 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { CheckCircle, AlertCircle, Mail, ArrowLeft } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 
@@ -35,25 +36,27 @@ export default function ForgotPassword() {
     mutationFn: async (data: ForgotPasswordForm) => {
       return apiRequest('/api/auth/enterprise/forgot-password', 'POST', data);
     },
-    onSuccess: (data) => {
-      setResetData(data);
+    onSuccess: (rawResponse) => {
+      setResetData(rawResponse?.data ?? rawResponse);
       setStep('success');
       toast({
         title: "Reset Email Sent",
         description: "Check your inbox for password reset instructions.",
       });
     },
-    onError: (error: any) => {
-      form.setError('root', { message: error.message || 'Password reset failed' });
+    onError: (error: unknown) => {
+      const friendlyMessage = getUserFriendlyErrorMessage(error, 'Password reset failed. Please try again.');
+      form.setError('root', { message: friendlyMessage });
       toast({
         title: "Request Failed",
-        description: error.message || 'Password reset failed',
+        description: friendlyMessage,
         variant: "destructive",
       });
     },
   });
 
   const onSubmit = (data: ForgotPasswordForm) => {
+    form.clearErrors('root');
     forgotPasswordMutation.mutate(data);
   };
 
@@ -64,7 +67,7 @@ export default function ForgotPassword() {
           <CardHeader className="text-center">
             <h1 className="sr-only">Check Your Email for Password Reset</h1>
             <div className="mx-auto w-16 h-16 bg-green-100 dark:bg-green-900/30 rounded-full flex items-center justify-center mb-4">
-              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" />
+              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" aria-hidden="true" />
             </div>
             <CardTitle className="text-2xl">Check Your Email</CardTitle>
             <CardDescription>
@@ -74,7 +77,7 @@ export default function ForgotPassword() {
           <CardContent className="space-y-6">
             <div className="bg-blue-50 dark:bg-blue-900/30 p-4 rounded-lg">
               <div className="flex items-center gap-2 mb-2">
-                <Mail className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+                <Mail className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span className="font-semibold">Password Reset Email Sent</span>
               </div>
               <p className="text-sm text-gray-600 dark:text-gray-300">
@@ -86,7 +89,7 @@ export default function ForgotPassword() {
               <p className="text-sm text-gray-600 dark:text-gray-300">
                 Didn't receive the email? Check your spam folder or try again in a few minutes.
               </p>
-              
+
               {resetData?.resetToken && (
                 <div className="bg-amber-50 dark:bg-amber-900/30 p-3 rounded-lg">
                   <p className="text-sm font-semibold text-amber-800 dark:text-amber-300">Development Mode:</p>
@@ -105,11 +108,11 @@ export default function ForgotPassword() {
             <div className="flex flex-col gap-2">
               <Button asChild variant="outline" className="w-full">
                 <Link href="/login">
-                  <ArrowLeft className="h-4 w-4 mr-2" />
+                  <ArrowLeft className="h-4 w-4 mr-2" aria-hidden="true" />
                   Back to Login
                 </Link>
               </Button>
-              
+
               <Button
                 variant="ghost"
                 onClick={() => setStep('form')}
@@ -130,7 +133,7 @@ export default function ForgotPassword() {
         <CardHeader className="text-center">
           <h1 className="sr-only">Forgot Password</h1>
           <div className="mx-auto w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
-            <Mail className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+            <Mail className="h-8 w-8 text-blue-600 dark:text-blue-400" aria-hidden="true" />
           </div>
           <CardTitle className="text-2xl">Forgot Password?</CardTitle>
           <CardDescription>
@@ -138,24 +141,28 @@ export default function ForgotPassword() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4" noValidate>
             <div className="space-y-2">
               <Label htmlFor="email">Email Address</Label>
               <Input
                 id="email"
                 type="email"
                 placeholder="Enter your email"
+                aria-invalid={Boolean(form.formState.errors.email)}
+                aria-describedby={form.formState.errors.email ? 'forgot-email-error' : undefined}
                 {...form.register('email')}
                 className={form.formState.errors.email ? 'border-red-500' : ''}
               />
               {form.formState.errors.email && (
-                <p className="text-sm text-red-600">{form.formState.errors.email.message}</p>
+                <p id="forgot-email-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.email.message}
+                </p>
               )}
             </div>
 
             {form.formState.errors.root && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
+              <Alert variant="destructive" role="alert">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
                 <AlertDescription>{form.formState.errors.root.message}</AlertDescription>
               </Alert>
             )}
@@ -170,7 +177,7 @@ export default function ForgotPassword() {
 
             <div className="text-center">
               <Link href="/login" className="text-sm text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1">
-                <ArrowLeft className="h-3 w-3" />
+                <ArrowLeft className="h-3 w-3" aria-hidden="true" />
                 Back to Login
               </Link>
             </div>

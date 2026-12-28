@@ -3,12 +3,15 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { captureException } from "@/lib/sentry";
 
 interface Props {
   children: ReactNode;
   fallback?: ReactNode;
   onError?: (error: Error, errorInfo: ErrorInfo) => void;
   onRetry?: () => void;
+  /** Optional trigger value (e.g., current route location) that auto-resets the boundary when changed. */
+  resetTrigger?: string | number;
 }
 
 interface State {
@@ -16,7 +19,6 @@ interface State {
   error?: Error;
   errorId: string;
   resetKey: number;
-  isResetting: boolean;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -26,37 +28,50 @@ export class ErrorBoundary extends Component<Props, State> {
       hasError: false,
       errorId: "",
       resetKey: 0,
-      isResetting: false,
     };
   }
 
-  static getDerivedStateFromError(error: Error): Pick<State, 'hasError' | 'error' | 'errorId'> {
+  static getDerivedStateFromError(
+    error: Error
+  ): Pick<State, "hasError" | "error" | "errorId"> {
     return {
       hasError: true,
       error,
-      errorId: `error_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      errorId: `error_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
     };
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
-    const isProd = process.env.NODE_ENV === 'production';
+    const isProd = import.meta.env.PROD;
 
-    // Log error to console
     console.error("ErrorBoundary caught an error:", error, errorInfo);
 
-    // Call optional error handler
+    // Report to Sentry with component stack and error ID
+    captureException(error, {
+      componentStack: errorInfo.componentStack,
+      errorId: this.state.errorId,
+    });
+
     this.props.onError?.(error, errorInfo);
 
-    // In production, send to error tracking service
     if (isProd) {
       void this.logErrorToService(error, errorInfo);
     }
   }
 
   componentDidUpdate(prevProps: Props): void {
-    // Clear resetting flag when children change
-    if (this.state.isResetting && prevProps.children !== this.props.children) {
-      this.setState({ isResetting: false });
+    // Auto-reset error boundary when navigation or resetTrigger changes
+    if (
+      this.state.hasError &&
+      this.props.resetTrigger !== undefined &&
+      prevProps.resetTrigger !== this.props.resetTrigger
+    ) {
+      this.setState((prevState) => ({
+        hasError: false,
+        error: undefined,
+        errorId: "",
+        resetKey: prevState.resetKey + 1,
+      }));
     }
   }
 
@@ -82,15 +97,14 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   private handleRetry = (): void => {
-    // Reset all queries to ensure fresh data fetch upon retry
     queryClient.resetQueries();
-    
+
+    // Incrementing resetKey immediately unmounts and freshly remounts children
     this.setState((prevState) => ({
       hasError: false,
       error: undefined,
       errorId: "",
       resetKey: prevState.resetKey + 1,
-      isResetting: true
     }));
     this.props.onRetry?.();
   };
@@ -123,9 +137,12 @@ export class ErrorBoundary extends Component<Props, State> {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {process.env.NODE_ENV !== 'production' && this.state.error && (
+              {!import.meta.env.PROD && this.state.error && (
                 <div className="p-3 bg-muted rounded-md">
-                  <p className="text-sm font-mono text-destructive" data-testid="text-error-message">
+                  <p
+                    className="text-sm font-mono text-destructive"
+                    data-testid="text-error-message"
+                  >
                     {this.state.error.message}
                   </p>
                 </div>
@@ -150,7 +167,10 @@ export class ErrorBoundary extends Component<Props, State> {
                 </Button>
               </div>
               {this.state.errorId && (
-                <p className="text-xs text-muted-foreground text-center" data-testid="text-error-id">
+                <p
+                  className="text-xs text-muted-foreground text-center"
+                  data-testid="text-error-id"
+                >
                   Error ID: {this.state.errorId}
                 </p>
               )}
@@ -158,11 +178,6 @@ export class ErrorBoundary extends Component<Props, State> {
           </Card>
         </div>
       );
-    }
-
-    // Don't render children while resetting - wait for parent to provide new children
-    if (this.state.isResetting) {
-      return null;
     }
 
     return <div key={this.state.resetKey}>{this.props.children}</div>;

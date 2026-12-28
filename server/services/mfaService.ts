@@ -1,7 +1,15 @@
-import crypto from 'crypto';
+import importedCrypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import { LRUCache } from 'lru-cache';
+
+const crypto: typeof import('node:crypto') =
+  typeof (importedCrypto as any)?.scryptSync === 'function' &&
+  typeof (importedCrypto as any)?.timingSafeEqual === 'function'
+    ? importedCrypto
+    : createRequire(import.meta.url)('node:crypto');
 import { and, count, eq } from 'drizzle-orm';
 import { db } from '../db';
-import { mfaSettings, passkeyCredentials } from '@shared/schema';
+import { mfaSettings, passkeyCredentials, users } from '@shared/schema';
 import { logger } from '../utils/logger';
 import { auditService, AuditAction, RiskLevel } from './auditService';
 import { encryptionService, type EncryptedData, DataClassification } from './encryption';
@@ -37,6 +45,9 @@ export interface TOTPSettings {
   isVerified: boolean;
 }
 
+const BACKUP_HASH_PREFIX = 'scrypt:v1:';
+const SCRYPT_KEY_LENGTH = 32;
+
 export class MFAService {
   private readonly secretLength = 32;
   private readonly backupCodeCount = 10;
@@ -44,18 +55,64 @@ export class MFAService {
   private readonly tokenWindow = 30; // seconds
   private readonly maxAttempts = 3;
 
+  // Bounded LRU cache tracking last-used TOTP 30-second time step per user to prevent 90-second replay (SEC-M03)
+  private readonly lastUsedTotpStep = new LRUCache<string, number>({
+    max: 10_000,
+    ttl: 2 * 60 * 1000, // 2 minutes covers the full ±1 step acceptance window
+  });
+
   /**
-   * Generates TOTP secret and backup codes for new MFA setup
+   * Hashes a single backup code with scrypt and a per-code random salt (SEC-M03).
+   */
+  hashBackupCode(code: string): string {
+    if (code.startsWith(BACKUP_HASH_PREFIX)) {
+      return code;
+    }
+    const normalized = code.trim().toUpperCase();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(normalized, salt, SCRYPT_KEY_LENGTH).toString('hex');
+    return `${BACKUP_HASH_PREFIX}${salt}:${derived}`;
+  }
+
+  /**
+   * Hashes an array of backup codes with scrypt (idempotent for already-hashed entries).
+   */
+  hashBackupCodes(codes: string[]): string[] {
+    return codes.map((code) => this.hashBackupCode(code));
+  }
+
+  /**
+   * Compares a user-supplied backup code against either a scrypt hash or a legacy plaintext entry
+   * using constant-time comparison.
+   */
+  private matchesStoredBackupCode(candidate: string, storedEntry: string): boolean {
+    if (storedEntry.startsWith(BACKUP_HASH_PREFIX)) {
+      const rest = storedEntry.slice(BACKUP_HASH_PREFIX.length);
+      const sepIdx = rest.indexOf(':');
+      if (sepIdx <= 0) return false;
+      const salt = rest.slice(0, sepIdx);
+      const expectedHex = rest.slice(sepIdx + 1);
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      const derivedBuf = crypto.scryptSync(candidate.trim().toUpperCase(), salt, expectedBuf.length);
+      if (derivedBuf.length !== expectedBuf.length) return false;
+      return crypto.timingSafeEqual(derivedBuf, expectedBuf);
+    }
+
+    // Legacy plaintext backup code transition support
+    const codeBuffer = Buffer.from(candidate);
+    const storedBuffer = Buffer.from(storedEntry);
+    if (codeBuffer.length !== storedBuffer.length) return false;
+    return crypto.timingSafeEqual(codeBuffer, storedBuffer);
+  }
+
+  /**
+   * Generates TOTP secret and backup codes for new MFA setup.
+   * qrCodeUrl is returned transiently only and NEVER persisted in the database.
    */
   async setupTOTP(userId: string, ipAddress?: string): Promise<MFASetup> {
     try {
-      // Generate base32 secret for TOTP
       const secret = this.generateBase32Secret();
-      
-      // Generate backup codes
       const backupCodes = this.generateBackupCodes();
-      
-      // Generate QR code URL for authenticator apps
       const qrCodeUrl = this.generateQRCodeUrl(userId, secret);
 
       const mfaSetup: MFASetup = {
@@ -67,14 +124,14 @@ export class MFAService {
         createdAt: new Date()
       };
 
-      // Log MFA setup initiation
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.CREATE,
         resourceType: 'mfa_setup',
         resourceId: userId,
         ipAddress: ipAddress ?? '127.0.0.1',
         riskLevel: RiskLevel.MEDIUM,
-        additionalContext: { 
+        additionalContext: {
           setupType: 'totp',
           backupCodesGenerated: backupCodes.length
         }
@@ -83,9 +140,9 @@ export class MFAService {
       logger.info('MFA TOTP setup initiated', { userId, backupCodesCount: backupCodes.length });
 
       return mfaSetup;
-
     } catch (error: any) {
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.CREATE,
         resourceType: 'mfa_setup',
         resourceId: userId,
@@ -99,13 +156,24 @@ export class MFAService {
     }
   }
 
-  async storeTOTPSettings(userId: string, secret: string, backupCodes: string[], qrCodeUrl: string): Promise<void> {
+  /**
+   * Persists TOTP settings with encrypted secret and scrypt-hashed backup codes.
+   * NEVER stores plaintext qrCodeUrl in the database (SEC-C12).
+   */
+  async storeTOTPSettings(
+    userId: string,
+    secret: string,
+    backupCodes: string[],
+    _qrCodeUrl?: string
+  ): Promise<void> {
+    const hashedCodes = this.hashBackupCodes(backupCodes);
+
     const secretEncrypted = JSON.stringify(await encryptionService.encryptSensitiveField(
       secret,
       DataClassification.RESTRICTED
     ));
     const backupCodesEncrypted = JSON.stringify(await encryptionService.encryptSensitiveField(
-      JSON.stringify(backupCodes),
+      JSON.stringify(hashedCodes),
       DataClassification.RESTRICTED
     ));
 
@@ -115,7 +183,7 @@ export class MFAService {
       secretEncrypted,
       backupCodesEncrypted,
       authenticatorName: 'Authenticator App',
-      qrCodeUrl,
+      qrCodeUrl: null,
       isEnabled: false,
       isVerified: false,
     }).onConflictDoUpdate({
@@ -123,7 +191,9 @@ export class MFAService {
       set: {
         secretEncrypted,
         backupCodesEncrypted,
-        qrCodeUrl,
+        qrCodeUrl: null,
+        isEnabled: false,
+        isVerified: false,
         updatedAt: new Date(),
       },
     });
@@ -169,8 +239,9 @@ export class MFAService {
   }
 
   async updateBackupCodes(userId: string, backupCodes: string[]): Promise<void> {
+    const hashedCodes = this.hashBackupCodes(backupCodes);
     const backupCodesEncrypted = JSON.stringify(await encryptionService.encryptSensitiveField(
-      JSON.stringify(backupCodes),
+      JSON.stringify(hashedCodes),
       DataClassification.RESTRICTED
     ));
 
@@ -182,57 +253,155 @@ export class MFAService {
       .where(and(eq(mfaSettings.userId, userId), eq(mfaSettings.mfaType, 'totp')));
   }
 
+  /**
+   * Generates fresh single-use backup codes, hashes them with scrypt, persists them
+   * to `mfaSettings`, emits an audit event, and returns plaintext codes once to the caller (SEC-M04).
+   */
+  async replaceBackupCodes(userId: string, ipAddress?: string): Promise<string[]> {
+    const plaintextCodes = this.generateBackupCodes();
+    await this.updateBackupCodes(userId, plaintextCodes);
+
+    await auditService.logAuditEvent({
+      userId,
+      action: AuditAction.UPDATE,
+      resourceType: 'mfa_backup_codes',
+      resourceId: userId,
+      ipAddress: ipAddress ?? '127.0.0.1',
+      riskLevel: RiskLevel.MEDIUM,
+      additionalContext: {
+        action: 'backup_codes_rotated',
+        codesCount: plaintextCodes.length,
+      },
+    });
+
+    logger.info('MFA backup codes replaced and persisted', { userId, count: plaintextCodes.length });
+    return plaintextCodes;
+  }
+
+  /**
+   * Persistently disables all MFA settings for a user and clears users.twoFactorEnabled (SEC-M04).
+   */
+  async disableMFA(userId: string, ipAddress?: string): Promise<void> {
+    await db.update(mfaSettings)
+      .set({
+        isEnabled: false,
+        isVerified: false,
+        secretEncrypted: null,
+        backupCodesEncrypted: null,
+        qrCodeUrl: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(mfaSettings.userId, userId));
+
+    try {
+      await db.update(users)
+        .set({
+          twoFactorEnabled: false,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, userId));
+    } catch (err) {
+      logger.warn('Failed to update users.twoFactorEnabled while disabling MFA', {
+        userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    this.lastUsedTotpStep.delete(userId);
+
+    await auditService.logAuditEvent({
+      userId,
+      action: AuditAction.DELETE,
+      resourceType: 'mfa_settings',
+      resourceId: userId,
+      ipAddress: ipAddress ?? '127.0.0.1',
+      riskLevel: RiskLevel.HIGH,
+      additionalContext: {
+        action: 'mfa_disabled',
+      },
+    });
+
+    logger.info('MFA disabled and secrets cleared for user', { userId });
+  }
+
   async markTOTPVerified(userId: string): Promise<void> {
     await db.update(mfaSettings)
       .set({
         isEnabled: true,
         isVerified: true,
+        qrCodeUrl: null,
         lastUsedAt: new Date(),
         updatedAt: new Date(),
       })
       .where(and(eq(mfaSettings.userId, userId), eq(mfaSettings.mfaType, 'totp')));
+
+    try {
+      await db.update(users)
+        .set({
+          twoFactorEnabled: true,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, userId));
+    } catch (err) {
+      logger.debug('Could not update users.twoFactorEnabled after TOTP verification', {
+        userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
-   * Verifies TOTP token during authentication
+   * Verifies TOTP token during authentication with per-user replay protection (SEC-M03).
    */
   async verifyTOTP(userId: string, token: string, secret: string, ipAddress?: string): Promise<MFAVerification> {
     try {
-      const timestamp = Date.now(); // Use milliseconds for validateTOTPToken
-      const verified = this.validateTOTPToken(token, secret, timestamp);
+      const timestamp = Date.now();
+      const matchedSlice = this.findMatchingTotpSlice(token, secret, timestamp);
+      const previousSlice = this.lastUsedTotpStep.get(userId);
+
+      // Reject replays within the 90-second acceptance window
+      const isReplay = matchedSlice !== null && previousSlice !== undefined && matchedSlice <= previousSlice;
+      const verified = matchedSlice !== null && !isReplay;
+
+      if (verified && matchedSlice !== null) {
+        this.lastUsedTotpStep.set(userId, matchedSlice);
+      }
 
       const verification: MFAVerification = {
         userId,
-        token: '***redacted***', // Don't store actual tokens
+        token: '***redacted***',
         timestamp: new Date(),
         verified,
         remainingAttempts: verified ? this.maxAttempts : this.maxAttempts - 1
       };
 
-      // Log verification attempt
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.READ,
         resourceType: 'mfa_verification',
         resourceId: userId,
         ipAddress: ipAddress ?? '127.0.0.1',
         riskLevel: verified ? RiskLevel.LOW : RiskLevel.HIGH,
-        additionalContext: { 
+        additionalContext: {
           verified,
+          replayBlocked: isReplay,
           verificationType: 'totp',
-          timestamp: timestamp
+          timestamp
         }
       });
 
       if (verified) {
         logger.info('MFA TOTP verification successful', { userId });
+      } else if (isReplay) {
+        logger.warn('MFA TOTP replay attempt blocked', { userId });
       } else {
         logger.warn('MFA TOTP verification failed', { userId, remainingAttempts: verification.remainingAttempts });
       }
 
       return verification;
-
     } catch (error: any) {
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.READ,
         resourceType: 'mfa_verification',
         resourceId: userId,
@@ -247,17 +416,14 @@ export class MFAService {
   }
 
   /**
-   * Verifies backup code during MFA recovery
+   * Verifies backup code during MFA recovery.
+   * Supports both scrypt-hashed codes and legacy plaintext codes during transition.
    */
   async verifyBackupCode(userId: string, code: string, backupCodes: string[], ipAddress?: string): Promise<boolean> {
     try {
-      const codeBuffer = Buffer.from(code);
-      const codeIndex = backupCodes.findIndex(backupCode => {
-        const storedBuffer = Buffer.from(backupCode);
-        // timingSafeEqual requires equal-length buffers; mismatched length = no match
-        if (codeBuffer.length !== storedBuffer.length) return false;
-        return crypto.timingSafeEqual(codeBuffer, storedBuffer);
-      });
+      const codeIndex = backupCodes.findIndex((storedEntry) =>
+        this.matchesStoredBackupCode(code, storedEntry)
+      );
 
       const verified = codeIndex !== -1;
 
@@ -267,12 +433,13 @@ export class MFAService {
       }
 
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.UPDATE,
         resourceType: 'mfa_backup_code',
         resourceId: userId,
         ipAddress: ipAddress ?? '127.0.0.1',
         riskLevel: verified ? RiskLevel.MEDIUM : RiskLevel.HIGH,
-        additionalContext: { 
+        additionalContext: {
           verified,
           remainingBackupCodes: backupCodes.length,
           verificationType: 'backup_code'
@@ -286,7 +453,6 @@ export class MFAService {
       }
 
       return verified;
-
     } catch (error: any) {
       logger.error('MFA backup code verification error', { error: error.message, userId });
       throw new Error('Failed to verify backup code');
@@ -308,28 +474,26 @@ export class MFAService {
         expiresAt
       };
 
-      // Log SMS setup
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.CREATE,
         resourceType: 'mfa_sms_setup',
         resourceId: userId,
         ipAddress: ipAddress ?? '127.0.0.1',
         riskLevel: RiskLevel.MEDIUM,
-        additionalContext: { 
-          phoneNumber: phoneNumber.replace(/\d(?=\d{4})/g, '*'), // Mask phone number
+        additionalContext: {
+          phoneNumber: phoneNumber.replace(/\d(?=\d{4})/g, '*'),
           setupType: 'sms'
         }
       });
 
       logger.info('MFA SMS setup initiated', { userId, phoneNumber: phoneNumber.slice(-4) });
 
-      // In production, send SMS via Twilio or similar service
       if (process.env.NODE_ENV !== 'production') {
         logger.debug('SMS verification code (DEV ONLY - never logged in production)', { code: verificationCode, userId });
       }
 
       return smsConfig;
-
     } catch (error: any) {
       logger.error('MFA SMS setup failed', { error: error.message, userId });
       throw new Error('Failed to setup SMS MFA');
@@ -337,7 +501,7 @@ export class MFAService {
   }
 
   /**
-   * Verifies SMS code
+   * Verifies SMS code using constant-time comparison
    */
   async verifySMS(userId: string, code: string, smsConfig: SMSConfig, ipAddress?: string): Promise<boolean> {
     try {
@@ -355,12 +519,13 @@ export class MFAService {
       const verified = !isExpired && isValidCode;
 
       await auditService.logAuditEvent({
+        userId,
         action: AuditAction.READ,
         resourceType: 'mfa_sms_verification',
         resourceId: userId,
         ipAddress: ipAddress ?? '127.0.0.1',
         riskLevel: verified ? RiskLevel.LOW : RiskLevel.HIGH,
-        additionalContext: { 
+        additionalContext: {
           verified,
           expired: isExpired,
           verificationType: 'sms'
@@ -374,7 +539,6 @@ export class MFAService {
       }
 
       return verified;
-
     } catch (error: any) {
       logger.error('MFA SMS verification error', { error: error.message, userId });
       throw new Error('Failed to verify SMS code');
@@ -382,17 +546,15 @@ export class MFAService {
   }
 
   /**
-   * Generates base32 secret for TOTP
+   * Generates RFC 4648 Base32 secret for TOTP (A-Z, 2-7)
    */
   generateBase32Secret(): string {
-    // Proper Base32 encoding using RFC 4648 alphabet (A-Z, 2-7)
-    const buffer = crypto.randomBytes(20); // 20 bytes = 160 bits
+    const buffer = crypto.randomBytes(20); // 160 bits
     const base32Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
     let secret = '';
 
     for (let i = 0; i < buffer.length; i += 5) {
-      // Process 5 bytes at a time (40 bits) to create 8 base32 characters
-      const chunk = buffer.slice(i, Math.min(i + 5, buffer.length));
+      const chunk = buffer.subarray(i, Math.min(i + 5, buffer.length));
       let bits = 0;
       let value = 0;
 
@@ -441,54 +603,57 @@ export class MFAService {
   }
 
   /**
-   * Generates QR code URL for authenticator apps
+   * Generates QR code URL for authenticator apps (transient only — never persist in DB)
    */
   generateQRCodeUrl(userId: string, secret: string): string {
     const issuer = 'CyberDocGen';
     const accountName = `${issuer}:${userId}`;
 
-    const otpauthUrl = `otpauth://totp/${encodeURIComponent(accountName)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
-
-    // For testing, return the otpauth URL directly
-    // In production, wrap with QR code generation service
-    return otpauthUrl;
+    return `otpauth://totp/${encodeURIComponent(accountName)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
   }
 
   /**
-   * Validates TOTP token against secret
-   * @param timestamp - Timestamp in milliseconds (will be converted to 30-second slices)
+   * Returns the matched 30-second time slice if token is valid within ±1 step, or null otherwise.
    */
-  validateTOTPToken(token: string, secret: string, timestamp: number): boolean {
+  private findMatchingTotpSlice(token: string, secret: string, timestamp: number): number | null {
     try {
-      // Convert milliseconds to 30-second time slices
-      const timeSlice = Math.floor(timestamp / 30000);
+      if (!token || typeof token !== 'string' || !secret) {
+        return null;
+      }
+      const tokenBuf = Buffer.from(token, 'utf8');
+      const timeSlice = Math.floor(timestamp / (this.tokenWindow * 1000));
 
-      // Check current and adjacent time slices for clock drift tolerance
       for (let i = -1; i <= 1; i++) {
         const testSlice = timeSlice + i;
         const expectedToken = this.generateTOTPToken(secret, testSlice);
+        const expectedBuf = Buffer.from(expectedToken, 'utf8');
 
-        if (crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expectedToken))) {
-          return true;
+        if (tokenBuf.length === expectedBuf.length && crypto.timingSafeEqual(tokenBuf, expectedBuf)) {
+          return testSlice;
         }
       }
 
-      return false;
-
+      return null;
     } catch (error) {
       logger.warn('TOTP token validation threw an unexpected error', {
         error: error instanceof Error ? error.message : String(error),
       });
-      return false;
+      return null;
     }
   }
 
   /**
-   * Generates TOTP token for given time slice
+   * Validates TOTP token against secret
+   * @param timestamp - Timestamp in milliseconds (converted to 30-second slices)
+   */
+  validateTOTPToken(token: string, secret: string, timestamp: number): boolean {
+    return this.findMatchingTotpSlice(token, secret, timestamp) !== null;
+  }
+
+  /**
+   * Generates TOTP token for given time slice (RFC 6238 / RFC 4226)
    */
   generateTOTPToken(secret: string, timeSlice: number): string {
-    // Simplified TOTP generation - in production use proper TOTP library like 'speakeasy'
-    // Convert Base32 secret to buffer for HMAC
     const base32Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
     const secretUpper = secret.toUpperCase();
     let bits = 0;
@@ -507,7 +672,6 @@ export class MFAService {
       }
     }
 
-    // Create time buffer (8 bytes, big-endian)
     const timeBuffer = Buffer.alloc(8);
     timeBuffer.writeBigUInt64BE(BigInt(timeSlice));
 

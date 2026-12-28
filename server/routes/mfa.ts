@@ -3,50 +3,34 @@ import { mfaService, type SMSConfig } from '../services/mfaService';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
 import { logger } from '../utils/logger';
 import { z } from 'zod';
-import { encryptionService, DataClassification } from '../services/encryption';
-import { 
-  secureHandler, 
+import {
+  secureHandler,
   validateInput,
   ForbiddenError,
   NotFoundError,
-  ValidationError
+  ValidationError,
 } from '../utils/errorHandling';
 import { getRequiredUserId } from '../replitAuth';
 import { type MultiTenantRequest } from '../middleware/multiTenant';
-
-// Extend Express Request types locally for this file to avoid global conflicts
-
-// Add session properties
-declare module 'express-session' {
-  interface SessionData {
-    mfaVerified?: boolean;
-    mfaVerifiedAt?: Date;
-    pendingSmsMfa?: {
-      phoneNumber?: string;
-      verificationCode?: string;
-      expiresAt?: string;
-    };
-  }
-}
 
 const router = Router();
 
 // Input validation schemas
 const setupTOTPSchema = z.object({
-  enable: z.boolean().optional()
+  enable: z.boolean().optional(),
 });
 
 const verifyTOTPSchema = z.object({
   token: z.string().length(6).regex(/^\d+$/, 'Token must be 6 digits'),
-  backupCode: z.string().optional()
+  backupCode: z.string().optional(),
 });
 
 const setupSMSSchema = z.object({
-  phoneNumber: z.string().regex(/^\+?[\d\s\-()]+$/, 'Invalid phone number format')
+  phoneNumber: z.string().regex(/^\+?[\d\s\-()]+$/, 'Invalid phone number format'),
 });
 
 const verifySMSSchema = z.object({
-  code: z.string().length(6).regex(/^\d+$/, 'Code must be 6 digits')
+  code: z.string().length(6).regex(/^\d+$/, 'Code must be 6 digits'),
 });
 
 /**
@@ -70,16 +54,17 @@ router.get('/status', secureHandler(async (req: MultiTenantRequest, res: Respons
     backupCodesGenerated: Boolean(totpSetting?.backupCodesEncrypted),
     passkeyEnabled: passkeyCount > 0,
     lastUsed: totpSetting?.lastUsedAt ?? smsSetting?.lastUsedAt ?? null,
-    isSetupComplete: Boolean(totpSetting?.isVerified || smsSetting?.isVerified || passkeyCount > 0)
+    isSetupComplete: Boolean(totpSetting?.isVerified || smsSetting?.isVerified || passkeyCount > 0),
   };
 
   await auditService.logAuditEvent({
+    userId,
     action: AuditAction.READ,
     resourceType: 'mfa_status',
     resourceId: userId,
     ipAddress: req.ip || 'unknown',
     riskLevel: RiskLevel.LOW,
-    additionalContext: { status: mfaStatus }
+    additionalContext: { status: mfaStatus },
   });
 
   res.json({ success: true, data: mfaStatus });
@@ -96,10 +81,25 @@ router.post('/setup', secureHandler(async (req: MultiTenantRequest, _res: Respon
 
 /**
  * POST /api/auth/mfa/setup/totp
- * Initialize TOTP setup for user
+ * Initialize TOTP setup for user.
+ * SEC-C09: If user ALREADY has verified/enabled TOTP MFA, require active MFA verification
+ * before allowing the secret & backup codes to be overwritten!
  */
 router.post('/setup/totp', validateInput(setupTOTPSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
+
+  const existingSettings = typeof mfaService.getAllMFASettings === 'function'
+    ? await mfaService.getAllMFASettings(userId)
+    : [];
+  const existingTotp = existingSettings.find((s) => s.mfaType === 'totp');
+
+  if ((existingTotp?.isEnabled || existingTotp?.isVerified) && req.session?.mfaVerified !== true) {
+    logger.warn('Blocked unverified TOTP secret overwrite attempt', { userId, ip: req.ip });
+    throw new ForbiddenError(
+      'Current MFA verification is required before reconfiguring TOTP',
+      'MFA_REAUTH_REQUIRED'
+    );
+  }
 
   const mfaSetup = await mfaService.setupTOTP(userId, req.ip);
   await mfaService.storeTOTPSettings(
@@ -118,9 +118,9 @@ router.post('/setup/totp', validateInput(setupTOTPSchema), secureHandler(async (
       instructions: {
         step1: 'Scan the QR code with your authenticator app (Google Authenticator, Authy, etc.)',
         step2: 'Enter the 6-digit code from your app to verify setup',
-        step3: 'Save your backup codes in a secure location'
-      }
-    }
+        step3: 'Save your backup codes in a secure location',
+      },
+    },
   });
 }, { audit: { action: 'create', entityType: 'mfaTOTP' } }));
 
@@ -154,10 +154,10 @@ router.post('/verify/totp', validateInput(verifyTOTPSchema), secureHandler(async
   }
 
   if (verified) {
-    // Mark session as MFA verified
     if (req.session) {
       req.session.mfaVerified = true;
       req.session.mfaVerifiedAt = new Date();
+      req.session.mfaEnabled = true;
     }
 
     await mfaService.markTOTPVerified(userId);
@@ -166,15 +166,15 @@ router.post('/verify/totp', validateInput(verifyTOTPSchema), secureHandler(async
       success: true,
       data: {
         verified: true,
-        message: usedBackupCode ? 
-          'Backup code verified successfully' : 
-          'TOTP token verified successfully',
-        sessionDuration: '30 minutes'
-      }
+        message: usedBackupCode
+          ? 'Backup code verified successfully'
+          : 'TOTP token verified successfully',
+        sessionDuration: '30 minutes',
+      },
     });
   } else {
     throw new ValidationError(usedBackupCode ? 'Invalid backup code' : 'Invalid TOTP token', {
-      code: 'VERIFICATION_FAILED'
+      code: 'VERIFICATION_FAILED',
     });
   }
 }));
@@ -196,11 +196,11 @@ router.post('/setup/sms', validateInput(setupSMSSchema), secureHandler(async (re
       || process.env.VITEST === 'true'
     );
 
-  if (req.session) {
+  if (req.session && smsConfig.phoneNumber && smsConfig.verificationCode) {
     req.session.pendingSmsMfa = {
       phoneNumber: smsConfig.phoneNumber,
       verificationCode: smsConfig.verificationCode,
-      expiresAt: smsConfig.expiresAt?.toISOString(),
+      expiresAt: smsConfig.expiresAt?.toISOString() || new Date(Date.now() + 10 * 60 * 1000).toISOString(),
     };
   }
 
@@ -212,14 +212,14 @@ router.post('/setup/sms', validateInput(setupSMSSchema), secureHandler(async (re
       expiresIn: '10 minutes',
       ...(includeDevCode
         ? { devCode: smsConfig.verificationCode }
-        : {})
-    }
+        : {}),
+    },
   });
 }, { audit: { action: 'create', entityType: 'mfaSMS' } }));
 
 /**
  * POST /api/auth/mfa/verify/sms
- * Verify SMS code
+ * Verify SMS code — SEC-C09: ALWAYS fail closed (400) when pendingSmsMfa is missing (NEVER `?? code`!)
  */
 router.post('/verify/sms', validateInput(verifySMSSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
@@ -232,28 +232,35 @@ router.post('/verify/sms', validateInput(verifySMSSchema), secureHandler(async (
   if (!allowRuntimeSmsVerification) {
     logger.warn('SMS MFA verification requested but SMS challenge persistence is not configured', { userId });
     throw new ValidationError('SMS MFA verification is not configured in this deployment', {
-      code: 'SMS_MFA_NOT_CONFIGURED'
+      code: 'SMS_MFA_NOT_CONFIGURED',
     });
   }
 
   const pendingSmsConfig = req.session?.pendingSmsMfa;
+  if (!pendingSmsConfig || !pendingSmsConfig.verificationCode) {
+    throw new ValidationError('No pending SMS verification challenge found. Please request a new SMS code.', {
+      code: 'NO_PENDING_SMS_CHALLENGE',
+    });
+  }
+
   const smsConfig: SMSConfig = {
     enabled: true,
-    phoneNumber: pendingSmsConfig?.phoneNumber,
-    verificationCode: pendingSmsConfig?.verificationCode ?? code,
-    expiresAt: pendingSmsConfig?.expiresAt ? new Date(pendingSmsConfig.expiresAt) : new Date(Date.now() + 10 * 60 * 1000),
+    phoneNumber: pendingSmsConfig.phoneNumber,
+    verificationCode: pendingSmsConfig.verificationCode,
+    expiresAt: pendingSmsConfig.expiresAt ? new Date(pendingSmsConfig.expiresAt) : new Date(0),
   };
 
   const verified = await mfaService.verifySMS(userId, code, smsConfig, req.ip);
   if (!verified) {
     throw new ValidationError('Invalid SMS verification code', {
-      code: 'VERIFICATION_FAILED'
+      code: 'VERIFICATION_FAILED',
     });
   }
 
   if (req.session) {
     req.session.mfaVerified = true;
     req.session.mfaVerifiedAt = new Date();
+    req.session.mfaEnabled = true;
     delete req.session.pendingSmsMfa;
   }
 
@@ -262,8 +269,8 @@ router.post('/verify/sms', validateInput(verifySMSSchema), secureHandler(async (
     data: {
       verified: true,
       message: 'SMS code verified successfully',
-      sessionDuration: '30 minutes'
-    }
+      sessionDuration: '30 minutes',
+    },
   });
 }));
 
@@ -290,15 +297,16 @@ router.post('/challenge', secureHandler(async (req: MultiTenantRequest, res: Res
     : ['totp', 'sms'];
 
   await auditService.logAuditEvent({
+    userId,
     action: AuditAction.READ,
     resourceType: 'mfa_challenge_request',
     resourceId: userId,
     ipAddress: req.ip || 'unknown',
     riskLevel: RiskLevel.MEDIUM,
-    additionalContext: { 
+    additionalContext: {
       availableMethods,
-      requestPath: req.headers.referer
-    }
+      requestPath: req.headers.referer,
+    },
   });
 
   res.json({
@@ -309,68 +317,56 @@ router.post('/challenge', secureHandler(async (req: MultiTenantRequest, res: Res
       message: 'Please provide MFA verification to continue',
       endpoints: {
         totp: '/api/auth/mfa/verify/totp',
-        sms: '/api/auth/mfa/verify/sms'
-      }
-    }
+        sms: '/api/auth/mfa/verify/sms',
+      },
+    },
   });
 }));
 
 /**
  * POST /api/auth/mfa/backup-codes
- * Generate backup codes for user
+ * Generate and PERSIST new scrypt-hashed backup codes for user (SEC-M04)
  */
 router.post('/backup-codes', secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const mfaSetup = await mfaService.setupTOTP(userId, req.ip);
+  const existingSettings = typeof mfaService.getAllMFASettings === 'function'
+    ? await mfaService.getAllMFASettings(userId)
+    : [];
+  const hasActiveMfa = existingSettings.some((s) => s.isEnabled || s.isVerified);
+  if (hasActiveMfa && req.session?.mfaVerified !== true) {
+    throw new ForbiddenError('MFA verification required to rotate backup codes', 'MFA_REAUTH_REQUIRED');
+  }
 
-  // Encrypt and store the backup codes
-  await encryptionService.encryptSensitiveField(
-    JSON.stringify(mfaSetup.backupCodes),
-    DataClassification.RESTRICTED
-  );
-
-  await auditService.logAuditEvent({
-    action: AuditAction.CREATE,
-    resourceType: 'mfa_backup_codes',
-    resourceId: userId,
-    ipAddress: req.ip || 'unknown',
-    riskLevel: RiskLevel.MEDIUM,
-    additionalContext: { codesCount: mfaSetup.backupCodes.length }
-  });
+  const backupCodes = await mfaService.replaceBackupCodes(userId, req.ip);
 
   res.json({
     success: true,
     data: {
-      backupCodes: mfaSetup.backupCodes,
-      message: 'Backup codes generated successfully. Please save them securely.'
-    }
+      backupCodes,
+      message: 'Backup codes generated successfully. Please save them securely.',
+    },
   });
 }, { audit: { action: 'create', entityType: 'mfaBackupCodes' } }));
 
 /**
  * DELETE /api/auth/mfa/disable
- * Disable MFA for user (requires current MFA verification)
+ * Persistently disable MFA for user (requires current MFA verification - SEC-M04)
  */
 router.delete('/disable', secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  // Require MFA verification to disable MFA (security best practice)
   if (!req.session?.mfaVerified) {
     throw new ForbiddenError('MFA verification required to disable MFA');
   }
 
-  await auditService.logAuditEvent({
-    action: AuditAction.DELETE,
-    resourceType: 'mfa_settings',
-    resourceId: userId,
-    ipAddress: req.ip || 'unknown',
-    riskLevel: RiskLevel.HIGH,
-    additionalContext: { 
-      action: 'mfa_disabled',
-      previouslyEnabled: true
-    }
-  });
+  await mfaService.disableMFA(userId, req.ip);
+
+  if (req.session) {
+    req.session.mfaVerified = false;
+    req.session.mfaEnabled = false;
+    delete req.session.mfaVerifiedAt;
+  }
 
   logger.info('MFA disabled for user', { userId });
 
@@ -378,8 +374,8 @@ router.delete('/disable', secureHandler(async (req: MultiTenantRequest, res: Res
     success: true,
     data: {
       message: 'Multi-factor authentication has been disabled',
-      mfaEnabled: false
-    }
+      mfaEnabled: false,
+    },
   });
 }, { audit: { action: 'delete', entityType: 'mfaSettings' } }));
 

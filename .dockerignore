@@ -1,15 +1,67 @@
+# Dependencies & build output
 node_modules
 dist
+release
+storybook-static
+.cache
+
+# Version control & CI
 .git
 .github
+
+# Environment files & secrets (OPS-11)
 .env
-.DS_Store
+.env*
+!.env.example
+!.env.production.example
+*.key
+*.pem
+keys.*
+gcloud-service-key.json
+api-keys/
+
+# Local databases, uploads & runtime data
+.pgdata-test-*
+local-data
+local-data-test
+test-data
+data
+uploads
+
+# Test, coverage & scratch artifacts
+tests
 coverage
+artifacts
+scratch
+development-archive
+playwright-report
+test-results
+.playwright
+.tmp-*
+*.log
+*.txt
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-logs
+electron-builder-debug.log
+npm-audit-results.json
+sbom.cdx.json
+vector.tar.gz
+
+# Desktop, packaging & non-container infra
+electron
+build
+*.exe
+*.msix
+*.7z
+k8s
+aws
+azure
+gcp
+monitoring
+
+# Docs & OS metadata
+.DS_Store
 *.md
 docs
-tests
-development-archive
+stories

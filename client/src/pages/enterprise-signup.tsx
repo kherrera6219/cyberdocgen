@@ -9,8 +9,9 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { CheckCircle, AlertCircle, Lock, Mail, Phone, Shield, Zap, Smartphone } from 'lucide-react';
+import { CheckCircle, AlertCircle, Lock, Mail, Shield, Zap, Smartphone } from 'lucide-react';
 import { apiRequest } from '@/lib/queryClient';
+import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
 import { sanitizeEmailInput, sanitizeSingleLineInput } from '@/lib/inputSanitization';
@@ -19,12 +20,15 @@ const signupSchema = z.object({
   email: z.string().email('Invalid email address'),
   password: z.string()
     .min(12, 'Password must be at least 12 characters')
-    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/, 
+    .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]/,
            'Password must contain uppercase, lowercase, number, and special character'),
   confirmPassword: z.string(),
   firstName: z.string().min(1, 'First name required'),
   lastName: z.string().min(1, 'Last name required'),
-  phoneNumber: z.string().regex(/^\+?[1-9]\d{1,14}$/, 'Invalid phone number format').optional(),
+  phoneNumber: z.union([
+    z.literal(''),
+    z.string().regex(/^\+?[1-9]\d{1,14}$/, 'Invalid phone number format'),
+  ]).optional(),
 }).refine((data) => data.password === data.confirmPassword, {
   message: "Passwords don't match",
   path: ["confirmPassword"],
@@ -52,7 +56,7 @@ export default function EnterpriseSignup() {
 
   const signupMutation = useMutation({
     mutationFn: async (data: SignupForm) => {
-      const { confirmPassword, ...signupData } = data;
+      const { confirmPassword: _confirmPassword, ...signupData } = data;
       return apiRequest('/api/auth/enterprise/signup', 'POST', {
         ...signupData,
         email: sanitizeEmailInput(signupData.email),
@@ -63,23 +67,24 @@ export default function EnterpriseSignup() {
           : undefined,
       });
     },
-    onSuccess: (data) => {
-      setAccountData(data);
+    onSuccess: (rawResponse) => {
+      setAccountData(rawResponse?.data ?? rawResponse);
       setStep('success');
       toast({
         title: "Account Created",
         description: "Please check your email to verify your account.",
       });
     },
-    onError: (error: any) => {
-      if (error.message.includes('already exists')) {
+    onError: (error: unknown) => {
+      const friendlyMessage = getUserFriendlyErrorMessage(error, 'Account creation failed. Please try again.');
+      if (friendlyMessage.toLowerCase().includes('already exists')) {
         form.setError('email', { message: 'An account with this email already exists' });
       } else {
-        form.setError('root', { message: error.message || 'Account creation failed' });
+        form.setError('root', { message: friendlyMessage });
       }
       toast({
         title: "Signup Failed",
-        description: error.message || 'Account creation failed',
+        description: friendlyMessage,
         variant: "destructive",
       });
     },
@@ -94,9 +99,17 @@ export default function EnterpriseSignup() {
     onSuccess: () => {
       setLocation('/login');
     },
+    onError: (error: unknown) => {
+      toast({
+        title: "Verification Failed",
+        description: getUserFriendlyErrorMessage(error, 'Email verification failed. Please try again.'),
+        variant: "destructive",
+      });
+    },
   });
 
   const onSubmit = (data: SignupForm) => {
+    form.clearErrors('root');
     signupMutation.mutate(data);
   };
 
@@ -113,7 +126,7 @@ export default function EnterpriseSignup() {
           <CardHeader className="text-center">
             <h1 className="sr-only">Account Created Successfully</h1>
             <div className="mx-auto w-16 h-16 bg-green-100 dark:bg-green-900/30 rounded-full flex items-center justify-center mb-4">
-              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" />
+              <CheckCircle className="h-8 w-8 text-green-600 dark:text-green-400" aria-hidden="true" />
             </div>
             <CardTitle className="text-2xl">Account Created Successfully!</CardTitle>
             <CardDescription>
@@ -123,7 +136,7 @@ export default function EnterpriseSignup() {
           <CardContent className="space-y-6">
             <div className="bg-blue-50 dark:bg-blue-900/30 p-4 rounded-lg">
               <div className="flex items-center gap-2 mb-2">
-                <Mail className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+                <Mail className="h-5 w-5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span className="font-semibold">Email Verification Required</span>
               </div>
               <p className="text-sm text-gray-600 dark:text-gray-300">
@@ -133,24 +146,24 @@ export default function EnterpriseSignup() {
 
             <div className="space-y-3">
               <h3 className="font-semibold flex items-center gap-2">
-                <Shield className="h-5 w-5" />
+                <Shield className="h-5 w-5" aria-hidden="true" />
                 Account Features
               </h3>
               <ul className="space-y-2 text-sm">
                 <li className="flex items-center gap-2">
-                  <Badge variant="secondary"><CheckCircle className="w-3 h-3" /></Badge>
+                  <Badge variant="secondary"><CheckCircle className="w-3 h-3" aria-hidden="true" /></Badge>
                   Enterprise-grade security
                 </li>
                 <li className="flex items-center gap-2">
-                  <Badge variant="secondary"><Zap className="w-3 h-3" /></Badge>
+                  <Badge variant="secondary"><Zap className="w-3 h-3" aria-hidden="true" /></Badge>
                   Multi-factor authentication support
                 </li>
                 <li className="flex items-center gap-2">
-                  <Badge variant="secondary"><Lock className="w-3 h-3" /></Badge>
+                  <Badge variant="secondary"><Lock className="w-3 h-3" aria-hidden="true" /></Badge>
                   Passkey authentication
                 </li>
                 <li className="flex items-center gap-2">
-                  <Badge variant="secondary"><Smartphone className="w-3 h-3" /></Badge>
+                  <Badge variant="secondary"><Smartphone className="w-3 h-3" aria-hidden="true" /></Badge>
                   Google Authenticator integration
                 </li>
               </ul>
@@ -183,7 +196,7 @@ export default function EnterpriseSignup() {
         <CardHeader className="text-center">
           <h1 className="sr-only">Create Enterprise Account</h1>
           <div className="mx-auto w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
-            <Shield className="h-8 w-8 text-blue-600 dark:text-blue-400" />
+            <Shield className="h-8 w-8 text-blue-600 dark:text-blue-400" aria-hidden="true" />
           </div>
           <CardTitle className="text-2xl">Create Enterprise Account</CardTitle>
           <CardDescription>
@@ -191,28 +204,36 @@ export default function EnterpriseSignup() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4" noValidate>
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label htmlFor="firstName">First Name</Label>
                 <Input
                   id="firstName"
+                  aria-invalid={Boolean(form.formState.errors.firstName)}
+                  aria-describedby={form.formState.errors.firstName ? 'firstName-error' : undefined}
                   {...form.register('firstName')}
                   className={form.formState.errors.firstName ? 'border-red-500' : ''}
                 />
                 {form.formState.errors.firstName && (
-                  <p className="text-sm text-red-600">{form.formState.errors.firstName.message}</p>
+                  <p id="firstName-error" role="alert" className="text-sm text-red-600">
+                    {form.formState.errors.firstName.message}
+                  </p>
                 )}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="lastName">Last Name</Label>
                 <Input
                   id="lastName"
+                  aria-invalid={Boolean(form.formState.errors.lastName)}
+                  aria-describedby={form.formState.errors.lastName ? 'lastName-error' : undefined}
                   {...form.register('lastName')}
                   className={form.formState.errors.lastName ? 'border-red-500' : ''}
                 />
                 {form.formState.errors.lastName && (
-                  <p className="text-sm text-red-600">{form.formState.errors.lastName.message}</p>
+                  <p id="lastName-error" role="alert" className="text-sm text-red-600">
+                    {form.formState.errors.lastName.message}
+                  </p>
                 )}
               </div>
             </div>
@@ -222,11 +243,15 @@ export default function EnterpriseSignup() {
               <Input
                 id="email"
                 type="email"
+                aria-invalid={Boolean(form.formState.errors.email)}
+                aria-describedby={form.formState.errors.email ? 'email-error' : undefined}
                 {...form.register('email')}
                 className={form.formState.errors.email ? 'border-red-500' : ''}
               />
               {form.formState.errors.email && (
-                <p className="text-sm text-red-600">{form.formState.errors.email.message}</p>
+                <p id="email-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.email.message}
+                </p>
               )}
             </div>
 
@@ -236,11 +261,15 @@ export default function EnterpriseSignup() {
                 id="phoneNumber"
                 type="tel"
                 placeholder="+1234567890"
+                aria-invalid={Boolean(form.formState.errors.phoneNumber)}
+                aria-describedby={form.formState.errors.phoneNumber ? 'phoneNumber-error' : undefined}
                 {...form.register('phoneNumber')}
                 className={form.formState.errors.phoneNumber ? 'border-red-500' : ''}
               />
               {form.formState.errors.phoneNumber && (
-                <p className="text-sm text-red-600">{form.formState.errors.phoneNumber.message}</p>
+                <p id="phoneNumber-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.phoneNumber.message}
+                </p>
               )}
             </div>
 
@@ -250,11 +279,15 @@ export default function EnterpriseSignup() {
                 id="password"
                 type="password"
                 autoComplete="new-password"
+                aria-invalid={Boolean(form.formState.errors.password)}
+                aria-describedby={form.formState.errors.password ? 'password-error' : undefined}
                 {...form.register('password')}
                 className={form.formState.errors.password ? 'border-red-500' : ''}
               />
               {form.formState.errors.password && (
-                <p className="text-sm text-red-600">{form.formState.errors.password.message}</p>
+                <p id="password-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.password.message}
+                </p>
               )}
             </div>
 
@@ -264,17 +297,21 @@ export default function EnterpriseSignup() {
                 id="confirmPassword"
                 type="password"
                 autoComplete="new-password"
+                aria-invalid={Boolean(form.formState.errors.confirmPassword)}
+                aria-describedby={form.formState.errors.confirmPassword ? 'confirmPassword-error' : undefined}
                 {...form.register('confirmPassword')}
                 className={form.formState.errors.confirmPassword ? 'border-red-500' : ''}
               />
               {form.formState.errors.confirmPassword && (
-                <p className="text-sm text-red-600">{form.formState.errors.confirmPassword.message}</p>
+                <p id="confirmPassword-error" role="alert" className="text-sm text-red-600">
+                  {form.formState.errors.confirmPassword.message}
+                </p>
               )}
             </div>
 
             <div className="bg-amber-50 dark:bg-amber-900/30 p-3 rounded-lg">
               <div className="flex items-start gap-2">
-                <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400 mt-0.5" />
+                <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400 mt-0.5" aria-hidden="true" />
                 <div className="text-sm">
                   <p className="font-semibold text-amber-800 dark:text-amber-300">Password Requirements:</p>
                   <ul className="text-amber-700 dark:text-amber-400 mt-1 space-y-1">
@@ -287,8 +324,8 @@ export default function EnterpriseSignup() {
             </div>
 
             {form.formState.errors.root && (
-              <Alert variant="destructive">
-                <AlertCircle className="h-4 w-4" />
+              <Alert variant="destructive" role="alert">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
                 <AlertDescription>{form.formState.errors.root.message}</AlertDescription>
               </Alert>
             )}

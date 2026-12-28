@@ -1,8 +1,9 @@
 #!/usr/bin/env tsx
 
-import { spawn } from 'child_process';
-import { existsSync } from 'fs';
-import { logger } from '../server/utils/logger';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 interface BuildCheck {
   name: string;
@@ -11,25 +12,32 @@ interface BuildCheck {
   details?: string;
 }
 
-const ALLOWED_COMMANDS = ['npm', 'npx'] as const;
-type AllowedCommand = typeof ALLOWED_COMMANDS[number];
+const ALLOWED_COMMANDS = ['npm', 'npx', 'node'] as const;
+type AllowedCommand = (typeof ALLOWED_COMMANDS)[number];
 
 function isAllowedCommand(command: string): command is AllowedCommand {
   return ALLOWED_COMMANDS.includes(command as AllowedCommand);
 }
 
-async function runCommand(command: AllowedCommand, args: string[]): Promise<{ success: boolean; output: string }> {
+async function runCommand(
+  command: AllowedCommand,
+  args: string[],
+): Promise<{ success: boolean; output: string }> {
   if (!isAllowedCommand(command)) {
     return { success: false, output: `Command not allowed: ${command}` };
   }
-  
+
   return new Promise((resolve) => {
-    const proc = spawn(command, args, { stdio: 'pipe' });
+    const proc = spawn(command, args, { stdio: 'pipe', shell: process.platform === 'win32' });
     let output = '';
-    
-    proc.stdout?.on('data', (data) => output += data.toString());
-    proc.stderr?.on('data', (data) => output += data.toString());
-    
+
+    proc.stdout?.on('data', (data) => {
+      output += data.toString();
+    });
+    proc.stderr?.on('data', (data) => {
+      output += data.toString();
+    });
+
     proc.on('close', (code) => {
       resolve({ success: code === 0, output });
     });
@@ -38,62 +46,77 @@ async function runCommand(command: AllowedCommand, args: string[]): Promise<{ su
 
 async function checkClientBuild(): Promise<BuildCheck> {
   try {
-    const result = await runCommand('npm', ['run', 'build:client']);
-    
+    const result = await runCommand('npx', ['vite', 'build']);
+
     if (!result.success) {
       return {
         name: 'Client Build',
         status: 'fail',
-        message: 'Client build failed',
-        details: result.output
+        message: 'Vite client build failed',
+        details: result.output,
       };
     }
-    
-    if (existsSync('client/dist')) {
+
+    if (existsSync(path.join(process.cwd(), 'dist', 'public', 'index.html'))) {
       return {
         name: 'Client Build',
         status: 'pass',
-        message: 'Client build successful'
+        message: 'Client build successful (dist/public/index.html)',
       };
     }
-    
-    return {
-      name: 'Client Build',
-      status: 'warning',
-      message: 'Build completed but dist folder not found'
-    };
-  } catch (error: any) {
+
     return {
       name: 'Client Build',
       status: 'fail',
-      message: `Build error: ${error.message}`
+      message: 'Vite build completed but dist/public/index.html was not found',
+    };
+  } catch (error: unknown) {
+    return {
+      name: 'Client Build',
+      status: 'fail',
+      message: `Build error: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
 
 async function checkServerBuild(): Promise<BuildCheck> {
   try {
-    const result = await runCommand('npm', ['run', 'build:server']);
-    
+    const result = await runCommand('node', ['scripts/build-server.js']);
+
     if (!result.success) {
       return {
         name: 'Server Build',
         status: 'fail',
         message: 'Server build failed',
-        details: result.output
+        details: result.output,
       };
     }
-    
+
+    const requiredOutputs = [
+      'dist/index.cjs',
+      'dist/migrations/postgres',
+      'dist/migrations/pglite',
+    ];
+    const missing = requiredOutputs.filter((rel) => !existsSync(path.join(process.cwd(), rel)));
+
+    if (missing.length > 0) {
+      return {
+        name: 'Server Build',
+        status: 'fail',
+        message: `Missing expected server build outputs: ${missing.join(', ')}`,
+      };
+    }
+
     return {
       name: 'Server Build',
       status: 'pass',
-      message: 'Server build successful'
+      message: 'Server build successful (dist/index.cjs + migrations)',
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       name: 'Server Build',
       status: 'fail',
-      message: `Build error: ${error.message}`
+      message: `Build error: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
@@ -101,26 +124,26 @@ async function checkServerBuild(): Promise<BuildCheck> {
 async function checkLinting(): Promise<BuildCheck> {
   try {
     const result = await runCommand('npm', ['run', 'lint']);
-    
+
     if (!result.success) {
       return {
         name: 'Code Linting',
-        status: 'warning',
-        message: 'Linting issues found',
-        details: result.output
+        status: 'fail',
+        message: 'Linting errors found',
+        details: result.output,
       };
     }
-    
+
     return {
       name: 'Code Linting',
       status: 'pass',
-      message: 'No linting issues'
+      message: 'No linting errors',
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       name: 'Code Linting',
       status: 'fail',
-      message: `Linting error: ${error.message}`
+      message: `Linting error: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
@@ -128,105 +151,106 @@ async function checkLinting(): Promise<BuildCheck> {
 async function checkTypeScript(): Promise<BuildCheck> {
   try {
     const result = await runCommand('npx', ['tsc', '--noEmit']);
-    
+
     if (!result.success) {
       return {
         name: 'TypeScript Check',
         status: 'fail',
         message: 'TypeScript errors found',
-        details: result.output
+        details: result.output,
       };
     }
-    
+
     return {
       name: 'TypeScript Check',
       status: 'pass',
-      message: 'No TypeScript errors'
+      message: 'No TypeScript errors',
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       name: 'TypeScript Check',
       status: 'fail',
-      message: `TypeScript check error: ${error.message}`
+      message: `TypeScript check error: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
 
 async function checkDependencies(): Promise<BuildCheck> {
   try {
-    const result = await runCommand('npm', ['audit']);
-    
-    if (result.output.includes('high') || result.output.includes('critical')) {
+    const result = await runCommand('npm', ['audit', '--omit=dev', '--audit-level=high']);
+
+    if (!result.success) {
       return {
         name: 'Dependency Security',
-        status: 'warning',
-        message: 'Security vulnerabilities found',
-        details: result.output
+        status: 'fail',
+        message: 'High or critical production vulnerabilities found',
+        details: result.output,
       };
     }
-    
+
     return {
       name: 'Dependency Security',
       status: 'pass',
-      message: 'No critical vulnerabilities'
+      message: 'No high or critical production vulnerabilities',
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     return {
       name: 'Dependency Security',
       status: 'fail',
-      message: `Audit error: ${error.message}`
+      message: `Audit error: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
 
 async function main() {
-  console.log('🔍 Production Build Error and Bug Check');
-  console.log('=====================================\n');
+  console.log('Production Build Verification');
+  console.log('=============================\n');
 
-  const checks = await Promise.all([
-    checkClientBuild(),
-    checkServerBuild(),
+  // Run client & server builds sequentially so dist/ is not clobbered concurrently
+  const clientBuild = await checkClientBuild();
+  const serverBuild = await checkServerBuild();
+  const [lintCheck, tsCheck, depsCheck] = await Promise.all([
     checkLinting(),
     checkTypeScript(),
-    checkDependencies()
+    checkDependencies(),
   ]);
 
-  const passed = checks.filter(c => c.status === 'pass').length;
-  const warnings = checks.filter(c => c.status === 'warning').length;
-  const failed = checks.filter(c => c.status === 'fail').length;
+  const checks = [clientBuild, serverBuild, lintCheck, tsCheck, depsCheck];
+  const passed = checks.filter((c) => c.status === 'pass').length;
+  const warnings = checks.filter((c) => c.status === 'warning').length;
+  const failed = checks.filter((c) => c.status === 'fail').length;
 
-  // Display results
   for (const check of checks) {
-    const icon = check.status === 'pass' ? '✅' : 
-                check.status === 'warning' ? '⚠️' : '❌';
-    
-    console.log(`${icon} ${check.name}: ${check.message}`);
+    const icon = check.status === 'pass' ? 'PASS' : check.status === 'warning' ? 'WARN' : 'FAIL';
+    console.log(`[${icon}] ${check.name}: ${check.message}`);
     if (check.details) {
-      console.log(`   Details: ${check.details.slice(0, 200)}${check.details.length > 200 ? '...' : ''}`);
+      console.log(
+        `       Details: ${check.details.slice(0, 300)}${check.details.length > 300 ? '...' : ''}`,
+      );
     }
-    console.log();
   }
 
-  // Summary
-  console.log('📊 Build Check Summary:');
-  console.log(`✅ Passed: ${passed}/${checks.length}`);
-  console.log(`⚠️  Warnings: ${warnings}/${checks.length}`);
-  console.log(`❌ Failed: ${failed}/${checks.length}\n`);
+  console.log('\nBuild Check Summary:');
+  console.log(`  Passed  : ${passed}/${checks.length}`);
+  console.log(`  Warnings: ${warnings}/${checks.length}`);
+  console.log(`  Failed  : ${failed}/${checks.length}\n`);
 
-  if (failed === 0 && warnings <= 1) {
-    console.log('🎉 BUILD READY FOR PRODUCTION');
-    console.log('All critical checks passed. Ready for deployment.');
+  if (failed === 0 && warnings === 0) {
+    console.log('BUILD READY FOR PRODUCTION');
   } else if (failed === 0) {
-    console.log('⚠️  BUILD READY WITH WARNINGS');
-    console.log('Build is functional but has minor issues.');
+    console.log('BUILD READY WITH WARNINGS');
   } else {
-    console.log('❌ BUILD NOT READY');
-    console.log('Critical issues must be resolved before production.');
+    console.log('BUILD NOT READY');
   }
 
   process.exit(failed > 0 ? 1 : 0);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch(console.error);
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const currentPath = path.resolve(fileURLToPath(import.meta.url));
+if (invokedPath && currentPath.toLowerCase() === invokedPath.toLowerCase()) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
 }

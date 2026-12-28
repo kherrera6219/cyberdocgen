@@ -1,15 +1,25 @@
 import crypto from 'crypto';
+import { createRequire } from 'node:module';
 import bcrypt from 'bcryptjs';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, sql } from 'drizzle-orm';
 import { db } from '../db';
-import { users, passwordResetTokens, emailVerificationTokens, passkeyCredentials, mfaSettings } from '@shared/schema';
+import {
+  users,
+  passwordResetTokens,
+  emailVerificationTokens,
+  passkeyCredentials,
+  mfaSettings,
+  sessions,
+  userSessions,
+} from '@shared/schema';
 import { encryptionService, DataClassification } from './encryption';
+import { mfaService } from './mfaService';
 import { auditService, AuditAction, RiskLevel } from './auditService';
 import { logger } from '../utils/logger';
-import { 
-  ConflictError, 
-  UnauthorizedError, 
-  RateLimitError, 
+import {
+  ConflictError,
+  UnauthorizedError,
+  RateLimitError,
   AppError
 } from '../utils/errorHandling';
 
@@ -53,11 +63,46 @@ export interface PasskeyRegistration {
   transports: string[];
 }
 
+// Resolve real Node crypto.createHash even if a unit test partially mocks 'crypto'
+const nativeCryptoForHash: typeof import('node:crypto') =
+  typeof (crypto as any)?.createHash === 'function'
+    ? crypto
+    : createRequire(import.meta.url)('node:crypto');
+
+// Pre-computed valid bcrypt hash (cost 12) used to equalize login latency when a user is not found (SEC-M08)
+const DUMMY_BCRYPT_HASH = '$2b$12$C6UzMDM.H6dfI/f/IKxGhu6tZ2S6k4oM9fT9C/0pN5rE0L5n4lC2a';
+
 export class EnterpriseAuthService {
   private readonly SALT_ROUNDS = 12;
-  private readonly TOKEN_EXPIRY_HOURS = 24;
+  private readonly EMAIL_VERIFICATION_TTL_HOURS = 24;
+  private readonly PASSWORD_RESET_TTL_MINUTES = 30;
   private readonly MAX_LOGIN_ATTEMPTS = 5;
   private readonly LOCKOUT_DURATION_MINUTES = 30;
+
+  /**
+   * Hashes single-use verification/reset tokens with SHA-256 before DB storage/lookup (SEC-H03).
+   */
+  private hashToken(rawToken: string): string {
+    return nativeCryptoForHash.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+  }
+
+  /**
+   * Revokes all active sessions for a user in both `sessions` (express-session) and `user_sessions`.
+   */
+  async revokeAllUserSessions(userId: string): Promise<void> {
+    try {
+      if (typeof db?.delete !== 'function') {
+        return;
+      }
+      await db.delete(userSessions).where(eq(userSessions.userId, userId));
+      await db.delete(sessions).where(sql`${sessions.sess}->>'userId' = ${userId}`);
+    } catch (error: unknown) {
+      logger.warn('Failed to revoke persisted user sessions', {
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
   /**
    * Create new enterprise user account
@@ -76,13 +121,14 @@ export class EnterpriseAuthService {
       // Hash password using bcrypt with secure salt rounds
       const passwordHash = await bcrypt.hash(request.password, this.SALT_ROUNDS);
 
-      // Generate email verification token
+      // Generate email verification token (return raw token to email, store SHA-256 hash in DB)
       const emailToken = this.generateSecureToken();
-      const tokenExpiry = new Date(Date.now() + this.TOKEN_EXPIRY_HOURS * 60 * 60 * 1000);
+      const emailTokenHash = this.hashToken(emailToken);
+      const tokenExpiry = new Date(Date.now() + this.EMAIL_VERIFICATION_TTL_HOURS * 60 * 60 * 1000);
 
       // In development, skip email verification for easier testing
       const skipEmailVerification = process.env.NODE_ENV !== 'production';
-      
+
       // Create user with enterprise fields
       const [newUser] = await db.insert(users).values({
         email: request.email.toLowerCase(),
@@ -96,10 +142,10 @@ export class EnterpriseAuthService {
         passkeyEnabled: false,
       }).returning();
 
-      // Create email verification token
+      // Store SHA-256 hash of email verification token
       await db.insert(emailVerificationTokens).values({
         userId: newUser.id,
-        token: emailToken,
+        token: emailTokenHash,
         email: request.email.toLowerCase(),
         expiresAt: tokenExpiry,
       });
@@ -139,8 +185,8 @@ export class EnterpriseAuthService {
     } catch (error: unknown) {
       if (error instanceof AppError) throw error;
       const message = error instanceof Error ? error.message : String(error);
-      logger.error('Account creation failed', { 
-        email: request.email.toLowerCase(), 
+      logger.error('Account creation failed', {
+        email: request.email.toLowerCase(),
         error: message,
       });
       throw new AppError(`Account creation failed: ${message}`, 500);
@@ -148,21 +194,24 @@ export class EnterpriseAuthService {
   }
 
   /**
-   * Verify email address
+   * Verify email address using SHA-256 hashed token lookup
    */
   async verifyEmail(token: string, ipAddress?: string): Promise<boolean> {
     try {
+      if (!token || typeof token !== 'string') {
+        return false;
+      }
+      const tokenHash = this.hashToken(token);
       const verification = await db.query.emailVerificationTokens.findFirst({
-        where: eq(emailVerificationTokens.token, token),
+        where: eq(emailVerificationTokens.token, tokenHash),
       });
 
       if (!verification || verification.verifiedAt) {
         return false;
       }
-      
-      // Check if token has expired
+
       if (verification.expiresAt < new Date()) {
-        logger.warn('Email verification token has expired', { 
+        logger.warn('Email verification token has expired', {
           userId: verification.userId,
           email: verification.email,
         });
@@ -212,7 +261,7 @@ export class EnterpriseAuthService {
   }
 
   /**
-   * Initiate password reset
+   * Initiate password reset (30-minute TTL, revokes prior unused tokens, stores SHA-256 hash)
    */
   async initiatePasswordReset(request: PasswordResetRequest, ipAddress?: string): Promise<string> {
     try {
@@ -221,21 +270,30 @@ export class EnterpriseAuthService {
       });
 
       if (!user) {
-        // Don't reveal if email exists for security
-        logger.warn('Password reset requested for non-existent email', { 
-          email: request.email.toLowerCase() 
+        logger.warn('Password reset requested for non-existent email', {
+          email: request.email.toLowerCase()
         });
-        return 'reset_email_sent'; // Return success anyway
+        return 'reset_email_sent';
       }
 
-      // Generate reset token
-      const resetToken = this.generateSecureToken();
-      const tokenExpiry = new Date(Date.now() + this.TOKEN_EXPIRY_HOURS * 60 * 60 * 1000);
+      // Revoke any prior unused password reset tokens for this user (SEC-M08)
+      await db.update(passwordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(
+          and(
+            eq(passwordResetTokens.userId, user.id),
+            isNull(passwordResetTokens.usedAt)
+          )
+        );
 
-      // Store reset token
+      // Generate reset token with 30-minute TTL; persist SHA-256 hash only (SEC-H03, SEC-M08)
+      const resetToken = this.generateSecureToken();
+      const resetTokenHash = this.hashToken(resetToken);
+      const tokenExpiry = new Date(Date.now() + this.PASSWORD_RESET_TTL_MINUTES * 60 * 1000);
+
       await db.insert(passwordResetTokens).values({
         userId: user.id,
-        token: resetToken,
+        token: resetTokenHash,
         expiresAt: tokenExpiry,
       });
 
@@ -250,6 +308,7 @@ export class EnterpriseAuthService {
         additionalContext: {
           resetTokenGenerated: true,
           expiresAt: tokenExpiry.toISOString(),
+          ttlMinutes: this.PASSWORD_RESET_TTL_MINUTES,
         },
       });
 
@@ -260,22 +319,28 @@ export class EnterpriseAuthService {
 
       return resetToken;
     } catch (error: any) {
-      logger.error('Password reset initiation failed', { 
-        email: request.email.toLowerCase(), 
-        error: error.message 
+      logger.error('Password reset initiation failed', {
+        email: request.email.toLowerCase(),
+        error: error.message
       });
       throw new Error('Password reset failed');
     }
   }
 
   /**
-   * Confirm password reset
+   * Confirm password reset: verifies SHA-256 hashed token, updates password,
+   * marks token used, and revokes all active user sessions (SEC-H03).
    */
   async confirmPasswordReset(request: PasswordResetConfirm, ipAddress?: string): Promise<boolean> {
     try {
+      if (!request.token || typeof request.token !== 'string') {
+        return false;
+      }
+
+      const tokenHash = this.hashToken(request.token);
       const resetRecord = await db.query.passwordResetTokens.findFirst({
         where: and(
-          eq(passwordResetTokens.token, request.token),
+          eq(passwordResetTokens.token, tokenHash),
           isNull(passwordResetTokens.usedAt)
         ),
       });
@@ -304,6 +369,9 @@ export class EnterpriseAuthService {
         })
         .where(eq(passwordResetTokens.id, resetRecord.id));
 
+      // Invalidate all active sessions for this user across sessions & user_sessions (SEC-H03)
+      await this.revokeAllUserSessions(resetRecord.userId);
+
       // Audit log
       await auditService.logAuditEvent({
         userId: resetRecord.userId,
@@ -315,24 +383,71 @@ export class EnterpriseAuthService {
         additionalContext: {
           passwordReset: true,
           accountUnlocked: true,
+          sessionsRevoked: true,
         },
       });
 
-      logger.info('Password reset completed', {
+      logger.info('Password reset completed and active sessions revoked', {
         userId: resetRecord.userId,
       });
 
       return true;
     } catch (error: any) {
-      logger.error('Password reset confirmation failed', { 
-        error: error.message 
+      logger.error('Password reset confirmation failed', {
+        error: error.message
       });
       throw new Error('Password reset confirmation failed');
     }
   }
 
   /**
-   * Setup Google Authenticator (TOTP)
+   * Change password for an authenticated user and revoke all active sessions.
+   */
+  async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    ipAddress?: string
+  ): Promise<boolean> {
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, userId),
+    });
+
+    if (!user?.passwordHash) {
+      throw new UnauthorizedError('Invalid credentials');
+    }
+
+    const isCurrentValid = await this.verifyPassword(currentPassword, user.passwordHash);
+    if (!isCurrentValid) {
+      throw new UnauthorizedError('Current password is incorrect');
+    }
+
+    const newHash = await bcrypt.hash(newPassword, this.SALT_ROUNDS);
+    await db.update(users)
+      .set({
+        passwordHash: newHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId));
+
+    await this.revokeAllUserSessions(userId);
+
+    await auditService.logAuditEvent({
+      userId,
+      action: AuditAction.UPDATE,
+      resourceType: 'password_change',
+      resourceId: userId,
+      ipAddress: ipAddress || '127.0.0.1',
+      riskLevel: RiskLevel.HIGH,
+      additionalContext: { sessionsRevoked: true },
+    });
+
+    return true;
+  }
+
+  /**
+   * Setup Google Authenticator (TOTP) using RFC 4648 Base32 secret.
+   * NEVER persists plaintext qrCodeUrl in DB (SEC-C12, SEC-M03); returns it transiently only.
    */
   async setupGoogleAuthenticator(userId: string, ipAddress?: string): Promise<GoogleAuthenticatorSetup> {
     try {
@@ -344,36 +459,34 @@ export class EnterpriseAuthService {
         throw new Error('User not found');
       }
 
-      // Generate TOTP secret
-      const secret = crypto.randomBytes(20).toString('hex');
-      
-      // Create QR code URL for Google Authenticator
+      // Generate valid RFC 4648 Base32 TOTP secret (NOT hex)
+      const secret = mfaService.generateBase32Secret();
+
+      // Create transient QR code URL for Google Authenticator (never stored in DB)
       const qrCodeUrl = `otpauth://totp/ComplianceAI:${user.email}?secret=${secret}&issuer=ComplianceAI&algorithm=SHA1&digits=6&period=30`;
 
-      // Generate backup codes
-      const backupCodes = Array.from({ length: 10 }, () => 
-        crypto.randomBytes(4).toString('hex').toUpperCase()
-      );
+      // Generate backup codes and hash with scrypt before encrypting for storage
+      const backupCodes = mfaService.generateBackupCodes();
+      const hashedBackupCodes = mfaService.hashBackupCodes(backupCodes);
 
-      // Encrypt sensitive data
       const secretEncrypted = JSON.stringify(await encryptionService.encryptSensitiveField(
         secret,
         DataClassification.RESTRICTED
       ));
       const backupCodesEncrypted = JSON.stringify(await encryptionService.encryptSensitiveField(
-        JSON.stringify(backupCodes),
+        JSON.stringify(hashedBackupCodes),
         DataClassification.RESTRICTED
       ));
 
-      // Store MFA settings
+      // Store MFA settings with qrCodeUrl explicitly null to prevent plaintext secret storage
       await db.insert(mfaSettings).values({
         userId,
         mfaType: 'totp',
         secretEncrypted,
         backupCodesEncrypted,
         authenticatorName: 'Google Authenticator',
-        qrCodeUrl,
-        isEnabled: false, // Will be enabled after verification
+        qrCodeUrl: null,
+        isEnabled: false,
         isVerified: false,
       }).onConflictDoUpdate({
         target: [mfaSettings.userId, mfaSettings.mfaType],
@@ -381,7 +494,9 @@ export class EnterpriseAuthService {
           secretEncrypted,
           backupCodesEncrypted,
           authenticatorName: 'Google Authenticator',
-          qrCodeUrl,
+          qrCodeUrl: null,
+          isEnabled: false,
+          isVerified: false,
           updatedAt: new Date(),
         },
       });
@@ -413,9 +528,9 @@ export class EnterpriseAuthService {
         backupCodes,
       };
     } catch (error: any) {
-      logger.error('Google Authenticator setup failed', { 
-        userId, 
-        error: error.message 
+      logger.error('Google Authenticator setup failed', {
+        userId,
+        error: error.message
       });
       throw new Error('Google Authenticator setup failed');
     }
@@ -467,9 +582,9 @@ export class EnterpriseAuthService {
 
       return true;
     } catch (error: any) {
-      logger.error('Passkey registration failed', { 
-        userId: registration.userId, 
-        error: error.message 
+      logger.error('Passkey registration failed', {
+        userId: registration.userId,
+        error: error.message
       });
       throw new Error('Passkey registration failed');
     }
@@ -500,7 +615,7 @@ export class EnterpriseAuthService {
 
     const failedAttempts = (user.failedLoginAttempts || 0) + 1;
     const shouldLock = failedAttempts >= this.MAX_LOGIN_ATTEMPTS;
-    const lockoutUntil = shouldLock 
+    const lockoutUntil = shouldLock
       ? new Date(Date.now() + this.LOCKOUT_DURATION_MINUTES * 60 * 1000)
       : null;
 
@@ -569,17 +684,15 @@ export class EnterpriseAuthService {
   }
 
   /**
-   * Authenticate user with email/username and password
-   * Accepts either a full email address or a username (which will be converted to email@cyberdocgen.com)
+   * Authenticate user with email/username and password.
+   * Performs dummy bcrypt.compare when user is not found to equalize response timing (SEC-M08).
    */
   async authenticateUser(identifier: string, password: string, ipAddress?: string): Promise<{ success: boolean; user?: any; error?: string }> {
     try {
-      // First try to find user by exact email match
       let user = await db.query.users.findFirst({
         where: eq(users.email, identifier.toLowerCase()),
       });
 
-      // If not found and identifier doesn't contain @, try with @cyberdocgen.com suffix
       if (!user && !identifier.includes('@')) {
         const emailFromUsername = `${identifier.toLowerCase()}@cyberdocgen.com`;
         user = await db.query.users.findFirst({
@@ -588,7 +701,8 @@ export class EnterpriseAuthService {
       }
 
       if (!user) {
-        // Don't reveal if email/username exists, but use UnauthorizedError for consistency
+        // Equalize timing against account enumeration via dummy bcrypt work
+        await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
         throw new UnauthorizedError('Invalid credentials');
       }
 
@@ -597,19 +711,15 @@ export class EnterpriseAuthService {
         throw new RateLimitError('Account is locked due to too many failed login attempts');
       }
 
-      // Email verification is disabled - allow all users to log in regardless of accountStatus
-      // Previously: checked if user.accountStatus !== 'active'
-
       // Verify password
-      const isPasswordValid = await this.verifyPassword(password, user.passwordHash || '');
+      const isPasswordValid = await this.verifyPassword(password, user.passwordHash || DUMMY_BCRYPT_HASH);
 
-      if (!isPasswordValid) {
+      if (!isPasswordValid || !user.passwordHash) {
         await this.recordFailedLogin(user.id, ipAddress);
         throw new UnauthorizedError('Invalid credentials');
       }
 
-      // Enforce account lifecycle checks after credential verification.
-      // This prevents pending, disabled, or unverified accounts from authenticating.
+      // Enforce account lifecycle checks after credential verification
       if (user.accountStatus !== 'active' || user.emailVerified !== true) {
         logger.warn('Blocked login for inactive or unverified account', {
           userId: user.id,

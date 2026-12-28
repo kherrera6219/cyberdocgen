@@ -7,9 +7,9 @@ on:
   pull_request:
     branches: [main]
 
+# Strict least-privilege top-level permissions; jobs declare any additional scopes needed
 permissions:
   contents: read
-  security-events: write
 
 # Cancel superseded runs on the same branch
 concurrency:
@@ -17,22 +17,25 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NODE_VERSION: "22"
+  NODE_VERSION: "22.14.0"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# JOB 1 – Lint & Type Check
-# Uses --ignore-scripts so native addons (keytar, better-sqlite3, electron)
-# are never compiled on the Linux runner, which avoids build-tool failures.
-# ─────────────────────────────────────────────────────────────────────────────
+# Action versions are pinned to exact release tags and managed by .github/dependabot.yml
+# (github-actions ecosystem). Pin to full 40-char commit SHAs via Dependabot updates.
+
 jobs:
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 1 – Lint, Type Check, UI Semantics & Schema Parity
+# ─────────────────────────────────────────────────────────────────────────────
   lint:
-    name: Lint & Type Check
+    name: Lint, Type Check & Parity
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -40,24 +43,31 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      # Restore path aliases that drizzle-kit needs for type resolution
       - name: TypeScript type check
         run: npx tsc --noEmit
 
       - name: Run ESLint
         run: npm run lint
 
+      - name: Check UI semantic links
+        run: npm run test:ui-semantics
+
+      - name: Validate database schema parity (PGlite vs PostgreSQL)
+        run: npm run db:validate-parity
+
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 2 – Unit & Integration Tests
+# JOB 2 – Unit, Integration & Accessibility Tests with Coverage Gate
 # ─────────────────────────────────────────────────────────────────────────────
   test:
-    name: Tests
+    name: Tests & Coverage Gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -65,24 +75,33 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      - name: Run unit & integration tests
-        run: npm run test:run
+      - name: Run unit & integration tests with coverage threshold enforcement
+        run: npm run test:coverage -- --run
         env:
           NODE_ENV: test
           SESSION_SECRET: ci-test-session-secret-32chars-ok
-          ENCRYPTION_KEY: 0000000000000000000000000000000000000000000000000000000000000000
-          DATA_INTEGRITY_SECRET: ci-test-integrity-secret
+          ENCRYPTION_KEY: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2
+          DATA_INTEGRITY_SECRET: ci-test-integrity-secret-minimum-32chars
+          AUDIT_LOG_SECRET: ci-test-audit-log-secret-minimum-32chars
+
+      - name: Run accessibility tests (jest-axe)
+        run: npm run test:a11y
+        env:
+          NODE_ENV: test
+          SESSION_SECRET: ci-test-session-secret-32chars-ok
+          ENCRYPTION_KEY: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2
+          DATA_INTEGRITY_SECRET: ci-test-integrity-secret-minimum-32chars
+          AUDIT_LOG_SECRET: ci-test-audit-log-secret-minimum-32chars
 
       - name: Upload coverage report
-        uses: codecov/codecov-action@v4
+        if: always()
+        uses: codecov/codecov-action@v4.6.0 # dependabot-managed
         with:
           fail_ci_if_error: false
         continue-on-error: true
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 3 – Security Scan (npm audit + CodeQL)
-# audit-level=critical keeps this gate green while high-severity advisories
-# that have no upstream fix are handled via the advisory workflow.
+# JOB 3 – Security Scan (npm audit --omit=dev --audit-level=high + CodeQL)
 # ─────────────────────────────────────────────────────────────────────────────
   security:
     name: Security Scan
@@ -92,10 +111,10 @@ jobs:
       security-events: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -103,20 +122,17 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      # Only block on critical; high-severity transitive deps with no fix
-      # are tracked via dependabot and the dependency-scan job.
-      - name: npm audit (critical only)
-        run: npm audit --audit-level=critical
-        continue-on-error: false
+      - name: npm audit (production deps, fail on high & critical)
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v3.27.0 # dependabot-managed
         with:
           languages: javascript-typescript
           queries: security-extended
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v3.27.0 # dependabot-managed
         with:
           category: "/language:javascript-typescript"
 
@@ -126,11 +142,13 @@ jobs:
   dependency-scan:
     name: Dependency Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -138,49 +156,46 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      - name: Run npm audit and export JSON
+      - name: Run production npm audit and export JSON
         run: |
-          npm audit --json > npm-audit-results.json || true
+          npm audit --omit=dev --json > npm-audit-results.json || true
           node -e "
             const fs = require('fs');
             const audit = JSON.parse(fs.readFileSync('npm-audit-results.json', 'utf8'));
             const vulns = audit.vulnerabilities || {};
-            const critical = Object.entries(vulns).filter(([,v]) => v && v.severity === 'critical');
-            if (critical.length) {
-              console.error('CRITICAL vulnerabilities found:');
-              for (const [name, val] of critical) {
+            const blocking = Object.entries(vulns).filter(
+              ([, v]) => v && (v.severity === 'critical' || v.severity === 'high')
+            );
+            if (blocking.length) {
+              console.error('Blocking HIGH/CRITICAL production vulnerabilities found:');
+              for (const [name, val] of blocking) {
                 console.error('  - ' + name + ' (' + val.severity + ')');
               }
               process.exit(1);
             }
-            const high = Object.entries(vulns).filter(([,v]) => v && v.severity === 'high');
-            if (high.length) {
-              console.warn('High-severity advisories (tracked via dependabot):');
-              for (const [name, val] of high) {
-                console.warn('  - ' + name + ' (' + val.severity + ')');
-              }
-            }
-            console.log('No critical vulnerabilities found.');
+            console.log('No high or critical production vulnerabilities found.');
           "
 
       - name: Upload audit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: npm-audit-results
           path: npm-audit-results.json
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 5 – License Scan
+# JOB 5 – License Scan (hard failure on copyleft AGPL/SSPL)
 # ─────────────────────────────────────────────────────────────────────────────
   license-scan:
     name: License Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -188,13 +203,10 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      - name: Check licenses
+      - name: Check licenses (hard fail on AGPL/SSPL)
         run: |
-          npx license-checker --summary --production --excludePrivatePackages 2>/dev/null || true
-          # Warn (not fail) on copyleft — human review required for edge cases
-          npx license-checker --production --excludePrivatePackages \
-            --failOn 'AGPL;SSPL' 2>/dev/null || \
-            echo "::warning::Potential copyleft license detected — please review."
+          npx --yes license-checker@25.0.1 --summary --production --excludePrivatePackages
+          npx --yes license-checker@25.0.1 --production --excludePrivatePackages --failOn 'AGPL;SSPL'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # JOB 6 – SBOM Generation
@@ -202,11 +214,13 @@ jobs:
   sbom:
     name: Generate SBOM
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -216,43 +230,37 @@ jobs:
 
       - name: Generate CycloneDX SBOM
         run: |
-          npx --yes @cyclonedx/cyclonedx-npm \
+          npx --yes @cyclonedx/cyclonedx-npm@1.19.3 \
             --output-format JSON \
             --output-file sbom.cdx.json \
-            --package-lock-only \
-            2>/dev/null || \
-          npx --yes @cyclonedx/cyclonedx-npm \
-            --output-format JSON \
-            --output-file sbom.cdx.json
+            --package-lock-only
           echo "SBOM generated — $(jq '.components | length' sbom.cdx.json) components"
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: sbom-${{ github.sha }}
           path: sbom.cdx.json
           retention-days: 90
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 7 – Build (depends on lint + test passing)
-# Installs system libraries needed to compile native Node addons on Linux.
+# JOB 7 – Build & Bundle Budget Gate (depends on lint + test passing)
 # ─────────────────────────────────────────────────────────────────────────────
   build:
-    name: Build
+    name: Build & Bundle Size Gate
     runs-on: ubuntu-latest
     needs: [lint, test]
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
 
-      # System libs required for native addons:
-      #   libsecret-1-dev  → keytar (credential storage)
-      #   python3, make, g++ → node-gyp / better-sqlite3
       - name: Install system build dependencies
         run: |
           sudo apt-get update -qq
@@ -264,33 +272,79 @@ jobs:
       - name: Install Node dependencies (full, with native compilation)
         run: npm ci
 
-      - name: Build Vite client + Express server bundle
-        run: npm run build
+      - name: Build application & enforce frontend bundle budgets
+        run: npm run test:size
         env:
           NODE_ENV: production
           VITE_APP_VERSION: ${{ github.ref_name }}
           VITE_BUILD_SHA: ${{ github.sha }}
 
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: dist-${{ github.sha }}
           path: dist/
           retention-days: 7
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 8 – Release: Signed Windows Installer (tag-triggered only)
+# JOB 8 – Playwright E2E Tests
+# ─────────────────────────────────────────────────────────────────────────────
+  e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies (skip native compilation)
+        run: npm ci --ignore-scripts
+
+      - name: Install Playwright Chromium browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E suite
+        run: npm run test:e2e
+        env:
+          CI: "true"
+          NODE_ENV: test
+          DEPLOYMENT_MODE: local
+          LOCAL_SERVER: "true"
+          SESSION_SECRET: ci-e2e-session-secret-minimum-32chars
+          ENCRYPTION_KEY: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2
+          DATA_INTEGRITY_SECRET: ci-e2e-integrity-secret-minimum-32chars
+          AUDIT_LOG_SECRET: ci-e2e-audit-log-secret-minimum-32chars
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
+        with:
+          name: playwright-report-${{ github.sha }}
+          path: playwright-report/
+          retention-days: 14
+
+# ─────────────────────────────────────────────────────────────────────────────
+# JOB 9 – Release: Signed Windows Installer (tag-triggered only)
 # ─────────────────────────────────────────────────────────────────────────────
   release-policy:
     name: Release Signing Policy
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
-    needs: [build]
+    needs: [build, e2e, security, license-scan]
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v4.1.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -311,23 +365,23 @@ jobs:
           CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
           CSC_NAME: ${{ secrets.WINDOWS_CSC_NAME }}
           CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
-        run: npm run build:win:release
+        run: npm run build:win:release -- -c.win.forceCodeSigning=true
 
       - name: Verify Authenticode signatures
         shell: powershell
-        run: .\scripts\verify-windows-signatures.ps1 -ArtifactsPath .\dist\packaging -RequireTimestamp
+        run: .\scripts\verify-windows-signatures.ps1 -ArtifactsPath .\dist\release -RequireTimestamp
 
       - name: Upload signed Windows artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: windows-release-${{ github.ref_name }}
-          path: dist/packaging/
+          path: dist/release/
           retention-days: 90
 
       - name: Upload signature verification report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.4.3 # dependabot-managed
         with:
           name: windows-signature-report-${{ github.ref_name }}
           path: artifacts/signature-reports/*.json

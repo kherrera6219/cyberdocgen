@@ -1,5 +1,5 @@
 ---
-# Deny all traffic by default
+# Deny all ingress and egress traffic by default
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,7 +12,7 @@ spec:
     - Egress
 
 ---
-# Allow app pods to receive traffic from ingress controller
+# Allow app pods to receive traffic from ingress-nginx and monitoring scrapers
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -29,16 +29,19 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
       ports:
         - protocol: TCP
           port: 5000
 
 ---
-# Allow app pods egress to PostgreSQL only
+# Allow controlled egress to PostgreSQL (in-cluster or managed cloud DB), DNS, OTel, and public HTTPS
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-app-to-postgres
+  name: allow-app-egress
   namespace: cyberdocgen
 spec:
   podSelector:
@@ -47,14 +50,18 @@ spec:
   policyTypes:
     - Egress
   egress:
+    # 1. PostgreSQL egress (in-cluster Postgres OR managed RDS/Cloud SQL/Azure Flex private subnet)
     - to:
         - podSelector:
             matchLabels:
               app: postgres
+        # Replace with your managed PostgreSQL subnet CIDR (e.g., AWS RDS / GCP Cloud SQL / Azure Flex)
+        - ipBlock:
+            cidr: 10.20.0.0/16
       ports:
         - protocol: TCP
           port: 5432
-    # Allow DNS resolution
+    # 2. DNS resolution via kube-system CoreDNS
     - to:
         - namespaceSelector:
             matchLabels:
@@ -64,7 +71,26 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Allow HTTPS egress for external AI APIs (OpenAI, Anthropic, Gemini)
-    - ports:
+    # 3. OpenTelemetry collector inside monitoring namespace
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 4318
+        - protocol: TCP
+          port: 4317
+    # 4. External HTTPS egress (AI APIs, Entra ID, GCS/S3, Sentry) — explicitly blocking
+    #    cloud metadata (169.254.169.254/32) and private RFC1918 networks
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
         - protocol: TCP
           port: 443

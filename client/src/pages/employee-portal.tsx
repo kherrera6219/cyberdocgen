@@ -5,8 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import { formatLocalDate, formatLocalDateTime } from "@/i18n";
+import { ErrorCard } from "@/components/ui/loading-error-states";
 import { ShieldCheck, FileText, Sparkles, CheckSquare, Award, Clock, Copy, Check } from "lucide-react";
-import type { Document } from "@shared/schema";
+import type { Document } from "@shared/types/schema";
 import { useLocation } from "wouter";
 
 interface PolicyAcknowledgment {
@@ -31,7 +34,7 @@ export default function EmployeePortal() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // 1. Fetch compliance policies (documents list)
-  const { data: docsResponse, isLoading: docsLoading } = useQuery<Document[] | { success?: boolean; data?: Document[] }>({
+  const { data: docsResponse, isLoading: docsLoading, isError: docsError, error: docsErrorObj, refetch: refetchDocs } = useQuery<Document[] | { success?: boolean; data?: Document[] }>({
     queryKey: ["/api/documents"],
   });
 
@@ -69,10 +72,10 @@ export default function EmployeePortal() {
       setAgreed(false);
       setFullName("");
     },
-    onError: () => {
+    onError: (err: unknown) => {
       toast({
         title: "Failed to sign document",
-        description: "An error occurred during cryptographic sealing. Please try again.",
+        description: getUserFriendlyErrorMessage(err, "An error occurred during cryptographic sealing. Please try again."),
         variant: "destructive",
       });
     }
@@ -190,7 +193,13 @@ export default function EmployeePortal() {
             <FileText className="w-4 h-4 text-blue-500" /> Active Policies Directory
           </h2>
           <div className="space-y-3 overflow-y-auto max-h-[70vh] pr-2">
-            {documents.length === 0 ? (
+            {docsError ? (
+              <ErrorCard
+                title="Failed to load policies"
+                message={getUserFriendlyErrorMessage(docsErrorObj, "Unable to fetch published policies.")}
+                onRetry={() => refetchDocs()}
+              />
+            ) : documents.length === 0 ? (
               <div className="text-center p-6 border-2 border-dashed border-gray-200 dark:border-gray-800 rounded-xl space-y-4 bg-white dark:bg-slate-900 shadow-sm" data-testid="empty-policies-directory">
                 <FileText className="w-12 h-12 text-gray-300 dark:text-gray-700 mx-auto animate-pulse" />
                 <div className="space-y-1">
@@ -234,7 +243,7 @@ export default function EmployeePortal() {
                             {doc.framework}
                           </span>
                           <span className="flex items-center gap-1">
-                            <Clock className="w-3 h-3" /> {new Date(doc.updatedAt).toLocaleDateString()}
+                            <Clock className="w-3 h-3" /> {formatLocalDate(doc.updatedAt)}
                           </span>
                         </div>
                       </div>
@@ -331,7 +340,7 @@ export default function EmployeePortal() {
                         <div>
                           <div className="text-gray-400 font-medium">Attestation Date</div>
                           <div className="text-gray-900 dark:text-white font-semibold mt-1">
-                            {new Date(activeReceipt.signedAt).toLocaleString()}
+                            {formatLocalDateTime(activeReceipt.signedAt)}
                           </div>
                         </div>
                         <div>

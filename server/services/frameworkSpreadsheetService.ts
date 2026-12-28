@@ -1,3 +1,4 @@
+import { LRUCache } from "lru-cache";
 import { type CompanyProfile } from "@shared/schema";
 import {
   ISO27001Templates,
@@ -407,22 +408,37 @@ Respond ONLY with the JSON array, no additional text.`;
   }
 
   /**
-   * Save edited template field values (stored in memory for now, could be persisted to DB)
+   * Save edited template field values in a bounded in-memory LRU fallback cache
    */
-  private savedTemplateData: Map<string, Record<string, string>> = new Map();
+  readonly storageMode = "memory-only-lru" as const;
+  private savedTemplateData = new LRUCache<string, Record<string, string>>({
+    max: 500,
+    ttl: 24 * 60 * 60 * 1000, // 24 hours
+  });
+  private memoryWarningLogged = false;
+
+  private warnMemoryFallbackOnce(): void {
+    if (!this.memoryWarningLogged) {
+      this.memoryWarningLogged = true;
+      logger.warn?.(
+        "[FrameworkSpreadsheetService] Operating in bounded in-memory LRU fallback mode (max 500 entries, 24h TTL); saved spreadsheet edits are not persisted across restarts."
+      );
+    }
+  }
 
   async saveTemplateData(
     framework: string,
     companyProfileId: string,
     fieldUpdates: Array<{ fieldId: string; value: string }>
   ): Promise<void> {
+    this.warnMemoryFallbackOnce();
     const key = `${framework}-${companyProfileId}`;
-    const existing = this.savedTemplateData.get(key) || {};
-    
+    const existing = { ...(this.savedTemplateData.get(key) || {}) };
+
     for (const update of fieldUpdates) {
       existing[update.fieldId] = update.value;
     }
-    
+
     this.savedTemplateData.set(key, existing);
     logger.info(`Saved ${fieldUpdates.length} template field updates for ${key}`);
   }

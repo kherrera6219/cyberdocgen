@@ -1,131 +1,164 @@
 import { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'crypto';
 import { logger } from '../utils/logger';
+import {
+  formatTraceparent,
+  generateW3CSpanId,
+  generateW3CTraceId,
+  parseTraceparent,
+  runWithRequestContext,
+  updateRequestContext,
+} from '../utils/requestContext';
 
 /**
- * Tracing Middleware
- * 
- * Adds correlation/trace IDs to all requests for distributed tracing.
- * The trace ID is:
- * 1. Extracted from incoming X-Request-ID or X-Trace-ID header (if present)
- * 2. Generated as a new UUID if not present
- * 3. Added to all log statements via res.locals
- * 4. Returned in response headers for debugging
+ * Tracing & Correlation Middleware (OBS-05, OBS-10, OBS-11)
+ *
+ * 1. Parses incoming W3C `traceparent`, `X-Trace-ID`, and `X-Request-ID` headers.
+ * 2. Populates `AsyncLocalStorage<RequestContext>` so every downstream logger call
+ *    and outbound `resilientFetch` automatically correlates with `requestId` & `traceId`.
+ * 3. Returns `X-Request-ID`, `X-Trace-ID`, `X-Span-ID`, and `traceparent` headers.
+ * 4. Emits a single canonical `request_end` access log at INFO / WARN / ERROR level.
  */
 
-// Extend Express Request to include trace context
-declare global {
-  // eslint-disable-next-line @typescript-eslint/no-namespace
-  namespace Express {
-    interface Request {
-      traceId?: string;
-      spanId?: string;
-      parentSpanId?: string;
-    }
-  }
-}
-
 export interface TraceContext {
+  requestId: string;
   traceId: string;
   spanId: string;
   parentSpanId?: string;
   startTime: number;
 }
 
-/**
- * Generate a new span ID (shorter than trace ID)
- */
-function generateSpanId(): string {
-  return randomUUID().split('-')[0];
+function isHealthPath(pathname: string): boolean {
+  return (
+    pathname === '/health' ||
+    pathname === '/ready' ||
+    pathname === '/live' ||
+    pathname.startsWith('/health/')
+  );
 }
 
 /**
- * Create tracing middleware
+ * Create tracing and correlation middleware.
  */
 export function tracingMiddleware() {
   return (req: Request, res: Response, next: NextFunction) => {
-    // Extract or generate trace ID
-    const traceId = 
-      (req.headers['x-trace-id'] as string) ||
-      (req.headers['x-request-id'] as string) ||
-      randomUUID();
+    const incomingTraceparent = parseTraceparent(
+      typeof req.headers['traceparent'] === 'string' ? req.headers['traceparent'] : undefined
+    );
 
-    // Generate span ID for this request
-    const spanId = generateSpanId();
+    const incomingRequestId =
+      (typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : undefined) ||
+      req.requestId;
 
-    // Extract parent span ID if present
-    const parentSpanId = req.headers['x-parent-span-id'] as string | undefined;
+    const requestId = incomingRequestId || randomUUID();
+    const traceId =
+      incomingTraceparent?.traceId ||
+      (typeof req.headers['x-trace-id'] === 'string' ? req.headers['x-trace-id'].trim() : undefined) ||
+      generateW3CTraceId();
+    const spanId = generateW3CSpanId();
+    const parentSpanId =
+      incomingTraceparent?.parentSpanId ||
+      (typeof req.headers['x-parent-span-id'] === 'string' ? req.headers['x-parent-span-id'].trim() : undefined);
 
-    // Attach to request
+    req.requestId = requestId;
     req.traceId = traceId;
     req.spanId = spanId;
     req.parentSpanId = parentSpanId;
 
-    // Create trace context for logging
     const traceContext: TraceContext = {
+      requestId,
       traceId,
       spanId,
       parentSpanId,
       startTime: Date.now(),
     };
 
-    // Store in res.locals for access by other middleware and routes
     res.locals.traceContext = traceContext;
 
-    // Add trace headers to response
+    res.setHeader('X-Request-ID', requestId);
     res.setHeader('X-Trace-ID', traceId);
     res.setHeader('X-Span-ID', spanId);
     if (parentSpanId) {
       res.setHeader('X-Parent-Span-ID', parentSpanId);
     }
-
-    // Log request start
-    const requestLog = {
-      type: 'request_start',
+    const outboundTraceparent = formatTraceparent({
       traceId,
       spanId,
-      method: req.method,
-      path: req.path,
-      userAgent: req.headers['user-agent'],
-      ip: req.ip,
-      timestamp: new Date().toISOString(),
-    };
-
-    // Don't log health check endpoints to reduce noise
-    if (!req.path.includes('/health') && !req.path.includes('/ready') && !req.path.includes('/live')) {
-      logger.debug('request_start', requestLog);
+      traceFlags: incomingTraceparent?.traceFlags || '01',
+    });
+    if (outboundTraceparent) {
+      res.setHeader('traceparent', outboundTraceparent);
     }
 
-    // Track response for logging
-    res.on('finish', () => {
-      const duration = Date.now() - traceContext.startTime;
+    const requestContext = {
+      requestId,
+      traceId,
+      spanId,
+      parentSpanId,
+      traceFlags: incomingTraceparent?.traceFlags || '01',
+    };
 
-      const responseLog = {
-        type: 'request_end',
-        traceId,
-        spanId,
-        method: req.method,
-        path: req.path,
-        statusCode: res.statusCode,
-        duration,
-        timestamp: new Date().toISOString(),
-      };
-
-      // Don't log health check endpoints to reduce noise
-      if (!req.path.includes('/health') && !req.path.includes('/ready') && !req.path.includes('/live')) {
-        logger.debug('request_end', responseLog);
+    runWithRequestContext(requestContext, () => {
+      if (!isHealthPath(req.path)) {
+        logger.debug('request_start', {
+          type: 'request_start',
+          requestId,
+          traceId,
+          spanId,
+          method: req.method,
+          path: req.path,
+        });
       }
-    });
 
-    next();
+      res.on('finish', () => {
+        const durationMs = Date.now() - traceContext.startTime;
+        const userId =
+          req.user?.claims?.sub ||
+          (req.user?.id !== undefined ? String(req.user.id) : undefined) ||
+          req.session?.userId;
+
+        updateRequestContext({
+          userId,
+          organizationId: req.organizationId,
+        });
+
+        if (isHealthPath(req.path) && res.statusCode < 400) {
+          return;
+        }
+
+        const routeTemplate = req.route?.path ? `${req.baseUrl || ''}${req.route.path}` : req.path;
+        const responseLog = {
+          type: 'request_end',
+          requestId,
+          traceId,
+          spanId,
+          method: req.method,
+          route: routeTemplate,
+          statusCode: res.statusCode,
+          durationMs,
+          userId,
+          organizationId: req.organizationId,
+        };
+
+        if (res.statusCode >= 500) {
+          logger.error('request_end', responseLog);
+        } else if (res.statusCode >= 400 || durationMs > 1000) {
+          logger.warn('request_end', responseLog);
+        } else {
+          logger.info('request_end', responseLog);
+        }
+      });
+
+      next();
+    });
   };
 }
 
 /**
- * Get trace context from request
+ * Get trace context from response locals
  */
 export function getTraceContext(res: Response): TraceContext | undefined {
-  return res.locals.traceContext;
+  return res.locals.traceContext as TraceContext | undefined;
 }
 
 /**
@@ -133,15 +166,16 @@ export function getTraceContext(res: Response): TraceContext | undefined {
  */
 export function createChildSpan(parentContext: TraceContext): TraceContext {
   return {
+    requestId: parentContext.requestId,
     traceId: parentContext.traceId,
-    spanId: generateSpanId(),
+    spanId: generateW3CSpanId(),
     parentSpanId: parentContext.spanId,
     startTime: Date.now(),
   };
 }
 
 /**
- * Log with trace context
+ * Log with trace context at the requested severity level (fixes OBS-10).
  */
 export function logWithTrace(
   level: 'info' | 'warn' | 'error' | 'debug',
@@ -149,15 +183,26 @@ export function logWithTrace(
   context: TraceContext,
   data?: Record<string, unknown>
 ) {
-  const logEntry = {
-    level,
-    message,
+  const payload = {
+    requestId: context.requestId,
     traceId: context.traceId,
     spanId: context.spanId,
     parentSpanId: context.parentSpanId,
-    timestamp: new Date().toISOString(),
     ...data,
   };
 
-  logger.debug(JSON.stringify(logEntry));
+  switch (level) {
+    case 'error':
+      logger.error(message, payload);
+      break;
+    case 'warn':
+      logger.warn(message, payload);
+      break;
+    case 'info':
+      logger.info(message, payload);
+      break;
+    case 'debug':
+      logger.debug(message, payload);
+      break;
+  }
 }

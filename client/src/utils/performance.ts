@@ -3,28 +3,25 @@ import { logger } from "./logger";
 
 /**
  * Real User Monitoring (RUM) for Core Web Vitals
- * 
- * Captures and logs key performance metrics to help identify bottlenecks
- * in real-world user scenarios.
+ *
+ * Posts Web Vitals telemetry to `/api/telemetry/web-vitals` (rate-limited
+ * unauthenticated ingestion endpoint) so public pages do not trigger 401s.
  */
 
 function sendToAnalytics(metric: Metric) {
   const payload = {
-    eventType: `web-vitals:${metric.name}`,
-    eventData: {
-      id: metric.id,
-      name: metric.name,
-      value: metric.value,
-      rating: metric.rating,
-      delta: metric.delta,
-      navigationType: metric.navigationType,
-    },
+    id: metric.id,
+    name: metric.name,
+    value: metric.value,
+    rating: metric.rating,
+    delta: metric.delta,
+    navigationType: metric.navigationType,
+    path: typeof window !== "undefined" ? window.location.pathname : "/",
   };
   const body = JSON.stringify(payload);
-  const endpoint = "/api/health/metrics";
-  
-  // Use sendBeacon if available for reliable background transmission
-  if (navigator.sendBeacon) {
+  const endpoint = "/api/telemetry/web-vitals";
+
+  if (typeof navigator !== "undefined" && navigator.sendBeacon) {
     const blob = new Blob([body], { type: "application/json" });
     navigator.sendBeacon(endpoint, blob);
   } else {
@@ -45,7 +42,7 @@ export function initRUM() {
     const logMetric = (metric: Metric) => {
       logger.info(`[RUM] ${metric.name}: ${Math.round(metric.value * 100) / 100}`);
     };
-    
+
     onLCP(logMetric);
     onCLS(logMetric);
     onINP(logMetric);

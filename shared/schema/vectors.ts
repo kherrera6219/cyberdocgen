@@ -2,8 +2,8 @@
  * AI Vector Embeddings Schema
  *
  * Defines the vector tables for RAG (Retrieval-Augmented Generation).
- * Uses pgvector's `vector` type via the @electric-sql/pglite `vector` extension,
- * which runs fully embedded inside the app — no external vector DB server needed.
+ * Uses pgvector's `vector` type via PostgreSQL pgvector (cloud) and
+ * @electric-sql/pglite `vector` extension (local desktop).
  *
  * Embedding dimensions:
  *   - OpenAI text-embedding-3-small: 1536
@@ -11,7 +11,6 @@
  */
 
 import { pgTable, text, integer, timestamp, index, vector } from "drizzle-orm/pg-core";
-import crypto from "crypto";
 
 // Vector embedding dimensions for OpenAI text-embedding-3-small
 const EMBEDDING_DIMENSIONS = 1536;
@@ -24,16 +23,18 @@ const EMBEDDING_DIMENSIONS = 1536;
 export const documentEmbeddings = pgTable(
   "document_embeddings",
   {
-    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
-    // Source reference
+    id: text("id").primaryKey().$defaultFn(() => globalThis.crypto.randomUUID()),
+    // Source reference (FKs enforced in SQL migrations to keep schema modules acyclic)
     documentId: text("document_id"),
     evidenceId: text("evidence_id"),
     organizationId: text("organization_id"),
     // The chunk of text this embedding represents
     content: text("content").notNull(),
-    // Metadata for filtering
+    // Metadata for filtering & vector-space isolation (DM-M5)
     framework: text("framework"), // 'fedramp' | 'nist' | 'iso27001' | 'soc2'
     chunkIndex: integer("chunk_index").notNull().default(0),
+    embeddingModel: text("embedding_model"),
+    embeddingVersion: text("embedding_version"),
     // The actual vector embedding (1536 dims for text-embedding-3-small)
     embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
     // Timestamps
@@ -47,6 +48,8 @@ export const documentEmbeddings = pgTable(
     ),
     index("document_embeddings_org_idx").on(table.organizationId),
     index("document_embeddings_framework_idx").on(table.framework),
+    index("document_embeddings_doc_idx").on(table.documentId),
+    index("document_embeddings_evidence_idx").on(table.evidenceId),
   ]
 );
 
@@ -57,11 +60,13 @@ export const documentEmbeddings = pgTable(
 export const controlEmbeddings = pgTable(
   "control_embeddings",
   {
-    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    id: text("id").primaryKey().$defaultFn(() => globalThis.crypto.randomUUID()),
     controlId: text("control_id").notNull(),
     framework: text("framework").notNull(),
     title: text("title").notNull(),
     description: text("description"),
+    embeddingModel: text("embedding_model"),
+    embeddingVersion: text("embedding_version"),
     embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
@@ -83,11 +88,13 @@ export type NewControlEmbedding = typeof controlEmbeddings.$inferInsert;
 export const agentMemory = pgTable(
   "agent_memory",
   {
-    id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+    id: text("id").primaryKey().$defaultFn(() => globalThis.crypto.randomUUID()),
     organizationId: text("organization_id"),
     memoryType: text("memory_type").notNull(), // 'successful_action', 'user_correction', 'self_reflection'
     content: text("content").notNull(),
-    embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }), 
+    embeddingModel: text("embedding_model"),
+    embeddingVersion: text("embedding_version"),
+    embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
     impactScore: text("impact_score"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
@@ -100,5 +107,8 @@ export const agentMemory = pgTable(
   ]
 );
 
-export type AgentMemory = typeof agentMemory.$inferSelect;
+export type AgentMemory = Omit<typeof agentMemory.$inferSelect, "embeddingModel" | "embeddingVersion"> & {
+  embeddingModel?: string | null;
+  embeddingVersion?: string | null;
+};
 export type NewAgentMemory = typeof agentMemory.$inferInsert;

@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Label } from "@/components/ui/label";
 import { Shield, Key, Lock, Monitor, Mail, Smartphone, Calendar, LogOut } from "lucide-react";
+import { formatLocalDate, formatLocalDateTime } from "@/i18n";
 import type { ProfileData } from "@/pages/profile-settings";
 
 interface SecuritySettingsProps {
@@ -116,7 +117,7 @@ export function SecuritySettings({ profile }: SecuritySettingsProps) {
               <Label className="text-sm text-muted-foreground">Account Created</Label>
               <p className="font-medium" data-testid="text-account-created">
                 {profile?.createdAt
-                  ? new Date(profile.createdAt).toLocaleDateString("en-US", {
+                  ? formatLocalDate(profile.createdAt, {
                       year: "numeric",
                       month: "long",
                       day: "numeric",
@@ -128,7 +129,7 @@ export function SecuritySettings({ profile }: SecuritySettingsProps) {
               <Label className="text-sm text-muted-foreground">Last Login</Label>
               <p className="font-medium" data-testid="text-last-login">
                 {profile?.lastLoginAt
-                  ? new Date(profile.lastLoginAt).toLocaleDateString("en-US", {
+                  ? formatLocalDateTime(profile.lastLoginAt, {
                       year: "numeric",
                       month: "long",
                       day: "numeric",

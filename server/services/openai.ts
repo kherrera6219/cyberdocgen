@@ -133,13 +133,9 @@ export async function generateContentWithOpenAI(prompt: string): Promise<string>
 
     return response.choices[0].message.content || "";
   } catch (error) {
-    logger.error("Error generating content with OpenAI, trying Gemini 3.5 Flash fallback:", error);
-    try {
-      const { generateContentWithGemini } = await import("./gemini");
-      return await generateContentWithGemini(prompt, { maxOutputTokens: 2000 });
-    } catch (geminiError) {
-      logger.error("OpenAI and Gemini fallbacks both failed:", geminiError);
-      throw new Error(`Failed to generate content with OpenAI: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    }
+    // Do NOT silently fall back to Gemini inside the OpenAI service (EHR-04);
+    // rethrow so circuitBreakers.openai trips accurately and aiOrchestrator owns cross-provider fallback.
+    logger.error("Error generating content with OpenAI:", error);
+    throw new Error(`Failed to generate content with OpenAI: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
 }

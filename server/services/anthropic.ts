@@ -2,19 +2,32 @@ import Anthropic from '@anthropic-ai/sdk';
 import { type CompanyProfile, type RepositoryFinding } from "@shared/schema";
 import { logger } from "../utils/logger";
 import { getAnthropicClient } from "./aiClients";
+import { circuitBreakers } from "../utils/circuitBreaker";
 
 /*
- * Anthropic model IDs — verified March 2026.
- * Primary (all roles)  : claude-sonnet-4-6         — released Feb 17, 2026; 1M token context (beta)
- * Fallback (heavy gen) : claude-opus-4-5-20251101   — released Nov 24, 2025
- *
- * Do NOT revert to claude-3.x models unless explicitly asked.
+ * Anthropic model IDs.
+ * Primary (default)  : claude-sonnet-4-6
+ * Heavy / Fallback   : claude-opus-4-6
  */
+const DEFAULT_MODEL_STR = process.env.ANTHROPIC_PRIMARY_MODEL || "claude-sonnet-4-6";
+const OPUS_MODEL = process.env.ANTHROPIC_FALLBACK_MODEL || "claude-opus-4-6";
 
-// Primary: Claude Sonnet 4.6 — best Sonnet, 1M context window in beta (Feb 17, 2026)
-const DEFAULT_MODEL_STR = "claude-sonnet-4-6";
-// Fallback: Claude Opus 4.6 — released Feb 5, 2026
-const OPUS_MODEL = "claude-opus-4-6";
+/**
+ * Strip markdown code fences (```json ... ``` or ``` ... ```) and parse JSON cleanly (EHR-15).
+ */
+function parseClaudeJson<T>(rawText: string): T {
+  let cleaned = rawText.trim();
+  const fencedMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1]) {
+    cleaned = fencedMatch[1].trim();
+  }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return JSON.parse(cleaned) as T;
+}
 
 export interface DocumentTemplate {
   title: string;
@@ -27,7 +40,8 @@ export async function generateDocumentWithClaude(
   template: DocumentTemplate,
   companyProfile: CompanyProfile,
   framework: string,
-  repositoryFindings?: RepositoryFinding[]
+  repositoryFindings?: RepositoryFinding[],
+  requestedModel?: string
 ): Promise<string> {
   const systemPrompt = `You are a cybersecurity compliance expert specializing in ${framework}. Generate comprehensive, professional compliance documentation that meets industry standards and regulatory requirements.
 
@@ -84,6 +98,7 @@ Format as a structured document with clear headings, numbered sections, and prof
   const userPrompt = `Generate the ${template.title} document for ${companyProfile.companyName} based on ${framework} requirements. Ensure the content is specific to their ${companyProfile.industry} industry and ${companyProfile.companySize} company size. Include practical implementation guidance that considers their current use of ${companyProfile.cloudInfrastructure.join(' and ')} infrastructure.`;
 
   try {
+    const selectedModel = requestedModel || DEFAULT_MODEL_STR;
     const message = await getAnthropicClient().messages.create({
       max_tokens: 4000,
       messages: [
@@ -95,8 +110,7 @@ Format as a structured document with clear headings, numbered sections, and prof
           ]
         }
       ],
-      // Use Opus 4.5 for document generation — highest quality
-      model: OPUS_MODEL,
+      model: selectedModel,
     });
 
     const content = message.content[0];
@@ -111,7 +125,11 @@ Format as a structured document with clear headings, numbered sections, and prof
   }
 }
 
-export async function analyzeDocumentQuality(content: string, framework: string): Promise<{
+export async function analyzeDocumentQuality(
+  content: string,
+  framework: string,
+  requestedModel?: string
+): Promise<{
   score: number;
   feedback: string;
   suggestions: string[];
@@ -135,27 +153,35 @@ Respond in JSON format with:
 }`;
 
   try {
-    const message = await getAnthropicClient().messages.create({
-      max_tokens: 1000,
-      messages: [
-        { 
-          role: 'user', 
-          content: [
-            { type: 'text', text: systemPrompt },
-            { type: 'text', text: `Analyze this ${framework} document:\n\n${content}` }
-          ]
-        }
-      ],
-      model: DEFAULT_MODEL_STR,
-    });
+    const selectedModel = requestedModel || DEFAULT_MODEL_STR;
+    const message = await circuitBreakers.anthropic.execute(() =>
+      getAnthropicClient().messages.create({
+        max_tokens: 1000,
+        messages: [
+          { 
+            role: 'user', 
+            content: [
+              { type: 'text', text: systemPrompt },
+              { type: 'text', text: `Analyze this ${framework} document:\n\n${content}` }
+            ]
+          }
+        ],
+        model: selectedModel,
+      })
+    );
 
     const responseContent = message.content[0];
     if (responseContent.type === 'text') {
-      const analysis = JSON.parse(responseContent.text);
+      const analysis = parseClaudeJson<{ score?: number; feedback?: string; suggestions?: string[] }>(
+        responseContent.text
+      );
+      const parsedScore = typeof analysis.score === 'number' && Number.isFinite(analysis.score)
+        ? analysis.score
+        : 75;
       return {
-        score: Math.max(1, Math.min(100, analysis.score)),
-        feedback: analysis.feedback,
-        suggestions: analysis.suggestions || []
+        score: Math.max(1, Math.min(100, parsedScore)),
+        feedback: analysis.feedback || 'Quality assessment completed.',
+        suggestions: Array.isArray(analysis.suggestions) ? analysis.suggestions : []
       };
     }
     
@@ -172,7 +198,8 @@ Respond in JSON format with:
 
 export async function generateComplianceInsights(
   companyProfile: CompanyProfile,
-  framework: string
+  framework: string,
+  requestedModel?: string
 ): Promise<{
   riskScore: number;
   keyRisks: string[];
@@ -197,25 +224,36 @@ Provide analysis in JSON format:
 }`;
 
   try {
-    const message = await getAnthropicClient().messages.create({
-      max_tokens: 1000,
-      messages: [
-        {
-          role: 'user',
-          content: systemPrompt
-        }
-      ],
-      model: DEFAULT_MODEL_STR,
-    });
+    const selectedModel = requestedModel || DEFAULT_MODEL_STR;
+    const message = await circuitBreakers.anthropic.execute(() =>
+      getAnthropicClient().messages.create({
+        max_tokens: 1000,
+        messages: [
+          {
+            role: 'user',
+            content: systemPrompt
+          }
+        ],
+        model: selectedModel,
+      })
+    );
 
     const responseContent = message.content[0];
     if (responseContent.type === 'text') {
-      const insights = JSON.parse(responseContent.text);
+      const insights = parseClaudeJson<{
+        riskScore?: number;
+        keyRisks?: string[];
+        recommendations?: string[];
+        priorityActions?: string[];
+      }>(responseContent.text);
+      const parsedRisk = typeof insights.riskScore === 'number' && Number.isFinite(insights.riskScore)
+        ? insights.riskScore
+        : 50;
       return {
-        riskScore: Math.max(1, Math.min(100, insights.riskScore)),
-        keyRisks: insights.keyRisks || [],
-        recommendations: insights.recommendations || [],
-        priorityActions: insights.priorityActions || []
+        riskScore: Math.max(1, Math.min(100, parsedRisk)),
+        keyRisks: Array.isArray(insights.keyRisks) ? insights.keyRisks : [],
+        recommendations: Array.isArray(insights.recommendations) ? insights.recommendations : [],
+        priorityActions: Array.isArray(insights.priorityActions) ? insights.priorityActions : []
       };
     }
 
@@ -231,8 +269,12 @@ Provide analysis in JSON format:
   }
 }
 
-export async function generateContentWithClaude(prompt: string): Promise<string> {
+export async function generateContentWithClaude(
+  prompt: string,
+  requestedModel?: string
+): Promise<string> {
   try {
+    const selectedModel = requestedModel || DEFAULT_MODEL_STR;
     const message = await getAnthropicClient().messages.create({
       max_tokens: 2000,
       messages: [
@@ -241,7 +283,7 @@ export async function generateContentWithClaude(prompt: string): Promise<string>
           content: prompt
         }
       ],
-      model: DEFAULT_MODEL_STR,
+      model: selectedModel,
     });
 
     const content = message.content[0];
@@ -255,3 +297,5 @@ export async function generateContentWithClaude(prompt: string): Promise<string>
     throw new Error(`Failed to generate content with Claude: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
 }
+
+export { DEFAULT_MODEL_STR, OPUS_MODEL };

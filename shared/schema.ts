@@ -1,15 +1,49 @@
-import crypto from 'crypto';
 import { sql, relations } from "drizzle-orm";
-import { pgTable, text, varchar, jsonb, timestamp, integer, boolean, index, unique, decimal, customType } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, jsonb, timestamp, integer, bigint, boolean, index, unique, uniqueIndex, decimal, customType } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
-// Cast to any required due to incompatibility between drizzle-zod 0.8.3 and zod 3.25.x (required by openai/anthropic SDKs)
-// TODO: Remove cast when drizzle-zod supports zod 3.25+
-export const cis = createInsertSchema as any;
+// Strongly-typed wrapper around createInsertSchema (drizzle-zod 0.8.3 / zod 3.25.x interop)
+// Preserves concrete Drizzle `$inferInsert` output types on `.parse()` / `.omit()` / `.extend()` / `.partial()`.
+type TypedInsertSchema<TOutput extends Record<string, any>> =
+  z.ZodType<TOutput, z.ZodTypeDef & { typeName: string }, any> & {
+    omit: <K extends Partial<Record<keyof TOutput, true>>>(
+      mask: K
+    ) => TypedInsertSchema<Omit<TOutput, keyof K>>;
+    extend: <S extends z.ZodRawShape>(
+      shape: S
+    ) => TypedInsertSchema<TOutput & z.infer<z.ZodObject<S>>>;
+    partial: () => TypedInsertSchema<Partial<TOutput>>;
+    pick: <K extends Partial<Record<keyof TOutput, true>>>(
+      mask: K
+    ) => TypedInsertSchema<Pick<TOutput, Extract<keyof K, keyof TOutput>>>;
+  };
+
+export const cis = createInsertSchema as unknown as <
+  TTable extends { $inferInsert: Record<string, any> }
+>(
+  table: TTable,
+  refine?: Record<string, any>
+) => TypedInsertSchema<TTable["$inferInsert"]>;
 import { z } from "zod";
 
 // Import vector schemas explicitly to avoid drizzle-kit reference errors
 import { agentMemory, documentEmbeddings, controlEmbeddings } from "./schema/vectors";
 export { agentMemory, documentEmbeddings, controlEmbeddings };
+
+// Re-export operational metadata & migration tables so all 76 tables are canonical from @shared/schema
+export {
+  schemaMigrations,
+  databaseSnapshots,
+  projectSettings,
+  usageMetrics,
+  type SchemaMigration,
+  type InsertSchemaMigration,
+  type DatabaseSnapshot,
+  type InsertDatabaseSnapshot,
+  type ProjectSettings,
+  type InsertProjectSettings,
+  type UsageMetric,
+  type InsertUsageMetric,
+} from "./schema-migrations";
 
 // Session storage table for authentication
 export const sessions = pgTable(
@@ -64,15 +98,21 @@ export const users = pgTable("users", {
     securityAlerts?: boolean;
     marketingEmails?: boolean;
   }>().default({}),
+  deletedAt: timestamp("deleted_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_users_role").on(table.role),
+  index("idx_users_account_status").on(table.accountStatus),
+  index("idx_users_deleted_at").on(table.deletedAt),
+]);
 
 // Organizations table for multi-tenant support
 export const organizations = pgTable("organizations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   name: varchar("name").notNull(),
   slug: varchar("slug").unique().notNull(),
+  entraTenantId: varchar("entra_tenant_id").unique(),
   description: text("description"),
   logo: varchar("logo"),
   website: varchar("website"),
@@ -80,38 +120,47 @@ export const organizations = pgTable("organizations", {
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_organizations_entra_tenant_id").on(table.entraTenantId),
+  index("idx_organizations_is_active").on(table.isActive),
+]);
 
 // User-Organization memberships
 export const userOrganizations = pgTable("user_organizations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  userId: varchar("user_id").references(() => users.id).notNull(),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   role: varchar("role").notNull().default("member"), // member, admin, owner
   joinedAt: timestamp("joined_at").defaultNow().notNull(),
 }, (table) => [
-  unique().on(table.userId, table.organizationId)
+  unique().on(table.userId, table.organizationId),
+  index("idx_user_orgs_user_id").on(table.userId),
+  index("idx_user_orgs_org_id").on(table.organizationId),
 ]);
 
 // User Invitations for enterprise user management
 export const userInvitations = pgTable("user_invitations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   email: varchar("email").notNull(),
-  organizationId: varchar("organization_id").references(() => organizations.id),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
   role: varchar("role").notNull().default("user"), // user, admin, org_admin
   organizationRole: varchar("organization_role").default("member"), // member, admin, owner
-  invitedBy: varchar("invited_by").references(() => users.id).notNull(),
+  invitedBy: varchar("invited_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   token: varchar("token").unique().notNull(),
   status: varchar("status", { enum: ["pending", "accepted", "expired", "revoked"] }).default("pending"),
   expiresAt: timestamp("expires_at").notNull(),
   acceptedAt: timestamp("accepted_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_user_invitations_org_id").on(table.organizationId),
+  index("idx_user_invitations_email").on(table.email),
+  index("idx_user_invitations_status").on(table.status),
+]);
 
 // User Sessions for session management
 export const userSessions = pgTable("user_sessions", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  userId: varchar("user_id").references(() => users.id).notNull(),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
   sessionToken: varchar("session_token").unique().notNull(),
   ipAddress: varchar("ip_address"),
   userAgent: text("user_agent"),
@@ -130,12 +179,15 @@ export const userSessions = pgTable("user_sessions", {
   lastActivityAt: timestamp("last_activity_at").defaultNow(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   expiresAt: timestamp("expires_at").notNull(),
-});
+}, (table) => [
+  index("idx_user_sessions_user_id").on(table.userId),
+  index("idx_user_sessions_expires_at").on(table.expiresAt),
+]);
 
 export const companyProfiles = pgTable("company_profiles", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   companyName: text("company_name").notNull(),
   industry: text("industry").notNull(),
   companySize: text("company_size").notNull(),
@@ -284,12 +336,16 @@ export const companyProfiles = pgTable("company_profiles", {
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_company_profiles_org_id").on(table.organizationId),
+  index("idx_company_profiles_created_by").on(table.createdBy),
+]);
 
 export const documents = pgTable("documents", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  companyProfileId: varchar("company_profile_id").references(() => companyProfiles.id).notNull(),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
+  companyProfileId: varchar("company_profile_id").references(() => companyProfiles.id, { onDelete: "cascade" }).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   title: text("title").notNull(),
   description: text("description"),
   framework: text("framework").notNull(), // ISO27001, SOC2, FedRAMP-Low, FedRAMP-Moderate, FedRAMP-High, NIST-800-53
@@ -305,13 +361,13 @@ export const documents = pgTable("documents", {
   // File Storage Information
   fileName: text("file_name"),
   fileType: text("file_type"), // .docx, .xlsx, .pdf
-  fileSize: integer("file_size"),
+  fileSize: bigint("file_size", { mode: "number" }),
   downloadUrl: text("download_url"), // Cloud storage URL
   
   // Approval Workflow
-  reviewedBy: varchar("reviewed_by").references(() => users.id),
+  reviewedBy: varchar("reviewed_by").references(() => users.id, { onDelete: "set null" }),
   reviewedAt: timestamp("reviewed_at"),
-  approvedBy: varchar("approved_by").references(() => users.id),
+  approvedBy: varchar("approved_by").references(() => users.id, { onDelete: "set null" }),
   approvedAt: timestamp("approved_at"),
   
   // AI Processing
@@ -319,9 +375,18 @@ export const documents = pgTable("documents", {
   aiModel: text("ai_model"), // gpt-4, claude-3, etc.
   generationPrompt: text("generation_prompt"),
   
+  deletedAt: timestamp("deleted_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_documents_org_id").on(table.organizationId),
+  index("idx_documents_profile_id").on(table.companyProfileId),
+  index("idx_documents_org_framework_updated").on(table.organizationId, table.framework, table.updatedAt),
+  index("idx_documents_framework").on(table.framework),
+  index("idx_documents_status").on(table.status),
+  index("idx_documents_created_by").on(table.createdBy),
+  index("idx_documents_deleted_at").on(table.deletedAt),
+]);
 
 // Document Templates table for reusable templates
 export const documentTemplates = pgTable("document_templates", {
@@ -341,7 +406,7 @@ export const documentTemplates = pgTable("document_templates", {
     };
   }>(),
   isActive: boolean("is_active").notNull().default(true),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
   // Encryption fields for SOC 2 compliance
@@ -350,7 +415,10 @@ export const documentTemplates = pgTable("document_templates", {
   headquartersEncrypted: text("headquarters_encrypted"),
   encryptionVersion: integer("encryption_version"),
   encryptedAt: timestamp("encrypted_at"),
-});
+}, (table) => [
+  index("idx_document_templates_framework").on(table.framework),
+  index("idx_document_templates_category").on(table.category),
+]);
 
 // Multi-Factor Authentication settings
 // Password reset tokens table
@@ -361,7 +429,10 @@ export const passwordResetTokens = pgTable("password_reset_tokens", {
   expiresAt: timestamp("expires_at").notNull(),
   usedAt: timestamp("used_at"),
   createdAt: timestamp("created_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_password_reset_user_id").on(table.userId),
+  index("idx_password_reset_expires_at").on(table.expiresAt),
+]);
 
 // Email verification tokens table
 export const emailVerificationTokens = pgTable("email_verification_tokens", {
@@ -372,7 +443,10 @@ export const emailVerificationTokens = pgTable("email_verification_tokens", {
   expiresAt: timestamp("expires_at").notNull(),
   verifiedAt: timestamp("verified_at"),
   createdAt: timestamp("created_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_email_verification_user_id").on(table.userId),
+  index("idx_email_verification_expires_at").on(table.expiresAt),
+]);
 
 // Passkey credentials table
 export const passkeyCredentials = pgTable("passkey_credentials", {
@@ -386,7 +460,9 @@ export const passkeyCredentials = pgTable("passkey_credentials", {
   transports: jsonb("transports"), // Array of transport methods
   createdAt: timestamp("created_at").defaultNow(),
   lastUsedAt: timestamp("last_used_at"),
-});
+}, (table) => [
+  index("idx_passkey_credentials_user_id").on(table.userId),
+]);
 
 // Enhanced MFA settings table
 export const mfaSettings = pgTable("mfa_settings", {
@@ -420,8 +496,8 @@ export const systemConfigurations = pgTable("system_configurations", {
   configValueEncrypted: text("config_value_encrypted").notNull(),
   description: text("description"),
   isActive: boolean("is_active").default(true),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
-  updatedBy: varchar("updated_by").references(() => users.id),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  updatedBy: varchar("updated_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => ({
@@ -457,12 +533,15 @@ export const cloudIntegrations = pgTable("cloud_integrations", {
 // Evidence Snapshots for time-point audit evidence
 export const evidenceSnapshots = pgTable("evidence_snapshots", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   name: varchar("name").notNull(),
   status: varchar("status", { enum: ['open', 'locked', 'archived'] }).default('open').notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   lockedAt: timestamp("locked_at"),
-});
+}, (table) => [
+  index("idx_evidence_snapshots_org_id").on(table.organizationId),
+  index("idx_evidence_snapshots_status").on(table.status),
+]);
 
 // Connector configurations (what to sync/import)
 export const connectorConfigs = pgTable("connector_configs", {
@@ -488,7 +567,7 @@ export const connectorConfigs = pgTable("connector_configs", {
   syncMode: varchar("sync_mode", { enum: ['manual', 'auto'] }).default('manual').notNull(),
   
   // Last Import State
-  lastSnapshotId: varchar("last_snapshot_id").references(() => evidenceSnapshots.id),
+  lastSnapshotId: varchar("last_snapshot_id").references(() => evidenceSnapshots.id, { onDelete: "set null" }),
   lastSyncedAt: timestamp("last_synced_at"),
   
   isActive: boolean("is_active").default(true),
@@ -508,7 +587,7 @@ export const cloudFiles = pgTable("cloud_files", {
   fileName: varchar("file_name").notNull(),
   filePath: varchar("file_path").notNull(),
   fileType: varchar("file_type").notNull(), // 'pdf', 'docx', 'xlsx', etc.
-  fileSize: integer("file_size").notNull(),
+  fileSize: bigint("file_size", { mode: "number" }).notNull(),
   mimeType: varchar("mime_type").notNull(),
   isSecurityLocked: boolean("is_security_locked").default(false),
   securityLevel: varchar("security_level").default("standard"), // 'standard', 'restricted', 'confidential'
@@ -534,10 +613,11 @@ export const cloudFiles = pgTable("cloud_files", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 
   // Document Ingestion Fields
-  snapshotId: varchar("snapshot_id").references(() => evidenceSnapshots.id),
+  snapshotId: varchar("snapshot_id").references(() => evidenceSnapshots.id, { onDelete: "set null" }),
   category: varchar("category", { enum: ['Company Profile', 'Product & System', 'Security Program', 'Evidence'] }),
   fileHash: varchar("file_hash"),
-  processingStatus: varchar("processing_status", { enum: ['pending', 'extracting', 'indexing', 'analyzing', 'completed', 'failed'] }).default('pending'),
+  processingStatus: varchar("processing_status", { enum: ['pending', 'extracting', 'indexing', 'analyzing', 'completed', 'completed_partial', 'text_extraction_failed', 'failed'] }).default('pending'),
+  extractedText: text("extracted_text"),
   extractedTextPath: varchar("extracted_text_path"), // Path to .txt file in storage
   embeddingId: varchar("embedding_id"), // Reference to vector DB embedding
 
@@ -547,6 +627,8 @@ export const cloudFiles = pgTable("cloud_files", {
   securityIdx: index("idx_cloud_files_security").on(table.securityLevel),
   integrationIdx: index("idx_cloud_files_integration").on(table.integrationId),
   orgIdIdx: index("idx_cloud_files_org_id").on(table.organizationId),
+  snapshotIdIdx: index("idx_cloud_files_snapshot_id").on(table.snapshotId),
+  processingStatusIdx: index("idx_cloud_files_processing_status").on(table.processingStatus),
 }));
 
 
@@ -597,7 +679,7 @@ export const pdfSecuritySettings = pgTable("pdf_security_settings", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   fileId: varchar("file_id").references(() => cloudFiles.id, { onDelete: 'cascade' }).notNull(),
   organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: 'cascade' }).notNull(),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: 'cascade' }).notNull(),
   
   // Password protection
   hasUserPassword: boolean("has_user_password").default(false),
@@ -636,24 +718,28 @@ export const pdfSecuritySettings = pgTable("pdf_security_settings", {
 // Document Workspace for AI editing and collaboration
 export const documentWorkspace = pgTable("document_workspace", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  documentId: varchar("document_id").references(() => documents.id).notNull(),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
+  documentId: varchar("document_id").references(() => documents.id, { onDelete: "cascade" }).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   workspaceData: jsonb("workspace_data").$type<{
     editorState?: any;
     comments?: { id: string; userId: string; content: string; timestamp: string; resolved: boolean; }[];
     suggestions?: { id: string; type: string; content: string; status: 'pending' | 'accepted' | 'rejected'; }[];
     aiAssistance?: { enabled: boolean; model: string; lastUsed: string; }[];
   }>(),
-  lastEditedBy: varchar("last_edited_by").references(() => users.id),
+  lastEditedBy: varchar("last_edited_by").references(() => users.id, { onDelete: "set null" }),
   lastEditedAt: timestamp("last_edited_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  unique("uq_document_workspace_document_id").on(table.documentId),
+  index("idx_document_workspace_org_id").on(table.organizationId),
+]);
 
 export const generationJobs = pgTable("generation_jobs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  companyProfileId: varchar("company_profile_id").references(() => companyProfiles.id).notNull(),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
+  companyProfileId: varchar("company_profile_id").references(() => companyProfiles.id, { onDelete: "cascade" }).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   framework: text("framework").notNull(),
   status: text("status").notNull().default("pending"), // pending, running, completed, failed
   progress: integer("progress").notNull().default(0),
@@ -664,7 +750,12 @@ export const generationJobs = pgTable("generation_jobs", {
   completedAt: timestamp("completed_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_generation_jobs_org_id").on(table.organizationId),
+  index("idx_generation_jobs_profile_id").on(table.companyProfileId),
+  index("idx_generation_jobs_status").on(table.status),
+  index("idx_generation_jobs_created_at").on(table.createdAt),
+]);
 
 
 // Vector schemas are exported at the bottom of the file
@@ -1040,7 +1131,7 @@ export type SystemConfiguration = typeof systemConfigurations.$inferSelect;
 export type MfaSetting = typeof mfaSettings.$inferSelect;
 export type CloudIntegration = typeof cloudIntegrations.$inferSelect;
 export type ConnectorConfig = typeof connectorConfigs.$inferSelect;
-export type InsertConnectorConfig = z.infer<typeof insertConnectorConfigSchema>;
+export type InsertConnectorConfig = typeof connectorConfigs.$inferInsert;
 
 // AI Fine-tuning configuration tables
 export const industryConfigurations = pgTable("industry_configurations", {
@@ -1059,8 +1150,8 @@ export const industryConfigurations = pgTable("industry_configurations", {
 
 export const organizationFineTuning = pgTable("organization_fine_tuning", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").notNull(),
-  industryId: varchar("industry_id").notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
+  industryId: varchar("industry_id").references(() => industryConfigurations.id, { onDelete: "cascade" }).notNull(),
   configId: varchar("config_id").notNull(),
   status: varchar("status").notNull().default("pending"),
   customPrompts: jsonb("custom_prompts"),
@@ -1071,7 +1162,10 @@ export const organizationFineTuning = pgTable("organization_fine_tuning", {
   priority: varchar("priority").default("medium"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_org_fine_tuning_org_id").on(table.organizationId),
+  index("idx_org_fine_tuning_industry_id").on(table.industryId),
+]);
 
 export const fineTuningMetrics = pgTable("fine_tuning_metrics", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -1080,7 +1174,10 @@ export const fineTuningMetrics = pgTable("fine_tuning_metrics", {
   value: decimal("value", { precision: 10, scale: 6 }),
   metadata: jsonb("metadata"),
   measuredAt: timestamp("measured_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_fine_tuning_metrics_config_id").on(table.configId),
+  index("idx_fine_tuning_metrics_measured_at").on(table.measuredAt),
+]);
 
 export type IndustryConfiguration = typeof industryConfigurations.$inferSelect;
 export type InsertIndustryConfiguration = typeof industryConfigurations.$inferInsert;
@@ -1090,7 +1187,7 @@ export type InsertOrganizationFineTuning = typeof organizationFineTuning.$inferI
 // Compliance Gap Analysis Tables
 export const gapAnalysisReports = pgTable("gap_analysis_reports", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   framework: varchar("framework", { enum: ["iso27001", "soc2", "fedramp", "nist"] }).notNull(),
   analysisDate: timestamp("analysis_date").defaultNow(),
   overallScore: integer("overall_score").notNull(), // 0-100
@@ -1098,7 +1195,10 @@ export const gapAnalysisReports = pgTable("gap_analysis_reports", {
   metadata: jsonb("metadata"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_gap_reports_org_framework").on(table.organizationId, table.framework),
+  index("idx_gap_reports_status").on(table.status),
+]);
 
 export const gapAnalysisFindings = pgTable("gap_analysis_findings", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -1115,7 +1215,10 @@ export const gapAnalysisFindings = pgTable("gap_analysis_findings", {
   estimatedEffort: varchar("estimated_effort", { enum: ["low", "medium", "high"] }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_gap_findings_report_id").on(table.reportId),
+  index("idx_gap_findings_risk_level").on(table.riskLevel),
+]);
 
 export const remediationRecommendations = pgTable("remediation_recommendations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -1128,16 +1231,20 @@ export const remediationRecommendations = pgTable("remediation_recommendations",
   cost: varchar("cost", { enum: ["low", "medium", "high"] }),
   priority: integer("priority").notNull(),
   status: varchar("status", { enum: ["pending", "in_progress", "completed", "deferred"] }).default("pending"),
-  assignedTo: varchar("assigned_to"),
+  assignedTo: varchar("assigned_to").references(() => users.id, { onDelete: "set null" }),
   dueDate: timestamp("due_date"),
   completedDate: timestamp("completed_date"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_remediation_finding_id").on(table.findingId),
+  index("idx_remediation_status").on(table.status),
+  index("idx_remediation_assigned_to").on(table.assignedTo),
+]);
 
 export const complianceMaturityAssessments = pgTable("compliance_maturity_assessments", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   framework: varchar("framework", { enum: ["iso27001", "soc2", "fedramp", "nist"] }).notNull(),
   maturityLevel: integer("maturity_level").notNull(), // 1-5 (Initial, Developing, Defined, Managed, Optimizing)
   assessmentData: jsonb("assessment_data").notNull(),
@@ -1145,7 +1252,9 @@ export const complianceMaturityAssessments = pgTable("compliance_maturity_assess
   nextReviewDate: timestamp("next_review_date"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_maturity_org_framework").on(table.organizationId, table.framework),
+]);
 
 // Insert schemas for gap analysis
 export const insertGapAnalysisReportSchema = cis(gapAnalysisReports).omit({ 
@@ -1170,65 +1279,68 @@ export const insertComplianceMaturityAssessmentSchema = cis(complianceMaturityAs
 });
 
 // Gap analysis type exports
-export type InsertGapAnalysisReport = z.infer<typeof insertGapAnalysisReportSchema>;
+export type InsertGapAnalysisReport = typeof gapAnalysisReports.$inferInsert;
 export type GapAnalysisReport = typeof gapAnalysisReports.$inferSelect;
-export type InsertGapAnalysisFinding = z.infer<typeof insertGapAnalysisFindingSchema>;
+export type InsertGapAnalysisFinding = typeof gapAnalysisFindings.$inferInsert;
 export type GapAnalysisFinding = typeof gapAnalysisFindings.$inferSelect;
-export type InsertRemediationRecommendation = z.infer<typeof insertRemediationRecommendationSchema>;
+export type InsertRemediationRecommendation = typeof remediationRecommendations.$inferInsert;
 export type RemediationRecommendation = typeof remediationRecommendations.$inferSelect;
-export type InsertComplianceMaturityAssessment = z.infer<typeof insertComplianceMaturityAssessmentSchema>;
+export type InsertComplianceMaturityAssessment = typeof complianceMaturityAssessments.$inferInsert;
 export type ComplianceMaturityAssessment = typeof complianceMaturityAssessments.$inferSelect;
 
 // Framework Control Status Tracking - for persisting control status on framework pages
 export const frameworkControlStatuses = pgTable("framework_control_statuses", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   framework: varchar("framework", { enum: ["iso27001", "soc2", "fedramp", "nist"] }).notNull(),
   controlId: varchar("control_id").notNull(),
   status: varchar("status", { enum: ["not_started", "in_progress", "implemented", "not_applicable"] }).default("not_started"),
   evidenceStatus: varchar("evidence_status", { enum: ["none", "partial", "complete"] }).default("none"),
   notes: text("notes"),
-  updatedBy: varchar("updated_by"),
+  updatedBy: varchar("updated_by").references(() => users.id, { onDelete: "set null" }),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  unique("uq_framework_control_org_fw_ctrl").on(table.organizationId, table.framework, table.controlId),
+  index("idx_framework_control_org_fw").on(table.organizationId, table.framework),
+]);
 
 export const insertFrameworkControlStatusSchema = cis(frameworkControlStatuses).omit({
   id: true,
   updatedAt: true,
 });
-export type InsertFrameworkControlStatus = z.infer<typeof insertFrameworkControlStatusSchema>;
+export type InsertFrameworkControlStatus = typeof frameworkControlStatuses.$inferInsert;
 export type FrameworkControlStatus = typeof frameworkControlStatuses.$inferSelect;
 export type FineTuningMetric = typeof fineTuningMetrics.$inferSelect;
 export type InsertFineTuningMetric = typeof fineTuningMetrics.$inferInsert;
-export type InsertUser = z.infer<typeof insertUserSchema> & { organizationId?: string };
-export type UpsertUser = z.infer<typeof upsertUserSchema> & { organizationId?: string };
+export type InsertUser = typeof users.$inferInsert & { organizationId?: string };
+export type UpsertUser = typeof users.$inferInsert & { organizationId?: string };
 
 export type Organization = typeof organizations.$inferSelect;
-export type InsertOrganization = z.infer<typeof insertOrganizationSchema>;
+export type InsertOrganization = typeof organizations.$inferInsert;
 
 export type UserOrganization = typeof userOrganizations.$inferSelect;
-export type InsertUserOrganization = z.infer<typeof insertUserOrganizationSchema>;
+export type InsertUserOrganization = typeof userOrganizations.$inferInsert;
 
 export type UserInvitation = typeof userInvitations.$inferSelect;
-export type InsertUserInvitation = z.infer<typeof insertUserInvitationSchema>;
+export type InsertUserInvitation = typeof userInvitations.$inferInsert;
 
 export type UserSession = typeof userSessions.$inferSelect;
-export type InsertUserSession = z.infer<typeof insertUserSessionSchema>;
+export type InsertUserSession = typeof userSessions.$inferInsert;
 
 export type CompanyProfile = typeof companyProfiles.$inferSelect;
-export type InsertCompanyProfile = z.infer<typeof insertCompanyProfileSchema>;
+export type InsertCompanyProfile = typeof companyProfiles.$inferInsert;
 
-export type Document = typeof documents.$inferSelect & { organizationId?: string };
-export type InsertDocument = z.infer<typeof insertDocumentSchema> & { organizationId?: string };
+export type Document = typeof documents.$inferSelect;
+export type InsertDocument = typeof documents.$inferInsert;
 
 export type DocumentTemplate = typeof documentTemplates.$inferSelect;
-export type InsertDocumentTemplate = z.infer<typeof insertDocumentTemplateSchema>;
+export type InsertDocumentTemplate = typeof documentTemplates.$inferInsert;
 
 export type DocumentWorkspace = typeof documentWorkspace.$inferSelect;
-export type InsertDocumentWorkspace = z.infer<typeof insertDocumentWorkspaceSchema>;
+export type InsertDocumentWorkspace = typeof documentWorkspace.$inferInsert;
 
 export type GenerationJob = typeof generationJobs.$inferSelect;
-export type InsertGenerationJob = z.infer<typeof insertGenerationJobSchema>;
+export type InsertGenerationJob = typeof generationJobs.$inferInsert;
 
 // Extended types for audit actions including AI operations
 export const AuditAction = z.enum([
@@ -1250,6 +1362,7 @@ export type AuditEntityTypeEnum = z.infer<typeof AuditEntityType>;
 export const documentVersions = pgTable("document_versions", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   documentId: varchar("document_id").notNull().references(() => documents.id, { onDelete: "cascade" }),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
   versionNumber: integer("version_number").notNull(),
   title: varchar("title", { length: 255 }).notNull(),
   content: text("content").notNull(),
@@ -1258,22 +1371,26 @@ export const documentVersions = pgTable("document_versions", {
   createdBy: varchar("created_by").notNull(),
   createdAt: timestamp("created_at").defaultNow(),
   status: varchar("status", { enum: ["draft", "published", "archived"] }).default("draft"),
-  fileSize: integer("file_size"),
+  fileSize: bigint("file_size", { mode: "number" }),
   checksum: varchar("checksum", { length: 64 }), // For integrity verification
-});
+}, (table) => [
+  unique("uq_document_versions_doc_num").on(table.documentId, table.versionNumber),
+  index("idx_document_versions_doc_id").on(table.documentId),
+  index("idx_document_versions_org_id").on(table.organizationId),
+]);
 
 export const insertDocumentVersionSchema = cis(documentVersions).omit({
   id: true,
   createdAt: true,
 });
 
-export type InsertDocumentVersion = z.infer<typeof insertDocumentVersionSchema>;
+export type InsertDocumentVersion = typeof documentVersions.$inferInsert;
 
 // Audit Logs Table for SOC 2 Compliance
 export const auditLogs = pgTable("audit_logs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  userId: varchar("user_id").references(() => users.id),
-  organizationId: varchar("organization_id").references(() => organizations.id),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "set null" }),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "set null" }),
   action: varchar("action").notNull(),
   resourceType: varchar("resource_type").notNull(),
   resourceId: varchar("resource_id"),
@@ -1288,6 +1405,8 @@ export const auditLogs = pgTable("audit_logs", {
   previousSignature: varchar("previous_signature", { length: 64 }),
 }, (table) => [
   index("idx_audit_logs_user_id").on(table.userId),
+  index("idx_audit_logs_org_timestamp").on(table.organizationId, table.timestamp),
+  index("idx_audit_logs_resource").on(table.resourceType, table.resourceId),
   index("idx_audit_logs_action").on(table.action),
   index("idx_audit_logs_timestamp").on(table.timestamp),
   index("idx_audit_logs_risk_level").on(table.riskLevel),
@@ -1308,7 +1427,7 @@ export const auditTrail = pgTable("audit_trail", {
   userId: varchar("user_id").notNull(),
   userEmail: varchar("user_email"),
   userName: varchar("user_name"),
-  organizationId: varchar("organization_id"),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "set null" }),
   oldValues: jsonb("old_values"),
   newValues: jsonb("new_values"),
   metadata: jsonb("metadata"), // Additional context like IP, user agent, etc.
@@ -1316,21 +1435,25 @@ export const auditTrail = pgTable("audit_trail", {
   ipAddress: varchar("ip_address"),
   userAgent: text("user_agent"),
   sessionId: varchar("session_id"),
-});
+}, (table) => [
+  index("idx_audit_trail_org_timestamp").on(table.organizationId, table.timestamp),
+  index("idx_audit_trail_entity").on(table.entityType, table.entityId),
+]);
 
 export const insertAuditTrailSchema = cis(auditTrail).omit({
   id: true,
   timestamp: true,
 });
 
-export type InsertAuditTrail = z.infer<typeof insertAuditTrailSchema>;
+export type InsertAuditTrail = typeof auditTrail.$inferInsert;
 export type AuditTrail = typeof auditTrail.$inferSelect;
 
 // Document Approvals table for approval workflow
 export const documentApprovals = pgTable("document_approvals", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   documentId: varchar("document_id").notNull().references(() => documents.id, { onDelete: "cascade" }),
-  versionId: varchar("version_id").references(() => documentVersions.id),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
+  versionId: varchar("version_id").references(() => documentVersions.id, { onDelete: "set null" }),
   requestedBy: varchar("requested_by").notNull(),
   approverRole: varchar("approver_role", { enum: ["ciso", "compliance_officer", "legal_counsel", "ceo", "manager"] }).notNull(),
   assignedTo: varchar("assigned_to"),
@@ -1342,7 +1465,12 @@ export const documentApprovals = pgTable("document_approvals", {
   rejectedAt: timestamp("rejected_at"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => [
+  index("idx_document_approvals_doc_id").on(table.documentId),
+  index("idx_document_approvals_org_id").on(table.organizationId),
+  index("idx_document_approvals_status").on(table.status),
+  index("idx_document_approvals_assigned_to").on(table.assignedTo),
+]);
 
 export const insertDocumentApprovalSchema = cis(documentApprovals).omit({
   id: true,
@@ -1350,7 +1478,7 @@ export const insertDocumentApprovalSchema = cis(documentApprovals).omit({
   updatedAt: true,
 });
 
-export type InsertDocumentApproval = z.infer<typeof insertDocumentApprovalSchema>;
+export type InsertDocumentApproval = typeof documentApprovals.$inferInsert;
 export type DocumentApproval = typeof documentApprovals.$inferSelect;
 
 // Add relations for audit trail and document versions
@@ -1382,8 +1510,8 @@ export const documentApprovalsRelations = relations(documentApprovals, ({ one })
 // In-app notifications table
 export const notifications = pgTable("notifications", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  userId: varchar("user_id").references(() => users.id).notNull(),
-  organizationId: varchar("organization_id").references(() => organizations.id),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
   type: varchar("type", { enum: ["document", "compliance", "security", "team", "system", "ai"] }).notNull(),
   title: varchar("title").notNull(),
   message: text("message").notNull(),
@@ -1400,6 +1528,7 @@ export const notifications = pgTable("notifications", {
   index("idx_notifications_user_id").on(table.userId),
   index("idx_notifications_is_read").on(table.isRead),
   index("idx_notifications_created_at").on(table.createdAt),
+  index("idx_notifications_user_unread").on(table.userId, table.isRead, table.createdAt),
 ]);
 
 export const insertNotificationSchema = cis(notifications).omit({
@@ -1407,7 +1536,7 @@ export const insertNotificationSchema = cis(notifications).omit({
   createdAt: true,
 });
 
-export type InsertNotification = z.infer<typeof insertNotificationSchema>;
+export type InsertNotification = typeof notifications.$inferInsert;
 export type Notification = typeof notifications.$inferSelect;
 
 export const notificationsRelations = relations(notifications, ({ one }) => ({
@@ -1428,7 +1557,7 @@ export const notificationsRelations = relations(notifications, ({ one }) => ({
 // Data Residency Policies - Tenant-level geographic data controls
 export const dataResidencyPolicies = pgTable("data_residency_policies", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   policyName: varchar("policy_name").notNull(),
   region: varchar("region").notNull(), // us-east-1, eu-west-1, ap-southeast-1, etc.
   dataTypes: jsonb("data_types").$type<string[]>().notNull().default([]), // documents, ai_cache, audit_logs, etc.
@@ -1437,7 +1566,7 @@ export const dataResidencyPolicies = pgTable("data_residency_policies", {
   blockedRegions: jsonb("blocked_regions").$type<string[]>().notNull().default([]),
   status: varchar("status", { enum: ["active", "inactive", "pending"] }).notNull().default("active"),
   validatedAt: timestamp("validated_at"),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
@@ -1448,7 +1577,7 @@ export const dataResidencyPolicies = pgTable("data_residency_policies", {
 // Data Retention Policies - Configurable data lifecycle management
 export const dataRetentionPolicies = pgTable("data_retention_policies", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   policyName: varchar("policy_name").notNull(),
   dataType: varchar("data_type").notNull(), // documents, ai_responses, audit_logs, user_data, etc.
   retentionDays: integer("retention_days").notNull(), // Number of days to retain data
@@ -1458,7 +1587,7 @@ export const dataRetentionPolicies = pgTable("data_retention_policies", {
   complianceFramework: varchar("compliance_framework"), // GDPR, HIPAA, SOC2, etc.
   status: varchar("status", { enum: ["active", "inactive", "pending"] }).notNull().default("active"),
   lastEnforcedAt: timestamp("last_enforced_at"),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
@@ -1470,8 +1599,8 @@ export const dataRetentionPolicies = pgTable("data_retention_policies", {
 // AI Guardrails Logs - Track AI safety checks and interventions
 export const aiGuardrailsLogs = pgTable("ai_guardrails_logs", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id),
-  userId: varchar("user_id").references(() => users.id),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "set null" }),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "set null" }),
   requestId: varchar("request_id").notNull(), // Correlate with AI request
   guardrailType: varchar("guardrail_type").notNull(), // prompt_shield, pii_redaction, output_classifier, content_moderation
   action: varchar("action").notNull(), // allowed, blocked, redacted, flagged, human_review_required
@@ -1506,7 +1635,7 @@ export const aiGuardrailsLogs = pgTable("ai_guardrails_logs", {
   // Human review
   requiresHumanReview: boolean("requires_human_review").notNull().default(false),
   humanReviewedAt: timestamp("human_reviewed_at"),
-  humanReviewedBy: varchar("human_reviewed_by").references(() => users.id),
+  humanReviewedBy: varchar("human_reviewed_by").references(() => users.id, { onDelete: "set null" }),
   humanReviewDecision: varchar("human_review_decision", { enum: ["approved", "rejected", "modified"] }),
   humanReviewNotes: text("human_review_notes"),
 
@@ -1592,14 +1721,14 @@ export const modelCards = pgTable("model_cards", {
 // AI Usage Transparency - Track and disclose AI usage to users
 export const aiUsageDisclosures = pgTable("ai_usage_disclosures", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  organizationId: varchar("organization_id").references(() => organizations.id),
-  userId: varchar("user_id").references(() => users.id).notNull(),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "set null" }),
+  userId: varchar("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
   actionType: varchar("action_type").notNull(), // document_generation, analysis, chatbot, risk_assessment, etc.
 
   // Model Information
   modelProvider: varchar("model_provider").notNull(),
   modelName: varchar("model_name").notNull(),
-  modelCardId: varchar("model_card_id").references(() => modelCards.id),
+  modelCardId: varchar("model_card_id").references(() => modelCards.id, { onDelete: "set null" }),
 
   // Disclosure Details
   purposeDescription: text("purpose_description").notNull(),
@@ -1624,6 +1753,8 @@ export const aiUsageDisclosures = pgTable("ai_usage_disclosures", {
 }, (table) => [
   index("idx_disclosure_org").on(table.organizationId),
   index("idx_disclosure_user").on(table.userId),
+  index("idx_disclosure_user_created").on(table.userId, table.createdAt),
+  index("idx_disclosure_org_created").on(table.organizationId, table.createdAt),
   index("idx_disclosure_action").on(table.actionType),
   index("idx_disclosure_provider").on(table.modelProvider),
   index("idx_disclosure_created").on(table.createdAt),
@@ -1640,14 +1771,17 @@ export const contactMessages = pgTable("contact_messages", {
   message: text("message").notNull(),
   status: varchar("status").notNull().default("new"), // new, read, replied, archived
   createdAt: timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_contact_messages_status").on(table.status),
+  index("idx_contact_messages_created_at").on(table.createdAt),
+]);
 
 export const insertContactMessageSchema = cis(contactMessages).omit({
   id: true,
   createdAt: true,
 });
 
-export type InsertContactMessage = z.infer<typeof insertContactMessageSchema>;
+export type InsertContactMessage = typeof contactMessages.$inferInsert;
 export type ContactMessage = typeof contactMessages.$inferSelect;
 
 // Role definitions for RBAC
@@ -1670,7 +1804,7 @@ export const roles = pgTable("roles", {
 });
 
 export const insertRoleSchema = cis(roles).omit({ id: true, createdAt: true, updatedAt: true });
-export type InsertRole = z.infer<typeof insertRoleSchema>;
+export type InsertRole = typeof roles.$inferInsert;
 export type Role = typeof roles.$inferSelect;
 
 // Role assignments for users within organizations
@@ -1678,8 +1812,8 @@ export const roleAssignments = pgTable("role_assignments", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   userId: varchar("user_id").references(() => users.id, { onDelete: "cascade" }).notNull(),
   organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
-  roleId: varchar("role_id").references(() => roles.id).notNull(),
-  assignedBy: varchar("assigned_by").references(() => users.id),
+  roleId: varchar("role_id").references(() => roles.id, { onDelete: "cascade" }).notNull(),
+  assignedBy: varchar("assigned_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   unique().on(table.userId, table.organizationId, table.roleId),
@@ -1688,7 +1822,7 @@ export const roleAssignments = pgTable("role_assignments", {
 ]);
 
 export const insertRoleAssignmentSchema = cis(roleAssignments).omit({ id: true, createdAt: true });
-export type InsertRoleAssignment = z.infer<typeof insertRoleAssignmentSchema>;
+export type InsertRoleAssignment = typeof roleAssignments.$inferInsert;
 export type RoleAssignment = typeof roleAssignments.$inferSelect;
 
 // Projects for team collaboration
@@ -1700,7 +1834,7 @@ export const projects = pgTable("projects", {
   status: varchar("status", { enum: ["active", "archived", "completed"] }).default("active"),
   framework: varchar("framework"), // Primary compliance framework
   targetCompletionDate: timestamp("target_completion_date"),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => [
@@ -1708,7 +1842,7 @@ export const projects = pgTable("projects", {
 ]);
 
 export const insertProjectSchema = cis(projects).omit({ id: true, createdAt: true, updatedAt: true });
-export type InsertProject = z.infer<typeof insertProjectSchema>;
+export type InsertProject = typeof projects.$inferInsert;
 export type Project = typeof projects.$inferSelect;
 
 // Project memberships
@@ -1725,7 +1859,7 @@ export const projectMemberships = pgTable("project_memberships", {
 ]);
 
 export const insertProjectMembershipSchema = cis(projectMemberships).omit({ id: true, joinedAt: true });
-export type InsertProjectMembership = z.infer<typeof insertProjectMembershipSchema>;
+export type InsertProjectMembership = typeof projectMemberships.$inferInsert;
 export type ProjectMembership = typeof projectMemberships.$inferSelect;
 
 // AI Chat Sessions for persistent conversation history
@@ -1750,7 +1884,7 @@ export const aiSessions = pgTable("ai_sessions", {
 ]);
 
 export const insertAiSessionSchema = cis(aiSessions).omit({ id: true, createdAt: true });
-export type InsertAiSession = z.infer<typeof insertAiSessionSchema>;
+export type InsertAiSession = typeof aiSessions.$inferInsert;
 export type AiSession = typeof aiSessions.$inferSelect;
 
 // AI Chat Messages within sessions
@@ -1772,7 +1906,7 @@ export const aiMessages = pgTable("ai_messages", {
 ]);
 
 export const insertAiMessageSchema = cis(aiMessages).omit({ id: true, createdAt: true });
-export type InsertAiMessage = z.infer<typeof insertAiMessageSchema>;
+export type InsertAiMessage = typeof aiMessages.$inferInsert;
 export type AiMessage = typeof aiMessages.$inferSelect;
 
 // ============================================================================
@@ -1784,7 +1918,7 @@ export const repositorySnapshots = pgTable("repository_snapshots", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }).notNull(),
   companyProfileId: varchar("company_profile_id").references(() => companyProfiles.id, { onDelete: "cascade" }).notNull(),
-  createdBy: varchar("created_by").references(() => users.id).notNull(),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "cascade" }).notNull(),
   name: varchar("name").notNull(), // User-provided name
   status: varchar("status", { 
     enum: ["extracting", "indexed", "analyzing", "completed", "failed"] 
@@ -1792,7 +1926,7 @@ export const repositorySnapshots = pgTable("repository_snapshots", {
   uploadedFileName: varchar("uploaded_file_name").notNull(),
   uploadedFileHash: varchar("uploaded_file_hash").notNull(), // SHA-256
   extractedPath: text("extracted_path"), // Local read-only path
-  repositorySize: integer("repository_size"), // bytes
+  repositorySize: bigint("repository_size", { mode: "number" }), // bytes
   fileCount: integer("file_count").default(0),
   manifestHash: varchar("manifest_hash"), // SHA-256 of MANIFEST.json
   // Detection results
@@ -1817,7 +1951,7 @@ export const insertRepositorySnapshotSchema = cis(repositorySnapshots).omit({
   createdAt: true, 
   updatedAt: true 
 });
-export type InsertRepositorySnapshot = z.infer<typeof insertRepositorySnapshotSchema>;
+export type InsertRepositorySnapshot = typeof repositorySnapshots.$inferInsert;
 export type RepositorySnapshot = typeof repositorySnapshots.$inferSelect;
 
 // Repository Files - Individual files within a snapshot
@@ -1827,7 +1961,7 @@ export const repositoryFiles = pgTable("repository_files", {
   relativePath: text("relative_path").notNull(),
   fileName: varchar("file_name").notNull(),
   fileType: varchar("file_type"), // extension
-  fileSize: integer("file_size"),
+  fileSize: bigint("file_size", { mode: "number" }),
   fileHash: varchar("file_hash"), // SHA-256
   language: varchar("language"), // detected language
   category: varchar("category", { 
@@ -1846,7 +1980,7 @@ export const insertRepositoryFileSchema = cis(repositoryFiles).omit({
   id: true, 
   createdAt: true 
 });
-export type InsertRepositoryFile = z.infer<typeof insertRepositoryFileSchema>;
+export type InsertRepositoryFile = typeof repositoryFiles.$inferInsert;
 export type RepositoryFile = typeof repositoryFiles.$inferSelect;
 
 // Repository Findings - Control scores and evidence from code analysis
@@ -1891,7 +2025,7 @@ export const insertRepositoryFindingSchema = cis(repositoryFindings).omit({
   updatedAt: true,
   generatedAt: true
 });
-export type InsertRepositoryFinding = z.infer<typeof insertRepositoryFindingSchema>;
+export type InsertRepositoryFinding = typeof repositoryFindings.$inferInsert;
 export type RepositoryFinding = typeof repositoryFindings.$inferSelect;
 
 // Repository Tasks - Action items from findings
@@ -1928,7 +2062,7 @@ export const insertRepositoryTaskSchema = cis(repositoryTasks).omit({
   createdAt: true, 
   updatedAt: true 
 });
-export type InsertRepositoryTask = z.infer<typeof insertRepositoryTaskSchema>;
+export type InsertRepositoryTask = typeof repositoryTasks.$inferInsert;
 export type RepositoryTask = typeof repositoryTasks.$inferSelect;
 
 // Repository Analysis Runs - Track analysis execution
@@ -1958,13 +2092,16 @@ export const repositoryAnalysisRuns = pgTable("repository_analysis_runs", {
 }, (table) => [
   index("idx_repo_run_snapshot").on(table.snapshotId),
   index("idx_repo_run_status").on(table.phaseStatus),
+  uniqueIndex("uq_repo_analysis_active_snapshot")
+    .on(table.snapshotId)
+    .where(sql`${table.phaseStatus} IN ('pending', 'running')`),
 ]);
 
 export const insertRepositoryAnalysisRunSchema = cis(repositoryAnalysisRuns).omit({ 
   id: true, 
   createdAt: true 
 });
-export type InsertRepositoryAnalysisRun = z.infer<typeof insertRepositoryAnalysisRunSchema>;
+export type InsertRepositoryAnalysisRun = typeof repositoryAnalysisRuns.$inferInsert;
 export type RepositoryAnalysisRun = typeof repositoryAnalysisRuns.$inferSelect;
 
 // Repository Documents - Link generated docs to snapshots
@@ -2012,7 +2149,7 @@ export const insertRepositoryDocumentSchema = cis(repositoryDocuments).omit({
   updatedAt: true,
   generatedAt: true
 });
-export type InsertRepositoryDocument = z.infer<typeof insertRepositoryDocumentSchema>;
+export type InsertRepositoryDocument = typeof repositoryDocuments.$inferInsert;
 export type RepositoryDocument = typeof repositoryDocuments.$inferSelect;
 
 // Stakeholders - People imported from IdP or entered manually
@@ -2045,7 +2182,7 @@ export const insertStakeholderSchema = cis(stakeholders).omit({
   createdAt: true, 
   updatedAt: true 
 });
-export type InsertStakeholder = z.infer<typeof insertStakeholderSchema>;
+export type InsertStakeholder = typeof stakeholders.$inferInsert;
 export type Stakeholder = typeof stakeholders.$inferSelect;
 
 // Relations for Phase 3 tables
@@ -2140,6 +2277,7 @@ export const insertEvidenceControlMappingSchema = cis(evidenceControlMappings).o
 // Policy Acknowledgments for Phase 1 Personnel Portal
 export const policyAcknowledgments = pgTable("policy_acknowledgments", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: 'cascade' }),
   userId: varchar("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
   documentId: varchar("document_id").references(() => documents.id, { onDelete: 'cascade' }).notNull(),
   signedAt: timestamp("signed_at").defaultNow().notNull(),
@@ -2149,7 +2287,11 @@ export const policyAcknowledgments = pgTable("policy_acknowledgments", {
     hmac: string;
     ipAddress: string;
   }>().notNull(),
-});
+}, (table) => [
+  unique("uq_policy_ack_user_doc").on(table.userId, table.documentId),
+  index("idx_policy_ack_org_id").on(table.organizationId),
+  index("idx_policy_ack_doc_id").on(table.documentId),
+]);
 
 export const policyAcknowledgmentsRelations = relations(policyAcknowledgments, ({ one }) => ({
   user: one(users, {
@@ -2167,12 +2309,13 @@ export const insertPolicyAcknowledgmentSchema = cis(policyAcknowledgments).omit(
   signedAt: true,
 });
 
-export type InsertPolicyAcknowledgment = z.infer<typeof insertPolicyAcknowledgmentSchema>;
+export type InsertPolicyAcknowledgment = typeof policyAcknowledgments.$inferInsert;
 export type PolicyAcknowledgment = typeof policyAcknowledgments.$inferSelect;
 
 // SQL-Based Multi-Agent Message Queue (Inbox) for Phase 1 AI Agents
 export const agentMessageInbox = pgTable("agent_message_inbox", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: 'cascade' }),
   senderAgent: varchar("sender_agent").notNull(),
   recipientAgent: varchar("recipient_agent").notNull(),
   topic: varchar("topic").notNull(),
@@ -2182,7 +2325,10 @@ export const agentMessageInbox = pgTable("agent_message_inbox", {
   attempts: integer("attempts").default(0),
   queuedAt: timestamp("queued_at").defaultNow().notNull(),
   processedAt: timestamp("processed_at"),
-});
+}, (table) => [
+  index("idx_agent_inbox_dequeue").on(table.recipientAgent, table.status, table.priority, table.queuedAt),
+  index("idx_agent_inbox_org_id").on(table.organizationId),
+]);
 
 export const insertAgentMessageInboxSchema = cis(agentMessageInbox).omit({
   id: true,
@@ -2190,7 +2336,7 @@ export const insertAgentMessageInboxSchema = cis(agentMessageInbox).omit({
   processedAt: true,
 });
 
-export type InsertAgentMessage = z.infer<typeof insertAgentMessageInboxSchema>;
+export type InsertAgentMessage = typeof agentMessageInbox.$inferInsert;
 export type AgentMessage = typeof agentMessageInbox.$inferSelect;
 
 // Interactive Risk Register table for Phase 2
@@ -2218,7 +2364,10 @@ export const risks = pgTable("risks", {
   createdBy: varchar("created_by").references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_risks_org_id").on(table.organizationId),
+  index("idx_risks_status").on(table.status),
+]);
 
 export const risksRelations = relations(risks, ({ one }) => ({
   organization: one(organizations, {
@@ -2237,7 +2386,7 @@ export const insertRiskSchema = cis(risks).omit({
   updatedAt: true,
 });
 
-export type InsertRisk = z.infer<typeof insertRiskSchema>;
+export type InsertRisk = typeof risks.$inferInsert;
 export type Risk = typeof risks.$inferSelect;
 
 // Durable Agent State Store for Phase 2
@@ -2252,7 +2401,9 @@ export const agentStateStore = pgTable("agent_state_store", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (table) => ({
+  agentIdUnique: unique("uq_agent_state_agent_id").on(table.agentId),
   agentIdIdx: index("idx_agent_state_agent_id").on(table.agentId),
+  orgIdIdx: index("idx_agent_state_org_id").on(table.organizationId),
 }));
 
 export const agentStateStoreRelations = relations(agentStateStore, ({ one }) => ({
@@ -2268,7 +2419,7 @@ export const insertAgentStateSchema = cis(agentStateStore).omit({
   updatedAt: true,
 });
 
-export type InsertAgentState = z.infer<typeof insertAgentStateSchema>;
+export type InsertAgentState = typeof agentStateStore.$inferInsert;
 export type AgentState = typeof agentStateStore.$inferSelect;
 
 // ==========================================
@@ -2289,7 +2440,10 @@ export const vendors = pgTable("vendors", {
   createdBy: varchar("created_by").references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_vendors_org_id").on(table.organizationId),
+  index("idx_vendors_security_status").on(table.securityStatus),
+]);
 
 export const vendorsRelations = relations(vendors, ({ one, many }) => ({
   organization: one(organizations, {
@@ -2309,7 +2463,7 @@ export const insertVendorSchema = cis(vendors).omit({
   updatedAt: true,
 });
 
-export type InsertVendor = z.infer<typeof insertVendorSchema>;
+export type InsertVendor = typeof vendors.$inferInsert;
 export type Vendor = typeof vendors.$inferSelect;
 
 
@@ -2326,7 +2480,11 @@ export const vendorQuestionnaires = pgTable("vendor_questionnaires", {
   reviewedAt: timestamp("reviewed_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_vendor_q_vendor_id").on(table.vendorId),
+  index("idx_vendor_q_org_id").on(table.organizationId),
+  index("idx_vendor_q_status").on(table.status),
+]);
 
 export const vendorQuestionnairesRelations = relations(vendorQuestionnaires, ({ one }) => ({
   vendor: one(vendors, {
@@ -2345,7 +2503,7 @@ export const insertVendorQuestionnaireSchema = cis(vendorQuestionnaires).omit({
   updatedAt: true,
 });
 
-export type InsertVendorQuestionnaire = z.infer<typeof insertVendorQuestionnaireSchema>;
+export type InsertVendorQuestionnaire = typeof vendorQuestionnaires.$inferInsert;
 export type VendorQuestionnaire = typeof vendorQuestionnaires.$inferSelect;
 
 
@@ -2363,7 +2521,10 @@ export const questionnaireSolvers = pgTable("questionnaire_solvers", {
   createdBy: varchar("created_by").references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_q_solvers_org_id").on(table.organizationId),
+  index("idx_q_solvers_status").on(table.status),
+]);
 
 export const questionnaireSolversRelations = relations(questionnaireSolvers, ({ one }) => ({
   organization: one(organizations, {
@@ -2382,7 +2543,7 @@ export const insertQuestionnaireSolverSchema = cis(questionnaireSolvers).omit({
   updatedAt: true,
 });
 
-export type InsertQuestionnaireSolver = z.infer<typeof insertQuestionnaireSolverSchema>;
+export type InsertQuestionnaireSolver = typeof questionnaireSolvers.$inferInsert;
 export type QuestionnaireSolver = typeof questionnaireSolvers.$inferSelect;
 
 
@@ -2400,7 +2561,10 @@ export const agentToolLogs = pgTable("agent_tool_logs", {
   ipAddress: varchar("ip_address"),
   hmacSeal: varchar("hmac_seal").notNull(), // cryptographic integrity seal
   createdAt: timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_agent_tool_logs_org_created").on(table.organizationId, table.createdAt),
+  index("idx_agent_tool_logs_agent_id").on(table.agentId),
+]);
 
 export const agentToolLogsRelations = relations(agentToolLogs, ({ one }) => ({
   organization: one(organizations, {
@@ -2414,7 +2578,7 @@ export const insertAgentToolLogSchema = cis(agentToolLogs).omit({
   createdAt: true,
 });
 
-export type InsertAgentToolLog = z.infer<typeof insertAgentToolLogSchema>;
+export type InsertAgentToolLog = typeof agentToolLogs.$inferInsert;
 export type AgentToolLog = typeof agentToolLogs.$inferSelect;
 
 
@@ -2435,7 +2599,10 @@ export const evidenceAnalyses = pgTable("evidence_analyses", {
   reviewedAt: timestamp("reviewed_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_evidence_analyses_evidence").on(table.evidenceId),
+  index("idx_evidence_analyses_org").on(table.organizationId),
+]);
 
 export const evidenceAnalysesRelations = relations(evidenceAnalyses, ({ one }) => ({
   evidence: one(cloudFiles, {
@@ -2457,7 +2624,7 @@ export const insertEvidenceAnalysisSchema = cis(evidenceAnalyses).omit({
   createdAt: true,
   updatedAt: true,
 });
-export type InsertEvidenceAnalysis = z.infer<typeof insertEvidenceAnalysisSchema>;
+export type InsertEvidenceAnalysis = typeof evidenceAnalyses.$inferInsert;
 export type EvidenceAnalysis = typeof evidenceAnalyses.$inferSelect;
 
 
@@ -2471,7 +2638,10 @@ export const trustCenterNdas = pgTable("trust_center_ndas", {
   signedAt: timestamp("signed_at").defaultNow().notNull(),
   signatureHash: varchar("signature_hash").notNull(),
   status: varchar("status").notNull().default("active"), // 'active', 'revoked'
-});
+}, (table) => [
+  index("idx_trust_center_ndas_org").on(table.organizationId),
+  index("idx_trust_center_ndas_email").on(table.email),
+]);
 
 export const trustCenterNdasRelations = relations(trustCenterNdas, ({ one, many }) => ({
   organization: one(organizations, {
@@ -2485,7 +2655,7 @@ export const insertTrustCenterNdaSchema = cis(trustCenterNdas).omit({
   id: true,
   signedAt: true,
 });
-export type InsertTrustCenterNda = z.infer<typeof insertTrustCenterNdaSchema>;
+export type InsertTrustCenterNda = typeof trustCenterNdas.$inferInsert;
 export type TrustCenterNda = typeof trustCenterNdas.$inferSelect;
 
 
@@ -2496,7 +2666,10 @@ export const trustCenterDownloads = pgTable("trust_center_downloads", {
   fileId: varchar("file_id").references(() => cloudFiles.id, { onDelete: 'cascade' }).notNull(),
   downloadedAt: timestamp("downloaded_at").defaultNow().notNull(),
   ipAddress: varchar("ip_address"),
-});
+}, (table) => [
+  index("idx_trust_center_downloads_nda").on(table.ndaId),
+  index("idx_trust_center_downloads_file").on(table.fileId),
+]);
 
 export const trustCenterDownloadsRelations = relations(trustCenterDownloads, ({ one }) => ({
   nda: one(trustCenterNdas, {
@@ -2513,7 +2686,7 @@ export const insertTrustCenterDownloadSchema = cis(trustCenterDownloads).omit({
   id: true,
   downloadedAt: true,
 });
-export type InsertTrustCenterDownload = z.infer<typeof insertTrustCenterDownloadSchema>;
+export type InsertTrustCenterDownload = typeof trustCenterDownloads.$inferInsert;
 export type TrustCenterDownload = typeof trustCenterDownloads.$inferSelect;
 
 
@@ -2534,7 +2707,11 @@ export const mockAudits = pgTable("mock_audits", {
   createdBy: varchar("created_by").references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("idx_mock_audits_org").on(table.organizationId),
+  index("idx_mock_audits_framework").on(table.framework),
+  index("idx_mock_audits_status").on(table.status),
+]);
 
 export const mockAuditsRelations = relations(mockAudits, ({ one }) => ({
   organization: one(organizations, {
@@ -2552,5 +2729,37 @@ export const insertMockAuditSchema = cis(mockAudits).omit({
   createdAt: true,
   updatedAt: true,
 });
-export type InsertMockAudit = z.infer<typeof insertMockAuditSchema>;
+export type InsertMockAudit = typeof mockAudits.$inferInsert;
 export type MockAudit = typeof mockAudits.$inferSelect;
+
+// Key Rotation History Table (canonical definition for 76-table schema parity)
+export const keyRotationHistory = pgTable("key_rotation_history", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  keyName: varchar("key_name").notNull(),
+  keyType: varchar("key_type").notNull(), // encryption, signing, api, session
+  previousKeyId: varchar("previous_key_id"),
+  newKeyId: varchar("new_key_id").notNull(),
+  rotationReason: varchar("rotation_reason").notNull(), // scheduled, compromised, manual, policy
+  rotatedBy: varchar("rotated_by").references(() => users.id, { onDelete: "set null" }),
+  keyMetadata: jsonb("key_metadata").$type<{
+    algorithm?: string;
+    keySize?: number;
+    expiresAt?: string;
+    purpose?: string;
+  }>(),
+  status: varchar("status", { enum: ["pending", "active", "revoked", "expired"] }).notNull().default("pending"),
+  rotatedAt: timestamp("rotated_at").defaultNow().notNull(),
+  activatedAt: timestamp("activated_at"),
+  revokedAt: timestamp("revoked_at"),
+}, (table) => [
+  index("idx_key_rotation_name").on(table.keyName),
+  index("idx_key_rotation_status").on(table.status),
+  index("idx_key_rotation_date").on(table.rotatedAt),
+]);
+
+export const insertKeyRotationHistorySchema = cis(keyRotationHistory).omit({
+  id: true,
+  rotatedAt: true,
+});
+export type InsertKeyRotationHistory = typeof keyRotationHistory.$inferInsert;
+export type KeyRotationHistory = typeof keyRotationHistory.$inferSelect;

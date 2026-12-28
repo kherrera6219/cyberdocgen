@@ -1,14 +1,15 @@
 /**
  * Local Auth Bypass Provider
- * 
+ *
  * Local mode authentication that bypasses login.
  * Always returns a synthetic local admin user.
- * 
+ *
  * Security considerations:
  * - Server MUST bind to 127.0.0.1 only (enforced in runtime config)
  * - This provider should NEVER be used in cloud mode
  */
 
+import crypto from 'crypto';
 import type { Request } from 'express';
 import type { IAuthProvider, AuthContext, User, Tenant } from '../interfaces';
 import { logger } from '../../utils/logger';
@@ -53,21 +54,31 @@ function resolveRequestRemoteIp(req: Request): string {
   return normalizeRemoteIp(String(socketIp || fallbackIp).trim());
 }
 
+function safeCompareToken(candidate: unknown, expected: string): boolean {
+  if (typeof candidate !== 'string' || candidate.length === 0) {
+    return false;
+  }
+  const candidateBuf = Buffer.from(candidate, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (candidateBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(candidateBuf, expectedBuf);
+}
+
 export class LocalAuthBypassProvider implements IAuthProvider {
-  
+
   async authenticate(_req: Request): Promise<AuthContext> {
-    // Always return the synthetic local admin user
-    // No actual authentication is performed
     return {
       user: LOCAL_ADMIN_USER,
       tenant: LOCAL_TENANT,
     };
   }
-  
+
   isAuthRequired(): boolean {
     return false; // No authentication required in local mode
   }
-  
+
   async initialize(): Promise<void> {
     logger.debug('[LocalAuthBypassProvider] Auth bypass enabled for local mode');
     logger.debug('[LocalAuthBypassProvider] Using synthetic user: 1');
@@ -83,7 +94,7 @@ export class LocalAuthBypassProvider implements IAuthProvider {
           profileImageUrl: null,
         });
         await storage.updateUser(LOCAL_ADMIN_USER.id, { role: 'admin' });
-        
+
         // Ensure default organization exists
         const orgs = await storage.getUserOrganizations(LOCAL_ADMIN_USER.id);
         if (orgs.length === 0) {
@@ -97,7 +108,7 @@ export class LocalAuthBypassProvider implements IAuthProvider {
             role: 'owner',
           });
         }
-        
+
         // Seed some high-priority notifications representing the AI recommendations
         const userNotifications = await storage.getNotifications(LOCAL_ADMIN_USER.id);
         if (userNotifications.length === 0) {
@@ -128,7 +139,7 @@ export class LocalAuthBypassProvider implements IAuthProvider {
           });
           logger.info('[LocalAuthBypassProvider] Synthetic AI notifications provisioned');
         }
-        
+
         logger.info('[LocalAuthBypassProvider] Synthetic local admin user, organization, and notifications provisioned');
       }
     } catch (error) {
@@ -166,12 +177,15 @@ export function localAuthBypassMiddleware(
     return;
   }
 
-  // If a local IPC secret token is configured, enforce it for unauthenticated requests
+  // If a local IPC secret token is configured, enforce constant-time comparison (SEC-M02)
   const requiredIpcToken = process.env.LOCAL_IPC_TOKEN?.trim();
   if (requiredIpcToken && !allowMissingIp) {
-    const providedToken = req.headers['x-local-ipc-token'];
+    const providedHeader = req.headers['x-local-ipc-token'];
+    const providedToken = Array.isArray(providedHeader) ? providedHeader[0] : providedHeader;
     const sessionToken = (req as any).session?.localIpcToken;
-    if (providedToken !== requiredIpcToken && sessionToken !== requiredIpcToken) {
+    const headerMatches = safeCompareToken(providedToken, requiredIpcToken);
+    const sessionMatches = safeCompareToken(sessionToken, requiredIpcToken);
+    if (!headerMatches && !sessionMatches) {
       logger.warn('[LocalAuthBypassProvider] Missing or invalid local IPC token');
       res.status(403).json({ message: 'Local auth bypass requires valid local IPC token' });
       return;
@@ -223,9 +237,9 @@ export function localAuthBypassMiddleware(
       session.organizationId = sessionOrganizationId;
     }
   }
-  
+
   // Also set on req.isAuthenticated for Passport compatibility
   (req as any).isAuthenticated = () => true;
-  
+
   next();
 }
