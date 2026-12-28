@@ -114,8 +114,10 @@ export class AuditService {
     try {
       // Always use cryptographically secure UUIDs in all modes (SEC-L02, DM-H10)
       const auditId = crypto.randomUUID();
-      const timestamp = new Date();
 
+      // BE-H02: Do NOT pre-populate `timestamp` before entering the mutex/transaction.
+      // `auditRepository.createAuditEntry` assigns a strictly monotonic timestamp inside
+      // the advisory-locked transaction to prevent out-of-order HMAC chain failures.
       const auditRecord = {
         id: auditId,
         userId: entry.userId || null,
@@ -129,14 +131,17 @@ export class AuditService {
         userAgent: entry.userAgent || null,
         riskLevel,
         additionalContext: metadata,
-        timestamp,
       };
 
       // Serialize per-org chain append in-process AND inside DB transaction + pg_advisory_xact_lock
       // inside `storage.createAuditEntry` (CRM-01, CMP-C03). Never falls back to null previousSignature on error.
-      await this.runSerialized(queueKey, async () => {
-        await storage.createAuditEntry(auditRecord);
+      const createdAudit = await this.runSerialized(queueKey, async () => {
+        return storage.createAuditEntry(auditRecord);
       });
+
+      const resolvedTimestamp = createdAudit?.timestamp
+        ? new Date(createdAudit.timestamp)
+        : new Date();
 
       // Log sanitized operational summary (never raw oldValues/newValues/PII)
       logger.info("AUDIT", {
@@ -158,7 +163,7 @@ export class AuditService {
           userId: auditRecord.userId,
           organizationId: auditRecord.organizationId,
           riskLevel: auditRecord.riskLevel,
-          timestamp: auditRecord.timestamp.toISOString(),
+          timestamp: resolvedTimestamp.toISOString(),
           severity: "HIGH_RISK",
         });
       }
@@ -174,7 +179,7 @@ export class AuditService {
           resourceId: auditRecord.resourceId,
           riskLevel: auditRecord.riskLevel,
           additionalContext: auditRecord.additionalContext,
-          timestamp: auditRecord.timestamp,
+          timestamp: resolvedTimestamp,
         })
         .catch((telemetryErr) => {
           logger.error("[AuditService] Compliance Telemetry trigger failure", {

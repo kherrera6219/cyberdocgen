@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
   Select,
@@ -99,6 +100,66 @@ export default function AuditorWorkspace() {
 
   const [selectedDocForQA, setSelectedDocForQA] = useState<Document | null>(null);
   const [qaInput, setQaInput] = useState("");
+  const [previewDoc, setPreviewDoc] = useState<Document | null>(null);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+
+  const fetchFullDocument = async (doc: Document): Promise<Document> => {
+    if (doc.content && doc.content.trim().length > 0) return doc;
+    const response = await apiRequest(`/api/documents/${doc.id}`, "GET");
+    const resolved = response?.data ?? response;
+    return (resolved && typeof resolved === "object" ? resolved : doc) as Document;
+  };
+
+  const handleViewDocument = async (doc: Document) => {
+    setPreviewDoc(doc);
+    if (!doc.content) {
+      setIsLoadingPreview(true);
+      try {
+        const full = await fetchFullDocument(doc);
+        setPreviewDoc(full);
+      } catch (err) {
+        toast({
+          title: "Preview Failed",
+          description: getUserFriendlyErrorMessage(err, "Unable to load document content."),
+          variant: "destructive",
+        });
+      } finally {
+        setIsLoadingPreview(false);
+      }
+    }
+  };
+
+  const handleDownloadDocument = async (doc: Document) => {
+    try {
+      const full = await fetchFullDocument(doc);
+      const safeName = (full.title || "document")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      const body = full.content
+        ? `# ${full.title}\n\nFramework: ${full.framework}\nStatus: ${full.status}\n\n${full.content}`
+        : `# ${full.title}\n\nFramework: ${full.framework}\nStatus: ${full.status}\n`;
+      const blob = new Blob([body], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${safeName || "document"}.md`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast({
+        title: "Download Started",
+        description: `Downloading ${full.title}.`,
+      });
+    } catch (err) {
+      toast({
+        title: "Download Failed",
+        description: getUserFriendlyErrorMessage(err, "Unable to download document."),
+        variant: "destructive",
+      });
+    }
+  };
 
   const selectedDocId = selectedDocForQA ? String(selectedDocForQA.id) : null;
 
@@ -492,6 +553,7 @@ export default function AuditorWorkspace() {
                               variant="ghost"
                               data-testid={`button-view-${doc.id}`}
                               aria-label={`View ${doc.title}`}
+                              onClick={() => void handleViewDocument(doc)}
                             >
                               <Eye className="w-4 h-4" aria-hidden="true" />
                             </Button>
@@ -500,6 +562,7 @@ export default function AuditorWorkspace() {
                               variant="ghost"
                               data-testid={`button-download-${doc.id}`}
                               aria-label={`Download ${doc.title}`}
+                              onClick={() => void handleDownloadDocument(doc)}
                             >
                               <Download className="w-4 h-4" aria-hidden="true" />
                             </Button>
@@ -787,6 +850,34 @@ export default function AuditorWorkspace() {
           )}
         </SheetContent>
       </Sheet>
+
+      {/* Document Preview Dialog */}
+      <Dialog open={Boolean(previewDoc)} onOpenChange={(open) => !open && setPreviewDoc(null)}>
+        <DialogContent className="max-w-3xl max-h-[80vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{previewDoc?.title}</DialogTitle>
+            <DialogDescription>
+              {previewDoc?.framework} • v{previewDoc?.version} • {previewDoc?.status}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="p-4 border rounded-md bg-muted/40 whitespace-pre-wrap text-sm">
+            {isLoadingPreview
+              ? "Loading document content..."
+              : previewDoc?.content || "No content available yet."}
+          </div>
+          {previewDoc && (
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setPreviewDoc(null)}>
+                Close
+              </Button>
+              <Button onClick={() => void handleDownloadDocument(previewDoc)}>
+                <Download className="w-4 h-4 mr-2" aria-hidden="true" />
+                Download
+              </Button>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

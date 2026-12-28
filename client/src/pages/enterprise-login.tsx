@@ -9,7 +9,13 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertCircle, Lock, Mail, Shield, KeyRound, Loader2 } from 'lucide-react';
-import { apiRequest, ApiError, queryClient } from '@/lib/queryClient';
+import {
+  apiRequest,
+  ApiError,
+  queryClient,
+  clearCsrfTokenCache,
+  setCsrfTokenCache,
+} from '@/lib/queryClient';
 import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { useMutation } from '@tanstack/react-query';
 import { useToast } from '@/hooks/use-toast';
@@ -79,6 +85,18 @@ export default function EnterpriseLogin() {
     },
     onSuccess: async (rawResponse) => {
       const payload = rawResponse?.data ?? rawResponse;
+      const freshCsrfToken =
+        typeof payload?.csrfToken === 'string'
+          ? payload.csrfToken
+          : typeof rawResponse?.csrfToken === 'string'
+            ? rawResponse.csrfToken
+            : null;
+      if (freshCsrfToken) {
+        setCsrfTokenCache(freshCsrfToken);
+      } else {
+        clearCsrfTokenCache();
+      }
+
       if (payload?.requiresMFA) {
         setUserData(payload.user ?? null);
         setMfaChallengeToken(payload.mfaChallengeToken ?? payload.challengeToken ?? null);
@@ -143,7 +161,19 @@ export default function EnterpriseLogin() {
         throw err;
       }
     },
-    onSuccess: async () => {
+    onSuccess: async (rawResponse) => {
+      const payload = rawResponse?.data ?? rawResponse;
+      const freshCsrfToken =
+        typeof payload?.csrfToken === 'string'
+          ? payload.csrfToken
+          : typeof rawResponse?.csrfToken === 'string'
+            ? rawResponse.csrfToken
+            : null;
+      if (freshCsrfToken) {
+        setCsrfTokenCache(freshCsrfToken);
+      } else {
+        clearCsrfTokenCache();
+      }
       setRequiresMFA(false);
       setMfaChallengeToken(null);
       await completeLoginRedirect();

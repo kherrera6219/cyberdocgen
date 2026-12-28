@@ -18,7 +18,7 @@ const router = Router();
 router.get('/login', authLimiter, secureHandler(async (req: Request, res: Response) => {
   const { url, state, codeVerifier, nonce } = await microsoftAuthService.getAuthorizationParams();
 
-  // Store PKCE and state in session
+  // Store PKCE and state in session and flush before redirecting (BE-C01)
   if (req.session) {
     req.session.microsoftAuthState = {
       state,
@@ -26,6 +26,15 @@ router.get('/login', authLimiter, secureHandler(async (req: Request, res: Respon
       nonce,
       timestamp: Date.now(),
     };
+
+    if (typeof req.session.save === 'function') {
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
   }
 
   logger.info('Microsoft login initiated');

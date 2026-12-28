@@ -266,11 +266,16 @@ export class GitPrCreatorService {
       const draftId = crypto.randomUUID();
       const branchName = `fix/${frameworkSlug}-${controlSlug}-${draftId.slice(0, 8)}`;
 
-      // 6. Redact any accidentally generated secrets from patches
-      const sanitisedPatches: Record<string, string> = {};
+      // 6. Redact any accidentally generated secrets from patches (guard against prototype keys — HIGH-03)
+      const forbiddenPatchKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const patchEntries = new Map<string, string>();
       for (const [filePath, patch] of Object.entries(parsed.patches ?? {})) {
-        sanitisedPatches[filePath] = redactSecrets(String(patch));
+        if (forbiddenPatchKeys.has(filePath)) {
+          continue;
+        }
+        patchEntries.set(filePath, redactSecrets(String(patch)));
       }
+      const sanitisedPatches: Record<string, string> = Object.fromEntries(patchEntries);
 
       // 7. Build draft
       const draft: GitPrDraft = {
@@ -481,6 +486,7 @@ ${parsed.breakingChanges ? '- [ ] Breaking change documentation updated' : ''}
         confidence: draft.confidence,
         aiModel: draft.aiModel,
         status: draft.status,
+        createdBy: userId,
         createdAt: draft.createdAt.toISOString(),
       }),
       category: 'code_change',

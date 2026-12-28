@@ -34,15 +34,31 @@ export function DocumentUploader({
 
   const uploadAndProcessMutation = useMutation({
     mutationFn: async (files: File[]) => {
-      const formData = new FormData();
-      files.forEach((file) => {
-        formData.append("documents", file);
-      });
+      const extractedData: Array<{ filename: string; [key: string]: unknown }> = [];
 
-      return await apiRequest("/api/documents/upload-and-extract", {
-        method: "POST",
-        body: formData,
-      });
+      for (const file of files) {
+        const formData = new FormData();
+        formData.append("file", file);
+
+        const rawResponse = await apiRequest("/api/documents/upload-and-extract", {
+          method: "POST",
+          body: formData,
+        });
+        const payload = rawResponse?.data ?? rawResponse;
+        const items = Array.isArray(payload?.extractedData)
+          ? payload.extractedData
+          : payload && typeof payload === "object"
+            ? [payload]
+            : [];
+        for (const item of items) {
+          extractedData.push({
+            filename: file.name,
+            ...(item && typeof item === "object" ? item : {}),
+          });
+        }
+      }
+
+      return { extractedData };
     },
     onSuccess: (data: {
       extractedData?: Array<{ filename: string; [key: string]: unknown }>;

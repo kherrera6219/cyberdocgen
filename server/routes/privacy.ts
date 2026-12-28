@@ -25,6 +25,7 @@ import { dataRetentionService } from "../services/dataRetentionAutomation";
 import { dataResidencyService } from "../services/dataResidencyService";
 import { auditService, AuditAction, RiskLevel } from "../services/auditService";
 import { logger } from "../utils/logger";
+import { isLocalMode } from "../config/runtime";
 
 const router = Router();
 
@@ -189,8 +190,8 @@ router.post(
     res.clearCookie("connect.sid", {
       path: "/",
       httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "strict" : "lax",
+      secure: process.env.NODE_ENV === "production" && !isLocalMode(),
+      sameSite: "lax",
     });
 
     res.json({

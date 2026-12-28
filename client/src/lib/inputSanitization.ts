@@ -21,6 +21,21 @@ function stripControlCharacters(value: string): string {
   return result;
 }
 
+const PRESERVED_SECRET_FIELDS = new Set([
+  "password",
+  "currentpassword",
+  "newpassword",
+  "confirmpassword",
+  "bindpassword",
+  "secret",
+  "token",
+  "apikey",
+]);
+
+function isPreservedSecretField(key: string): boolean {
+  return PRESERVED_SECRET_FIELDS.has(key.toLowerCase());
+}
+
 function sanitizeStringValue(value: string): string {
   return stripControlCharacters(value).trim();
 }
@@ -36,7 +51,12 @@ export function sanitizePayload<T>(payload: T): T {
 
   if (isPlainObject(payload)) {
     const sanitized = Object.fromEntries(
-      Object.entries(payload).map(([key, value]) => [key, sanitizePayload(value)])
+      Object.entries(payload).map(([key, value]) => [
+        key,
+        typeof value === "string" && isPreservedSecretField(key)
+          ? value
+          : sanitizePayload(value),
+      ])
     );
     return sanitized as T;
   }

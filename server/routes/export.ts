@@ -258,36 +258,46 @@ Format with clear headings, numbered sections, and actionable guidance.`;
       const combinedPrompt = `${systemPrompt}\n\n${userPrompt}`;
 
       // CMP-C01: Pre-generation AI guardrails (prompt shield + PII/PHI redaction)
-      const preGuardrail = await aiGuardrailsService.checkGuardrails(combinedPrompt, null, {
-        userId,
-        organizationId,
-        requestId,
-        modelProvider: 'openai',
-        modelName: selectedModel,
-        ipAddress,
-      });
-      if (!preGuardrail.allowed) {
+      const [systemGuardrail, userGuardrail] = await Promise.all([
+        aiGuardrailsService.checkGuardrails(systemPrompt, null, {
+          userId,
+          organizationId,
+          requestId,
+          modelProvider: 'openai',
+          modelName: selectedModel,
+          ipAddress,
+        }),
+        aiGuardrailsService.checkGuardrails(userPrompt, null, {
+          userId,
+          organizationId,
+          requestId,
+          modelProvider: 'openai',
+          modelName: selectedModel,
+          ipAddress,
+        }),
+      ]);
+      if (!systemGuardrail.allowed || !userGuardrail.allowed) {
+        const blocked = !systemGuardrail.allowed ? systemGuardrail : userGuardrail;
         throw new AppError(
           'Document generation request blocked by AI safety guardrails',
           422,
           'AI_GUARDRAIL_BLOCKED',
-          { severity: preGuardrail.severity, categories: preGuardrail.contentCategories }
+          { severity: blocked.severity, categories: blocked.contentCategories }
         );
       }
 
-      const safeUserPrompt = preGuardrail.sanitizedPrompt
-        ? `Generate a detailed ${documentType} document for ${framework} compliance.`
-        : userPrompt;
+      const safeSystemPrompt = systemGuardrail.sanitizedPrompt ?? systemPrompt;
+      const safeUserPrompt = userGuardrail.sanitizedPrompt ?? userPrompt;
 
       const response = await openai.chat.completions.create({
         model: 'gpt-5.4',
         messages: [
-          { role: 'system', content: preGuardrail.sanitizedPrompt ? preGuardrail.sanitizedPrompt.slice(0, systemPrompt.length + 256) : systemPrompt },
+          { role: 'system', content: safeSystemPrompt },
           { role: 'user', content: safeUserPrompt },
         ],
         max_completion_tokens: 3000,
       });
-      const rawGeneratedContent = response.choices[0].message.content || '';
+      const rawGeneratedContent = response.choices?.[0]?.message?.content ?? '';
 
       // CMP-C01: Post-generation AI guardrails check
       const postGuardrail = await aiGuardrailsService.checkGuardrails(

@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
+import { isLocalMode } from '../config/runtime';
 import { logger } from '../utils/logger';
 import {
   UnauthorizedError,
@@ -42,6 +43,13 @@ const MEDIUM_SECURITY_ROUTES = [
  */
 export function requireMFA(req: Request, _res: Response, next: NextFunction) {
   try {
+    // BE-H06: Local desktop mode disables MFA (`features.mfa: false`), so DELETE/generate routes must bypass cleanly
+    if (isLocalMode()) {
+      req.mfaRequired = false;
+      req.mfaVerified = true;
+      return next();
+    }
+
     const user = req.user as AuthUser | undefined;
     const userId = user?.claims?.sub || req.session?.userId || (user?.id !== undefined ? String(user.id) : undefined);
     const userAgent = req.get('User-Agent') || 'unknown';
@@ -58,15 +66,17 @@ export function requireMFA(req: Request, _res: Response, next: NextFunction) {
       return next(new UnauthorizedError('Authentication required'));
     }
 
-    const isHighSecurityRoute = HIGH_SECURITY_ROUTES.some((routePrefix) => req.path.startsWith(routePrefix));
-    const isMediumSecurityRoute = MEDIUM_SECURITY_ROUTES.some((routePrefix) => req.path.startsWith(routePrefix));
+    // BE-H06: Use full mounted path (`req.baseUrl + req.path`) so sub-router mounts match route prefixes
+    const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
+    const isHighSecurityRoute = HIGH_SECURITY_ROUTES.some((routePrefix) => fullPath.startsWith(routePrefix));
+    const isMediumSecurityRoute = MEDIUM_SECURITY_ROUTES.some((routePrefix) => fullPath.startsWith(routePrefix));
 
     let requiresMFA = isHighSecurityRoute;
 
     if (!requiresMFA) {
       if (req.session?.mfaEnabled) {
-        const isVerificationRoute = req.path.startsWith('/api/auth/mfa/');
-        const isLogout = req.path.endsWith('/logout');
+        const isVerificationRoute = fullPath.startsWith('/api/auth/mfa/');
+        const isLogout = fullPath.endsWith('/logout');
         if (!isVerificationRoute && !isLogout) {
           requiresMFA = true;
         }
@@ -75,7 +85,7 @@ export function requireMFA(req: Request, _res: Response, next: NextFunction) {
       if (!requiresMFA) {
         if (req.method === 'DELETE') {
           requiresMFA = true;
-        } else if (req.method === 'POST' && req.path.includes('/generate')) {
+        } else if (req.method === 'POST' && fullPath.includes('/generate')) {
           requiresMFA = true;
         } else if (isMediumSecurityRoute) {
           const mfaTimeout = 30 * 60 * 1000;
@@ -97,7 +107,7 @@ export function requireMFA(req: Request, _res: Response, next: NextFunction) {
         ipAddress,
         riskLevel: RiskLevel.HIGH,
         additionalContext: {
-          path: req.path,
+          path: fullPath,
           method: req.method,
           userAgent: userAgent.substring(0, 100),
           mfaRequired: true,
@@ -125,6 +135,12 @@ export function requireMFA(req: Request, _res: Response, next: NextFunction) {
  */
 export function verifyMFA(req: Request, _res: Response, next: NextFunction) {
   try {
+    if (isLocalMode()) {
+      req.mfaRequired = false;
+      req.mfaVerified = true;
+      return next();
+    }
+
     const user = req.user as AuthUser | undefined;
     const userId = user?.claims?.sub || req.session?.userId || (user?.id !== undefined ? String(user.id) : undefined);
 
@@ -165,6 +181,10 @@ export function verifyMFA(req: Request, _res: Response, next: NextFunction) {
  */
 export function enforceMFATimeout(req: Request, _res: Response, next: NextFunction) {
   try {
+    if (isLocalMode()) {
+      return next();
+    }
+
     const mfaTimeout = 30 * 60 * 1000; // 30 minutes
     const mfaVerifiedAt = req.session?.mfaVerifiedAt;
 

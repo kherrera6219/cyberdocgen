@@ -35,6 +35,7 @@ import { useLocation } from "wouter";
 import { useAuth } from "@/hooks/useAuth";
 import { useRuntimeConfig } from "@/hooks/useRuntimeConfig";
 import { useTheme } from "@/contexts/ThemeContext";
+import { apiRequest, clearCsrfTokenCache, queryClient } from "@/lib/queryClient";
 import { GlobalSearch } from "@/components/navigation/GlobalSearch";
 import MobileSidebar from "./mobile-sidebar";
 import NotificationDropdown from "@/components/notifications/NotificationDropdown";
@@ -59,13 +60,38 @@ export default function Header() {
     return email?.split("@")[0] || "User";
   };
 
-  const isAirGappedLocal = isLocalMode && config.airGapMode;
+  const isAirGappedLocal = config.deploymentMode === "local" || config.airGapMode;
+  const isEgressGated = config.egressGated || isAirGappedLocal;
   const dbEngineLabel =
     config.databaseEngine === "pglite"
       ? "PGlite WASM"
       : config.databaseEngine === "postgres"
         ? "PostgreSQL"
         : config.databaseEngine;
+
+  const handleSignOut = async () => {
+    try {
+      await apiRequest("/api/auth/enterprise/logout", { method: "POST" });
+    } catch {
+      try {
+        await apiRequest("/api/logout", { method: "POST" });
+      } catch {
+        try {
+          await apiRequest("/api/auth/temp-logout", { method: "POST" });
+        } catch {
+          // Proceed to client state cleanup & fallback redirect if OIDC
+        }
+      }
+    } finally {
+      clearCsrfTokenCache();
+      queryClient.clear();
+      if (config.auth.provider === "replit" || config.auth.provider === "oidc") {
+        window.location.href = "/api/logout";
+      } else {
+        setLocation("/");
+      }
+    }
+  };
 
   return (
     <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 fixed top-0 left-0 right-0 z-40 backdrop-blur-md bg-opacity-95 dark:bg-opacity-95 [-webkit-app-region:drag]">
@@ -240,12 +266,12 @@ export default function Header() {
                   <Badge
                     variant="outline"
                     className={
-                      config.egressGated
+                      isEgressGated
                         ? "border-emerald-500/20 bg-emerald-500/5 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold py-0.5"
                         : "border-blue-500/20 bg-blue-500/5 text-blue-600 dark:text-blue-400 text-[10px] font-bold py-0.5"
                     }
                   >
-                    {config.egressGated ? "Gated" : "Managed Cloud"}
+                    {isEgressGated ? "Gated" : "Managed Cloud"}
                   </Badge>
                 </div>
 
@@ -293,7 +319,10 @@ export default function Header() {
               </TooltipContent>
             </Tooltip>
             <DropdownMenuContent align="end" className="w-48 sm:w-56">
-              <DropdownMenuItem className="sm:hidden">
+              <DropdownMenuItem
+                className="sm:hidden"
+                onClick={() => setLocation("/audit-trail")}
+              >
                 <Bell className="mr-2 h-4 w-4" aria-hidden="true" />
                 Notifications
               </DropdownMenuItem>
@@ -305,7 +334,12 @@ export default function Header() {
                 Settings
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => (window.location.href = "/api/logout")}>
+              <DropdownMenuItem
+                onClick={() => {
+                  void handleSignOut();
+                }}
+                data-testid="menu-sign-out"
+              >
                 Sign Out
               </DropdownMenuItem>
             </DropdownMenuContent>

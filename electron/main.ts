@@ -5,7 +5,7 @@
  * Security features:
  * - Strict Content Security Policy (with form-action 'self')
  * - Per-launch random LOCAL_IPC_TOKEN injected via session webRequest
- * - OS-backed safeStorage local backend secrets (ENCRYPTION_KEY, DATA_INTEGRITY_SECRET, AUDIT_LOG_SECRET)
+ * - OS-backed safeStorage local backend secrets (ENCRYPTION_KEY, DATA_INTEGRITY_SECRET, AUDIT_LOG_SECRET, SESSION_SECRET)
  * - Isolated exports-only file IPC sandbox with size, extension, symlink, and protected-dir checks
  * - Strict URL origin enforcement on will-navigate
  * - DevTools disabled in packaged production builds
@@ -493,12 +493,18 @@ function setupSessionSecurity(): void {
           "frame-ancestors 'none'",
         ];
 
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [cspDirectives.join('; ')],
-      },
-    });
+    const responseHeaders: Record<string, string[]> = {};
+    if (details.responseHeaders) {
+      for (const [headerName, headerValue] of Object.entries(details.responseHeaders)) {
+        if (headerName.toLowerCase() === 'content-security-policy') {
+          continue;
+        }
+        responseHeaders[headerName] = headerValue;
+      }
+    }
+    responseHeaders['Content-Security-Policy'] = [cspDirectives.join('; ')];
+
+    callback({ responseHeaders });
   });
 }
 
@@ -662,7 +668,7 @@ async function startServer(isRestart = false): Promise<boolean> {
     const unpackedServerPath = path.join(process.resourcesPath, 'app.asar.unpacked', 'dist', 'index.cjs');
     const asarServerPath = path.join(app.getAppPath(), 'dist', 'index.cjs');
     const serverPath = app.isPackaged
-      ? (fs.existsSync(asarServerPath) ? asarServerPath : unpackedServerPath)
+      ? (fs.existsSync(unpackedServerPath) ? unpackedServerPath : asarServerPath)
       : path.join(__dirname, '../../dist/index.cjs');
 
     startupLogger.info('Server path resolution', {
@@ -704,13 +710,25 @@ async function startServer(isRestart = false): Promise<boolean> {
       ENCRYPTION_KEY: localBackendSecrets.encryptionKey,
       DATA_INTEGRITY_SECRET: localBackendSecrets.dataIntegritySecret,
       AUDIT_LOG_SECRET: localBackendSecrets.auditLogSecret,
+      SESSION_SECRET: localBackendSecrets.sessionSecret,
       LOCAL_IPC_TOKEN: localIpcToken,
     };
 
-    // ARCH-02 / OPS-06 / EHR-12 / SEC-L04: Point strictly to PGlite migrations (never SQLite)
+    // ARCH-02 / OPS-06 / EHR-12 / SEC-L04 / ELECTRON-H5:
+    // Prefer app.asar.unpacked before app.asar so PGlite WASM/data/migrations resolve
+    // from the real filesystem rather than virtual ASAR entries.
+    const unpackedPgliteMigrationsPath = path.join(
+      process.resourcesPath,
+      'app.asar.unpacked',
+      'dist',
+      'migrations',
+      'pglite',
+    );
     const packagedPgliteMigrationsPath = path.join(app.getAppPath(), 'dist', 'migrations', 'pglite');
     const localPgliteMigrationsPath = path.join(__dirname, '../../dist/migrations/pglite');
-    if (fs.existsSync(packagedPgliteMigrationsPath)) {
+    if (app.isPackaged && fs.existsSync(unpackedPgliteMigrationsPath)) {
+      serverEnv.LOCAL_MIGRATIONS_PATH = unpackedPgliteMigrationsPath;
+    } else if (fs.existsSync(packagedPgliteMigrationsPath)) {
       serverEnv.LOCAL_MIGRATIONS_PATH = packagedPgliteMigrationsPath;
     } else if (fs.existsSync(localPgliteMigrationsPath)) {
       serverEnv.LOCAL_MIGRATIONS_PATH = localPgliteMigrationsPath;
@@ -726,6 +744,7 @@ async function startServer(isRestart = false): Promise<boolean> {
       LOCAL_BACKEND_SECRETS_SOURCE: localBackendSecrets.source,
       LOCAL_IPC_TOKEN_CONFIGURED: true,
       AUDIT_LOG_SECRET_CONFIGURED: true,
+      SESSION_SECRET_CONFIGURED: true,
     });
 
     startupLogger.info('Forking server process via utilityProcess...');
@@ -907,11 +926,32 @@ async function stopServerGracefully(timeoutMs = GRACEFUL_SHUTDOWN_TIMEOUT_MS): P
 }
 
 /**
+ * Resolve an existing desktop window/tray icon, preferring unpacked assets
+ * when packaged and gracefully returning undefined if no icon file is present.
+ */
+function resolveWindowIconPath(): string | undefined {
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, 'app.asar.unpacked', 'build', 'icon.ico'),
+        path.join(process.resourcesPath, 'app.asar.unpacked', 'public', 'favicon.ico'),
+        path.join(app.getAppPath(), 'build', 'icon.ico'),
+        path.join(app.getAppPath(), 'public', 'favicon.ico'),
+      ]
+    : [
+        path.join(__dirname, '../../build/icon.ico'),
+        path.join(__dirname, '../../public/favicon.ico'),
+      ];
+
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+/**
  * Create the main application window
  */
 function createWindow(): void {
   const windowState = loadWindowState();
   const isDev = !app.isPackaged && process.env.NODE_ENV === 'development';
+  const windowIconPath = resolveWindowIconPath();
 
   mainWindow = new BrowserWindow({
     x: windowState.x,
@@ -931,9 +971,9 @@ function createWindow(): void {
       // SEC-H14: Disable DevTools in packaged production builds
       devTools: !app.isPackaged,
     },
-    icon: path.join(__dirname, '../../public/favicon.ico'),
+    ...(windowIconPath ? { icon: windowIconPath } : {}),
     show: false,
-    frame: false,
+    frame: true,
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -1208,7 +1248,9 @@ function createMenu(): void {
  * Create system tray
  */
 function createTray(): void {
-  const icon = nativeImage.createEmpty();
+  const iconPath = resolveWindowIconPath();
+  const loadedIcon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  const icon = loadedIcon.isEmpty() ? nativeImage.createEmpty() : loadedIcon;
 
   tray = new Tray(icon);
   tray.setToolTip('CyberDocGen');

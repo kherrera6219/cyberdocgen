@@ -19,13 +19,17 @@ vi.mock('@/lib/api', () => ({
   apiRequest: (...args: unknown[]) => mockApiRequest(...args),
 }));
 
-// Mock wouter's useLocation to support query params in tests
+// Mock wouter's useLocation & useSearch to support query params in tests
 let mockLocation = '/documents';
 vi.mock('wouter', async () => {
   const actual = await vi.importActual('wouter');
   return {
     ...actual,
     useLocation: () => [mockLocation, vi.fn()],
+    useSearch: () => {
+      const qIdx = mockLocation.indexOf('?');
+      return qIdx >= 0 ? mockLocation.slice(qIdx + 1) : '';
+    },
   };
 });
 

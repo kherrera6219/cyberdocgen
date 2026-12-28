@@ -139,6 +139,19 @@ export function createQueryOptions<TData = unknown, TError = ApiError>(
 const CSRF_COOKIE_NAME = "csrf-token";
 const CSRF_HEADER_NAME = "X-CSRF-Token";
 
+let cachedCsrfToken: string | null = null;
+let csrfCacheInvalidated = false;
+
+export function setCsrfTokenCache(token: string | null): void {
+  cachedCsrfToken = token && token.trim().length > 0 ? token.trim() : null;
+  csrfCacheInvalidated = false;
+}
+
+export function clearCsrfTokenCache(): void {
+  cachedCsrfToken = null;
+  csrfCacheInvalidated = true;
+}
+
 export function getCsrfTokenFromCookie(): string | null {
   if (typeof document === "undefined") {
     return null;
@@ -157,7 +170,10 @@ export function getCsrfTokenFromCookie(): string | null {
 }
 
 async function ensureCsrfToken(signal?: AbortSignal): Promise<string | null> {
-  let token = getCsrfTokenFromCookie();
+  if (cachedCsrfToken) {
+    return cachedCsrfToken;
+  }
+  let token = csrfCacheInvalidated ? null : getCsrfTokenFromCookie();
   if (!token) {
     try {
       const res = await fetch("/api/csrf-token", {
@@ -166,7 +182,11 @@ async function ensureCsrfToken(signal?: AbortSignal): Promise<string | null> {
       });
       if (res.ok) {
         const data = await res.json();
-        token = data.csrfToken;
+        token = data?.csrfToken ?? data?.data?.csrfToken ?? null;
+        if (token) {
+          cachedCsrfToken = token;
+          csrfCacheInvalidated = false;
+        }
       }
     } catch {
       logger.warn("Failed to fetch CSRF token");

@@ -42,7 +42,7 @@ jobs:
       - name: Run pre-container quality checks (typecheck & lint)
         run: |
           npm ci --ignore-scripts
-          npx tsc --noEmit
+          npm run check
           npm run lint
 
       - name: Set up Docker Buildx
@@ -62,6 +62,16 @@ jobs:
             BUILD_SHA=${{ github.sha }}
             BUILD_REF=${{ github.ref_name }}
 
+      - name: Configure time-boxed Trivy ignore for upstream-blocked zod advisory
+        run: |
+          cat <<'EOF' > .trivyignore
+          # Time-boxed upstream-blocked waiver (review by 2027-06-30):
+          # GHSA-mrhx-c7xc-m3w5 affects zod <4.6.6 (and transitive openai peer).
+          # Upgrading zod v3 -> v4 is blocked upstream pending drizzle-zod v4 compatibility.
+          # All other CRITICAL and HIGH container CVEs remain hard build failures.
+          GHSA-mrhx-c7xc-m3w5
+          EOF
+
       - name: Run Trivy container vulnerability scan (SARIF upload)
         uses: aquasecurity/trivy-action@0.28.0 # dependabot-managed
         with:
@@ -70,6 +80,7 @@ jobs:
           output: trivy-results.sarif
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          trivyignores: .trivyignore
 
       - name: Upload Trivy SARIF report to GitHub Security
         if: always()
@@ -85,6 +96,7 @@ jobs:
           exit-code: "1"
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          trivyignores: .trivyignore
 
   # ---------------------------------------------------------------------------
   # Stage 2: Publish verified immutable tags to GHCR & sign with Cosign

@@ -144,7 +144,8 @@ export default function Dashboard() {
     queryFn: async () => {
       try {
         const res = await apiRequest(`/api/document-templates?framework=${encodeURIComponent(previewFramework)}`, "GET");
-        return unwrapArrayData<PreviewTemplate>(res);
+        const templates = res?.data?.templates ?? res?.templates;
+        return Array.isArray(templates) ? templates : unwrapArrayData<PreviewTemplate>(res);
       } catch {
         return [];
       }

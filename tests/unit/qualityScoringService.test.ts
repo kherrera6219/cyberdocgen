@@ -5,6 +5,7 @@ import { qualityScoringService } from '../../server/services/qualityScoring.ts';
 const mockAnthropicCreate = vi.fn().mockImplementation(async (params) => {
   return {
     content: [{ 
+      type: 'text',
       text: JSON.stringify({
         overallScore: 85,
         grade: 'B',
@@ -97,7 +98,7 @@ describe('QualityScoringService', () => {
 
       // Override mock behavior
       mockAnthropicCreate.mockResolvedValueOnce({
-        content: [{ text: JSON.stringify(mockAlignResponse) }]
+        content: [{ type: 'text', text: JSON.stringify(mockAlignResponse) }]
       });
 
       const result = await qualityScoringService.checkFrameworkAlignment('content', 'ISO 27001', 'Policy');

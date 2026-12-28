@@ -58,10 +58,11 @@ export function DocumentAnalyzer({ className }: AnalyzerProps) {
       filename: string;
       framework?: string;
     }): Promise<DocumentAnalysisResult> => {
-      return apiRequest(`/api/ai/analyze-document`, {
+      const response = await apiRequest(`/api/ai/analyze-document`, {
         method: "POST",
         body: data,
       });
+      return (response?.data ?? response) as DocumentAnalysisResult;
     },
     onSuccess: () => {
       toast({
@@ -81,10 +82,11 @@ export function DocumentAnalyzer({ className }: AnalyzerProps) {
   // Company profile extraction mutation
   const extractProfileMutation = useMutation({
     mutationFn: async (content: string): Promise<any> => {
-      return apiRequest(`/api/ai/extract-profile`, {
+      const response = await apiRequest(`/api/ai/extract-profile`, {
         method: "POST",
         body: { content },
       });
+      return response?.data ?? response;
     },
     onSuccess: (data) => {
       toast({

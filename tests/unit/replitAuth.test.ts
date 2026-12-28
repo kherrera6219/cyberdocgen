@@ -194,7 +194,7 @@ describe("replitAuth", () => {
         secret: "prod-secret",
         cookie: expect.objectContaining({
           secure: true,
-          sameSite: "strict",
+          sameSite: "lax",
         }),
       })
     );

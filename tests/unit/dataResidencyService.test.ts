@@ -32,6 +32,7 @@ vi.mock('../../server/db', () => ({
 vi.mock('../../server/utils/logger', () => ({
   logger: {
     info: vi.fn(),
+    warn: vi.fn(),
     error: vi.fn(),
   },
 }));

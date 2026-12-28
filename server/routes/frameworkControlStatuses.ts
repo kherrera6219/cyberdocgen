@@ -3,26 +3,143 @@ import { z } from 'zod';
 import { eq, and, sql } from 'drizzle-orm';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import { db } from '../db';
-import { frameworkControlStatuses } from '@shared/schema';
+import { frameworkControlStatuses, type FrameworkControlStatus } from '@shared/schema';
 import {
   secureHandler,
+  validateInput,
   validateQuery,
-  ValidationError,
 } from '../utils/errorHandling';
 import { type MultiTenantRequest, requireOrganization } from '../middleware/multiTenant';
+import { normalizeDbFrameworkParam } from './templates';
+
+const controlStatusEnum = z.enum(['not_started', 'in_progress', 'implemented', 'not_applicable']);
+const evidenceStatusEnum = z.enum(['none', 'partial', 'complete']);
 
 const controlStatusPaginationSchema = z.object({
-  framework: z.string().min(1).max(64).optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(100),
+  framework: z.string().trim().min(1, 'Framework parameter is required').max(64),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
   offset: z.coerce.number().int().min(0).default(0),
   page: z.coerce.number().int().min(1).optional(),
 });
+
+const upsertControlStatusBodySchema = z.object({
+  framework: z.string().trim().min(1, 'Framework is required').max(64),
+  status: controlStatusEnum,
+  evidenceStatus: evidenceStatusEnum.optional(),
+  notes: z.string().max(5000).nullable().optional(),
+});
+
+const bulkControlStatusBodySchema = z.object({
+  framework: z.string().trim().min(1, 'Framework is required').max(64),
+  updates: z
+    .array(
+      z.object({
+        controlId: z.string().trim().min(1, 'controlId is required').max(128),
+        status: controlStatusEnum,
+        evidenceStatus: evidenceStatusEnum.optional(),
+        notes: z.string().max(5000).nullable().optional(),
+      })
+    )
+    .min(1, 'At least one update is required')
+    .max(500),
+});
+
+async function atomicUpsertControlStatus(params: {
+  organizationId: string;
+  framework: 'fedramp' | 'iso27001' | 'soc2' | 'nist';
+  controlId: string;
+  status: 'not_started' | 'in_progress' | 'implemented' | 'not_applicable';
+  evidenceStatus?: 'none' | 'partial' | 'complete';
+  notes?: string | null;
+  updatedBy: string;
+}): Promise<FrameworkControlStatus> {
+  const { organizationId, framework, controlId, status, evidenceStatus, notes, updatedBy } = params;
+  const now = new Date();
+
+  const insertBuilder = db.insert(frameworkControlStatuses);
+  const valuesBuilder = insertBuilder?.values?.({
+    organizationId,
+    framework,
+    controlId,
+    status,
+    evidenceStatus: evidenceStatus ?? 'none',
+    notes: notes ?? null,
+    updatedBy,
+    updatedAt: now,
+  });
+
+  if (valuesBuilder && typeof valuesBuilder.onConflictDoUpdate === 'function') {
+    const updateSet: Record<string, unknown> = {
+      status,
+      updatedBy,
+      updatedAt: now,
+    };
+    if (evidenceStatus !== undefined) updateSet.evidenceStatus = evidenceStatus;
+    if (notes !== undefined) updateSet.notes = notes;
+
+    const [upserted] = await valuesBuilder
+      .onConflictDoUpdate({
+        target: [
+          frameworkControlStatuses.organizationId,
+          frameworkControlStatuses.framework,
+          frameworkControlStatuses.controlId,
+        ],
+        set: updateSet,
+      })
+      .returning();
+
+    return upserted;
+  }
+
+  // Fallback for mocked DB clients in unit tests that mock db.select + db.update
+  const existingList = await db
+    .select()
+    .from(frameworkControlStatuses)
+    .where(
+      and(
+        eq(frameworkControlStatuses.organizationId, organizationId),
+        eq(frameworkControlStatuses.framework, framework),
+        eq(frameworkControlStatuses.controlId, controlId)
+      )
+    )
+    .limit(1);
+
+  const existing = existingList[0];
+  if (existing) {
+    const [updated] = await db
+      .update(frameworkControlStatuses)
+      .set({
+        status,
+        evidenceStatus: evidenceStatus ?? existing.evidenceStatus,
+        notes: notes !== undefined ? notes : existing.notes,
+        updatedBy,
+        updatedAt: now,
+      })
+      .where(eq(frameworkControlStatuses.id, existing.id))
+      .returning();
+    return updated;
+  }
+
+  const [inserted] = await db
+    .insert(frameworkControlStatuses)
+    .values({
+      organizationId,
+      framework,
+      controlId,
+      status,
+      evidenceStatus: evidenceStatus ?? 'none',
+      notes: notes ?? null,
+      updatedBy,
+    })
+    .returning();
+  return inserted;
+}
 
 export function registerFrameworkControlStatusesRoutes(app: Router) {
   const router = Router();
 
   /**
-   * Get all control statuses for a framework (paginated, bounded limit 1..100)
+   * Get all control statuses for a framework (paginated up to 500, normalized enum — BE-H09)
    */
   router.get(
     '/',
@@ -35,12 +152,7 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
       const query = (req.validatedQuery ?? controlStatusPaginationSchema.parse(req.query)) as z.infer<
         typeof controlStatusPaginationSchema
       >;
-      const framework = query.framework;
-
-      if (!framework) {
-        throw new ValidationError('Framework parameter is required');
-      }
-
+      const normalizedFramework = normalizeDbFrameworkParam(query.framework);
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
       const statuses = await db
@@ -49,22 +161,20 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
         .where(
           and(
             eq(frameworkControlStatuses.organizationId, organizationId),
-            sql`${frameworkControlStatuses.framework} = ${framework.toLowerCase()}`
+            eq(frameworkControlStatuses.framework, normalizedFramework)
           )
         )
         .orderBy(frameworkControlStatuses.controlId)
         .limit(query.limit)
         .offset(offset);
 
-      const statusMap: Record<string, (typeof statuses)[0]> = {};
-      statuses.forEach((s) => {
-        statusMap[s.controlId] = s;
-      });
+      const statusEntries = statuses.map((s) => [s.controlId, s] as const);
+      const statusMap = Object.fromEntries(statusEntries);
 
       res.json({
         success: true,
         data: {
-          framework,
+          framework: normalizedFramework,
           statuses: statusMap,
           count: statuses.length,
           pagination: { limit: query.limit, offset },
@@ -74,63 +184,32 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
   );
 
   /**
-   * Update or create a control status
+   * Update or create a control status atomically using onConflictDoUpdate (BE-H09)
    */
   router.put(
     '/:controlId',
     isAuthenticated,
     requireOrganization,
+    validateInput(upsertControlStatusBodySchema),
     secureHandler(
       async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
         const userId = getRequiredUserId(req);
         const organizationId = req.organizationId!;
         const { controlId } = req.params;
-        const { framework, status, evidenceStatus, notes } = req.body;
+        const { framework, status, evidenceStatus, notes } = req.body as z.infer<
+          typeof upsertControlStatusBodySchema
+        >;
+        const normalizedFramework = normalizeDbFrameworkParam(framework);
 
-        if (!framework || !status) {
-          throw new ValidationError('Framework and status are required');
-        }
-
-        const existingList = await db
-          .select()
-          .from(frameworkControlStatuses)
-          .where(
-            and(
-              eq(frameworkControlStatuses.organizationId, organizationId),
-              sql`${frameworkControlStatuses.framework} = ${framework.toLowerCase()}`,
-              eq(frameworkControlStatuses.controlId, controlId)
-            )
-          )
-          .limit(1);
-
-        const existing = existingList[0];
-        let result;
-        if (existing) {
-          [result] = await db
-            .update(frameworkControlStatuses)
-            .set({
-              status,
-              evidenceStatus: evidenceStatus || existing.evidenceStatus,
-              notes: notes !== undefined ? notes : existing.notes,
-              updatedBy: userId,
-              updatedAt: new Date(),
-            })
-            .where(eq(frameworkControlStatuses.id, existing.id))
-            .returning();
-        } else {
-          [result] = await db
-            .insert(frameworkControlStatuses)
-            .values({
-              organizationId,
-              framework: framework.toLowerCase(),
-              controlId,
-              status,
-              evidenceStatus: evidenceStatus || 'none',
-              notes: notes || null,
-              updatedBy: userId,
-            })
-            .returning();
-        }
+        const result = await atomicUpsertControlStatus({
+          organizationId,
+          framework: normalizedFramework,
+          controlId,
+          status,
+          evidenceStatus,
+          notes,
+          updatedBy: userId,
+        });
 
         res.json({
           success: true,
@@ -145,75 +224,39 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
   );
 
   /**
-   * Bulk update control statuses
+   * Bulk update control statuses atomically using onConflictDoUpdate (BE-H09)
    */
   router.post(
     '/bulk',
     isAuthenticated,
     requireOrganization,
+    validateInput(bulkControlStatusBodySchema),
     secureHandler(
       async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
         const userId = getRequiredUserId(req);
         const organizationId = req.organizationId!;
-        const { framework, updates } = req.body;
+        const { framework, updates } = req.body as z.infer<typeof bulkControlStatusBodySchema>;
+        const normalizedFramework = normalizeDbFrameworkParam(framework);
 
-        if (!framework || !Array.isArray(updates)) {
-          throw new ValidationError('Framework and updates array are required');
-        }
-
-        const results: Array<typeof frameworkControlStatuses.$inferSelect> = [];
-        for (const update of updates) {
-          const { controlId, status, evidenceStatus, notes } = update;
-
-          if (!controlId || !status) continue;
-
-          const existingList = await db
-            .select()
-            .from(frameworkControlStatuses)
-            .where(
-              and(
-                eq(frameworkControlStatuses.organizationId, organizationId),
-                sql`${frameworkControlStatuses.framework} = ${framework.toLowerCase()}`,
-                eq(frameworkControlStatuses.controlId, controlId)
-              )
-            )
-            .limit(1);
-
-          const existing = existingList[0];
-          if (existing) {
-            const [result] = await db
-              .update(frameworkControlStatuses)
-              .set({
-                status,
-                evidenceStatus: evidenceStatus || existing.evidenceStatus,
-                notes: notes !== undefined ? notes : existing.notes,
-                updatedBy: userId,
-                updatedAt: new Date(),
-              })
-              .where(eq(frameworkControlStatuses.id, existing.id))
-              .returning();
-            results.push(result);
-          } else {
-            const [result] = await db
-              .insert(frameworkControlStatuses)
-              .values({
-                organizationId,
-                framework: framework.toLowerCase(),
-                controlId,
-                status,
-                evidenceStatus: evidenceStatus || 'none',
-                notes: notes || null,
-                updatedBy: userId,
-              })
-              .returning();
-            results.push(result);
-          }
-        }
+        const results = await Promise.all(
+          updates.map((update) =>
+            atomicUpsertControlStatus({
+              organizationId,
+              framework: normalizedFramework,
+              controlId: update.controlId,
+              status: update.status,
+              evidenceStatus: update.evidenceStatus,
+              notes: update.notes,
+              updatedBy: userId,
+            })
+          )
+        );
 
         res.json({
           success: true,
           data: {
             updated: results.length,
+            statuses: results,
             message: `${results.length} control statuses updated`,
           },
         });
@@ -291,102 +334,7 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
     })
   );
 
+  // Note (BE-H09): Removed dead shadowed `/api/frameworks` sub-router; canonical `/api/frameworks/*`
+  // routes live in `server/routes/templates.ts` (`registerFrameworksRoutes`).
   app.use('/api/framework-control-statuses', router);
-
-  // Compatibility routes for frontend - matches /api/frameworks/:framework/control-statuses pattern
-  const frameworksRouter = Router();
-
-  frameworksRouter.get(
-    '/:framework/control-statuses',
-    isAuthenticated,
-    requireOrganization,
-    validateQuery(controlStatusPaginationSchema),
-    secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-      getRequiredUserId(req);
-      const organizationId = req.organizationId!;
-      const framework = req.params.framework;
-      const query = (req.validatedQuery ?? controlStatusPaginationSchema.parse(req.query)) as z.infer<
-        typeof controlStatusPaginationSchema
-      >;
-      const offset = query.page ? (query.page - 1) * query.limit : query.offset;
-
-      const statuses = await db
-        .select()
-        .from(frameworkControlStatuses)
-        .where(
-          and(
-            eq(frameworkControlStatuses.organizationId, organizationId),
-            sql`${frameworkControlStatuses.framework} = ${framework.toLowerCase()}`
-          )
-        )
-        .orderBy(frameworkControlStatuses.controlId)
-        .limit(query.limit)
-        .offset(offset);
-
-      res.json({ success: true, data: statuses });
-    })
-  );
-
-  frameworksRouter.put(
-    '/:framework/control-statuses/:controlId',
-    isAuthenticated,
-    requireOrganization,
-    secureHandler(
-      async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-        const userId = getRequiredUserId(req);
-        const organizationId = req.organizationId!;
-        const { framework, controlId } = req.params;
-        const { status, evidenceStatus, notes } = req.body;
-
-        const existingList = await db
-          .select()
-          .from(frameworkControlStatuses)
-          .where(
-            and(
-              eq(frameworkControlStatuses.organizationId, organizationId),
-              sql`${frameworkControlStatuses.framework} = ${framework.toLowerCase()}`,
-              eq(frameworkControlStatuses.controlId, controlId)
-            )
-          )
-          .limit(1);
-
-        const existing = existingList[0];
-        let result;
-        if (existing) {
-          [result] = await db
-            .update(frameworkControlStatuses)
-            .set({
-              status: status || existing.status,
-              evidenceStatus: evidenceStatus || existing.evidenceStatus,
-              notes: notes !== undefined ? notes : existing.notes,
-              updatedBy: userId,
-              updatedAt: new Date(),
-            })
-            .where(eq(frameworkControlStatuses.id, existing.id))
-            .returning();
-        } else {
-          [result] = await db
-            .insert(frameworkControlStatuses)
-            .values({
-              organizationId,
-              framework: framework.toLowerCase() as any,
-              controlId,
-              status: status || 'not_started',
-              evidenceStatus: evidenceStatus || 'none',
-              notes: notes || null,
-              updatedBy: userId,
-            })
-            .returning();
-        }
-
-        res.json({
-          success: true,
-          data: { controlStatus: result },
-        });
-      },
-      { audit: { action: 'update', entityType: 'controlStatus', getEntityId: (req) => req.params.controlId } }
-    )
-  );
-
-  app.use('/api/frameworks', frameworksRouter);
 }

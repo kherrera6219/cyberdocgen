@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { enterpriseAuthService } from '../services/enterpriseAuthService';
 import { mfaService } from '../services/mfaService';
+import { storage } from '../storage';
 import { logger } from '../utils/logger';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
 import { authStrictLimiter, authLimiter } from '../middleware/rateLimiter';
@@ -108,6 +110,61 @@ function getTrustedBaseUrl(req: Request): string {
   return fallbackBaseUrl.replace(/\/+$/, '');
 }
 
+interface EnterpriseMfaSessionExtension {
+  pendingMfaUserId?: string;
+  pendingMfaEmail?: string;
+  pendingMfaOrganizationId?: string;
+  pendingMfaExpiresAt?: number;
+}
+
+const MFA_LOGIN_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+
+function getMfaSession(req: Request): (NonNullable<Request['session']> & EnterpriseMfaSessionExtension) | undefined {
+  return req.session as (NonNullable<Request['session']> & EnterpriseMfaSessionExtension) | undefined;
+}
+
+async function resolveDefaultOrganizationId(userId: string): Promise<string | undefined> {
+  try {
+    if (typeof storage.getUserOrganizations !== 'function') {
+      return undefined;
+    }
+    const memberships = await storage.getUserOrganizations(userId);
+    return memberships?.[0]?.organizationId;
+  } catch (error) {
+    logger.warn('Failed to resolve default organization during enterprise auth', {
+      userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+}
+
+function issueSessionCsrfToken(req: Request, res: Response, userKey: string): string {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  const tokenData = `${userKey}:${Date.now()}:${crypto.randomBytes(16).toString('hex')}`;
+  const csrfToken = crypto
+    .createHmac('sha256', sessionSecret)
+    .update(tokenData)
+    .digest('hex');
+
+  if (req.session) {
+    req.session.csrfToken = csrfToken;
+    req.session.csrfUserId = userKey;
+    req.session.csrfCreatedAt = Date.now();
+  }
+
+  res.cookie('csrf-token', csrfToken, {
+    httpOnly: false,
+    sameSite: 'strict',
+    secure: isProduction && !isLocalMode(),
+    path: '/',
+    maxAge: 24 * 60 * 60 * 1000,
+  });
+
+  return csrfToken;
+}
+
 function resolveAuthenticatedOrTestUserId(req: Request, fallbackUserId?: string): string {
   const authenticatedUserId = getUserId(req);
   if (authenticatedUserId) {
@@ -140,8 +197,15 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
   }
 
   const requiresMFA = Boolean(result.user?.twoFactorEnabled);
+  const authenticatedUserId = result.user?.id;
+  const defaultOrganizationId = authenticatedUserId
+    ? await resolveDefaultOrganizationId(authenticatedUserId)
+    : undefined;
+  let csrfToken: string | undefined;
 
-  // Regenerate session to prevent session fixation attacks.
+  // Regenerate session to prevent session fixation attacks (BE-C03, FE-C04).
+  // When requiresMFA is true, NEVER bind req.session.userId before MFA verification completes;
+  // instead store pendingMfaUserId and issue a fresh session-bound CSRF token for /verify-mfa-login.
   const regenerateSession = (): Promise<void> => {
     return new Promise((resolve, reject) => {
       if (!req.session) {
@@ -158,20 +222,35 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
         if (err) reject(err); else resolve();
       };
 
-      req.session.regenerate((err) => {
-        if (err) {
-          logger.error('Session regeneration failed', { error: err.message });
-          done(err);
-          return;
+      const bindAndSave = () => {
+        const mfaSession = getMfaSession(req)!;
+        if (requiresMFA) {
+          delete mfaSession.userId;
+          delete mfaSession.organizationId;
+          delete mfaSession.mfaVerifiedAt;
+          mfaSession.pendingMfaUserId = authenticatedUserId;
+          mfaSession.pendingMfaEmail = result.user?.email;
+          mfaSession.pendingMfaOrganizationId = defaultOrganizationId;
+          mfaSession.pendingMfaExpiresAt = Date.now() + MFA_LOGIN_CHALLENGE_TTL_MS;
+          mfaSession.mfaEnabled = true;
+          mfaSession.mfaVerified = false;
+        } else {
+          delete mfaSession.pendingMfaUserId;
+          delete mfaSession.pendingMfaEmail;
+          delete mfaSession.pendingMfaOrganizationId;
+          delete mfaSession.pendingMfaExpiresAt;
+          mfaSession.userId = authenticatedUserId;
+          mfaSession.email = result.user?.email;
+          if (defaultOrganizationId) {
+            mfaSession.organizationId = defaultOrganizationId;
+          }
+          mfaSession.mfaEnabled = false;
+          mfaSession.mfaVerified = false;
+          delete mfaSession.mfaVerifiedAt;
+          mfaSession.loginTime = new Date().toISOString();
         }
 
-        // Set user data on the new session; never pre-approve MFA on password login
-        req.session.userId = result.user?.id;
-        req.session.email = result.user?.email;
-        req.session.mfaEnabled = requiresMFA;
-        req.session.mfaVerified = false;
-        delete req.session.mfaVerifiedAt;
-        req.session.loginTime = new Date().toISOString();
+        csrfToken = issueSessionCsrfToken(req, res, authenticatedUserId || 'anonymous');
 
         req.session.save((saveErr) => {
           if (saveErr) {
@@ -179,14 +258,27 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
           }
           done(saveErr ?? null);
         });
-      });
+      };
+
+      if (typeof req.session.regenerate === 'function') {
+        req.session.regenerate((err) => {
+          if (err) {
+            logger.error('Session regeneration failed', { error: err.message });
+            done(err);
+            return;
+          }
+          bindAndSave();
+        });
+      } else {
+        bindAndSave();
+      }
     });
   };
 
   await regenerateSession();
 
   logger.info('User logged in successfully with session regeneration', {
-    userId: result.user?.id,
+    userId: authenticatedUserId,
     email: result.user?.email,
     mfaEnabled: requiresMFA,
   });
@@ -197,20 +289,38 @@ router.post('/login', authStrictLimiter, validateInput(loginSchema), secureHandl
       message: requiresMFA ? 'MFA verification required' : 'Login successful',
       user: result.user,
       requiresMFA,
+      ...(csrfToken ? { csrfToken } : {}),
     },
   });
 }));
 
 /**
- * Complete MFA login challenge (UX-C1)
- * Verifies a 6-digit TOTP code or backup code for a session awaiting MFA completion.
+ * Complete MFA login challenge (UX-C1, BE-C03, FE-C04)
+ * Verifies a 6-digit TOTP code or backup code for a session awaiting MFA completion,
+ * then promotes pendingMfaUserId -> req.session.userId with session regeneration.
  */
 router.post(
   '/verify-mfa-login',
   authLimiter,
   validateInput(verifyMfaLoginSchema),
   secureHandler(async (req: Request, res: Response, _next: NextFunction) => {
-    const userId = getUserId(req);
+    const initialMfaSession = getMfaSession(req);
+    const pendingUserId = initialMfaSession?.pendingMfaUserId;
+    const pendingEmail = initialMfaSession?.pendingMfaEmail ?? req.session?.email;
+    const pendingOrgId = initialMfaSession?.pendingMfaOrganizationId ?? req.session?.organizationId;
+    const pendingExpiresAt = initialMfaSession?.pendingMfaExpiresAt;
+
+    if (pendingUserId && typeof pendingExpiresAt === 'number' && Date.now() > pendingExpiresAt) {
+      if (initialMfaSession) {
+        delete initialMfaSession.pendingMfaUserId;
+        delete initialMfaSession.pendingMfaEmail;
+        delete initialMfaSession.pendingMfaOrganizationId;
+        delete initialMfaSession.pendingMfaExpiresAt;
+      }
+      throw new UnauthorizedError('MFA verification challenge has expired. Please sign in again.');
+    }
+
+    const userId = pendingUserId || getUserId(req);
     if (!userId) {
       throw new UnauthorizedError('Authentication session required before completing MFA');
     }
@@ -243,21 +353,54 @@ router.post(
       );
     }
 
-    if (req.session) {
-      req.session.mfaVerified = true;
-      req.session.mfaVerifiedAt = new Date();
-      req.session.mfaEnabled = true;
+    const resolvedOrganizationId = pendingOrgId || (await resolveDefaultOrganizationId(userId));
+    let csrfToken: string | undefined;
 
+    if (req.session) {
       await new Promise<void>((resolve, reject) => {
-        req.session.save((err) => {
-          if (err) reject(err);
-          else resolve();
-        });
+        const promoteAndSave = () => {
+          const promotedSession = getMfaSession(req)!;
+          delete promotedSession.pendingMfaUserId;
+          delete promotedSession.pendingMfaEmail;
+          delete promotedSession.pendingMfaOrganizationId;
+          delete promotedSession.pendingMfaExpiresAt;
+          promotedSession.userId = userId;
+          if (pendingEmail) {
+            promotedSession.email = pendingEmail;
+          }
+          if (resolvedOrganizationId) {
+            promotedSession.organizationId = resolvedOrganizationId;
+          }
+          promotedSession.mfaVerified = true;
+          promotedSession.mfaVerifiedAt = new Date();
+          promotedSession.mfaEnabled = true;
+          promotedSession.loginTime = new Date().toISOString();
+
+          csrfToken = issueSessionCsrfToken(req, res, userId);
+
+          req.session.save((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        };
+
+        if (pendingUserId && typeof req.session.regenerate === 'function') {
+          req.session.regenerate((regenErr) => {
+            if (regenErr) {
+              reject(regenErr);
+              return;
+            }
+            promoteAndSave();
+          });
+        } else {
+          promoteAndSave();
+        }
       });
     }
 
     await auditService.logAuditEvent({
       userId,
+      organizationId: resolvedOrganizationId,
       action: AuditAction.UPDATE,
       resourceType: 'mfa_login_verification',
       resourceId: userId,
@@ -271,6 +414,7 @@ router.post(
       data: {
         verified: true,
         method,
+        ...(csrfToken ? { csrfToken } : {}),
         message: 'MFA verification completed successfully',
       },
     });
@@ -476,6 +620,14 @@ router.post('/verify-google-authenticator', authLimiter, validateInput(googleAut
     req.session.mfaVerified = true;
     req.session.mfaVerifiedAt = new Date();
     req.session.mfaEnabled = true;
+    if (typeof req.session.save === 'function') {
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
   }
 
   await auditService.logAuditEvent({
@@ -570,8 +722,8 @@ router.post('/logout', secureHandler(async (req: Request, res: Response, _next: 
   res.clearCookie('connect.sid', {
     path: '/',
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: process.env.NODE_ENV === 'production' ? 'strict' : 'lax',
+    secure: process.env.NODE_ENV === 'production' && !isLocalMode(),
+    sameSite: 'lax',
   });
 
   logger.info('User logged out with session destroyed', { userId, email });

@@ -94,6 +94,9 @@ async function checkServerBuild(): Promise<BuildCheck> {
 
     const requiredOutputs = [
       'dist/index.cjs',
+      'dist/electron/main.js',
+      'dist/electron/preload.js',
+      'dist/electron/package.json',
       'dist/migrations/postgres',
       'dist/migrations/pglite',
     ];
@@ -150,7 +153,7 @@ async function checkLinting(): Promise<BuildCheck> {
 
 async function checkTypeScript(): Promise<BuildCheck> {
   try {
-    const result = await runCommand('npx', ['tsc', '--noEmit']);
+    const result = await runCommand('npm', ['run', 'check']);
 
     if (!result.success) {
       return {
@@ -175,16 +178,101 @@ async function checkTypeScript(): Promise<BuildCheck> {
   }
 }
 
+interface AuditViaEntry {
+  url?: string;
+}
+
+interface AuditVulnerability {
+  severity?: string;
+  via?: Array<string | AuditViaEntry>;
+}
+
+interface AuditJsonReport {
+  vulnerabilities?: Record<string, AuditVulnerability>;
+}
+
+// Time-boxed upstream-blocked waiver (review by 2027-06-30):
+// GHSA-mrhx-c7xc-m3w5 affects zod <4.6.6 (and transitive openai peer);
+// upgrading zod v3 -> v4 is blocked pending drizzle-zod v4 compatibility.
+const WAIVED_ZOD_ADVISORY_URL = 'https://github.com/advisories/GHSA-mrhx-c7xc-m3w5';
+
+function isWaivedZodAdvisory(name: string, vuln: AuditVulnerability): boolean {
+  if (vuln.severity !== 'high' || !Array.isArray(vuln.via) || vuln.via.length === 0) {
+    return false;
+  }
+
+  if (name === 'zod') {
+    return vuln.via.every(
+      (entry) => typeof entry === 'object' && entry !== null && entry.url === WAIVED_ZOD_ADVISORY_URL,
+    );
+  }
+
+  if (name === 'openai') {
+    return vuln.via.every((entry) => entry === 'zod');
+  }
+
+  return false;
+}
+
 async function checkDependencies(): Promise<BuildCheck> {
   try {
-    const result = await runCommand('npm', ['audit', '--omit=dev', '--audit-level=high']);
+    const criticalResult = await runCommand('npm', [
+      'audit',
+      '--omit=dev',
+      '--audit-level=critical',
+    ]);
 
-    if (!result.success) {
+    if (!criticalResult.success) {
       return {
         name: 'Dependency Security',
         status: 'fail',
-        message: 'High or critical production vulnerabilities found',
-        details: result.output,
+        message: 'Critical production vulnerabilities found',
+        details: criticalResult.output,
+      };
+    }
+
+    const jsonResult = await runCommand('npm', ['audit', '--omit=dev', '--json']);
+    let parsed: AuditJsonReport;
+    try {
+      parsed = JSON.parse(jsonResult.output) as AuditJsonReport;
+    } catch {
+      return {
+        name: 'Dependency Security',
+        status: 'fail',
+        message: 'Failed to parse npm audit JSON output',
+        details: jsonResult.output,
+      };
+    }
+
+    const vulns = parsed.vulnerabilities ?? {};
+    const blocking: string[] = [];
+    const waived: string[] = [];
+
+    for (const [name, vuln] of Object.entries(vulns)) {
+      if (!vuln || (vuln.severity !== 'critical' && vuln.severity !== 'high')) {
+        continue;
+      }
+      if (isWaivedZodAdvisory(name, vuln)) {
+        waived.push(`${name} (${vuln.severity}, GHSA-mrhx-c7xc-m3w5)`);
+      } else {
+        blocking.push(`${name} (${vuln.severity})`);
+      }
+    }
+
+    if (blocking.length > 0) {
+      return {
+        name: 'Dependency Security',
+        status: 'fail',
+        message: 'Unwaived high or critical production vulnerabilities found',
+        details: blocking.join(', '),
+      };
+    }
+
+    if (waived.length > 0) {
+      return {
+        name: 'Dependency Security',
+        status: 'pass',
+        message: `No unwaived high/critical production vulnerabilities (waived upstream-blocked: ${waived.join(', ')})`,
       };
     }
 

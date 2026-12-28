@@ -24,6 +24,17 @@ vi.mock("@/hooks/use-toast", () => ({
   }),
 }));
 
+vi.mock("@/contexts/ThemeContext", () => ({
+  useTheme: () => ({
+    theme: "dark",
+    resolvedTheme: "dark",
+    setTheme: vi.fn(),
+    enterpriseOverride: null,
+    setEnterpriseOverride: vi.fn(),
+    clearEnterpriseOverride: vi.fn(),
+  }),
+}));
+
 vi.mock("@/lib/queryClient", async () => {
   const actual = await vi.importActual<typeof import("@/lib/queryClient")>("@/lib/queryClient");
   return {
@@ -48,9 +59,7 @@ describe("Account and auth page coverage", () => {
   });
 
   it("renders and updates user profile", async () => {
-    apiRequestMock.mockResolvedValue({
-      json: async () => ({ success: true }),
-    });
+    apiRequestMock.mockResolvedValue({ success: true });
 
     const user = userEvent.setup();
     renderWithProviders(<UserProfile />);
@@ -65,7 +74,7 @@ describe("Account and auth page coverage", () => {
     await user.type(screen.getByLabelText(/last name/i), "Herrera Updated");
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
-    expect(apiRequestMock).toHaveBeenCalledWith("PATCH", "/api/user", {
+    expect(apiRequestMock).toHaveBeenCalledWith("PATCH", "/api/profile/me", {
       firstName: "Kevin Updated",
       lastName: "Herrera Updated",
     });

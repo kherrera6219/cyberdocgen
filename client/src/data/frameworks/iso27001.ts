@@ -1,12 +1,4 @@
-import { 
-  Shield, AlertCircle, Users, Lock, Server, Eye, Key, AlertTriangle, 
-  Wrench, ClipboardList, Target, ShieldCheck, Zap, RotateCcw,
-  Activity, Briefcase, FileCheck, CheckSquare, Search, FileText,
-  HardDrive, MapPin, UserCheck, ShoppingCart, Wifi, Bug, Link,
-  Building, Cpu, CheckCircle, Clock, XCircle, Download, ChevronRight,
-  Filter, Calendar, Link as LinkIcon, Unlink, Paperclip, Plus,
-  Table as TableIcon, Trash2, ExternalLink
-} from "lucide-react";
+import { Shield, Users, Lock, Building, Cpu } from "lucide-react";
 
 // Evidence file type from API response
 export interface EvidenceFile {

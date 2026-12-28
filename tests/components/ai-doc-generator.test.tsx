@@ -518,7 +518,8 @@ describe('AI Document Generator Page', () => {
 
   describe('Step 5: Generation Results', () => {
     it('should show loading state during generation', async () => {
-      mockApiRequest.mockImplementation((url, method) => {
+      mockApiRequest.mockImplementation((url, methodOrOpts) => {
+        const method = typeof methodOrOpts === 'string' ? methodOrOpts : (methodOrOpts as { method?: string } | undefined)?.method;
         if (url === '/api/ai/generate-compliance-docs' && method === 'POST') {
           return Promise.resolve({ jobId: 'job-123' });
         }
@@ -581,7 +582,8 @@ describe('AI Document Generator Page', () => {
     });
 
     it('should show error state on generation failure', async () => {
-      mockApiRequest.mockImplementation((url, method) => {
+      mockApiRequest.mockImplementation((url, methodOrOpts) => {
+        const method = typeof methodOrOpts === 'string' ? methodOrOpts : (methodOrOpts as { method?: string } | undefined)?.method;
         if (url === '/api/ai/generate-compliance-docs' && method === 'POST') {
           return Promise.resolve({ jobId: 'job-123' });
         }
@@ -653,7 +655,8 @@ describe('AI Document Generator Page', () => {
         },
       ];
 
-      mockApiRequest.mockImplementation((url, method) => {
+      mockApiRequest.mockImplementation((url, methodOrOpts) => {
+        const method = typeof methodOrOpts === 'string' ? methodOrOpts : (methodOrOpts as { method?: string } | undefined)?.method;
         if (url === '/api/ai/generate-compliance-docs' && method === 'POST') {
           return Promise.resolve({ jobId: 'job-123' });
         }

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { isAuthenticated } from '../replitAuth';
 import { db } from '../db';
 import { documents, documentApprovals, gapAnalysisReports, companyProfiles } from '@shared/schema';
-import { eq, desc, count, and } from 'drizzle-orm';
+import { eq, desc, count, and, isNull } from 'drizzle-orm';
 import { secureHandler, validateInput, ValidationError } from '../utils/errorHandling';
 import { type MultiTenantRequest, requireOrganization } from '../middleware/multiTenant';
 
@@ -85,7 +85,10 @@ export function registerAuditorRoutes(app: Router) {
       const { status, framework } = validated;
       const organizationId = req.organizationId!;
 
-      const conditions = [eq(companyProfiles.organizationId, organizationId)];
+      const conditions = [
+        eq(companyProfiles.organizationId, organizationId),
+        isNull(documents.deletedAt),
+      ];
       if (status) {
         conditions.push(eq(documents.status, status));
       }
@@ -103,11 +106,12 @@ export function registerAuditorRoutes(app: Router) {
         .offset(offset)
         .then((results) => results.map((r) => r.documents));
 
-      const [{ total }] = await db
+      const totalRows = await db
         .select({ total: count() })
         .from(documents)
         .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
         .where(and(...conditions));
+      const total = Number(totalRows[0]?.total ?? 0);
 
       res.json({
         success: true,
@@ -148,7 +152,7 @@ export function registerAuditorRoutes(app: Router) {
       })
       .from(documents)
       .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(eq(companyProfiles.organizationId, organizationId))
+      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
       .groupBy(documents.status);
 
     const approvalStats = await db
@@ -159,13 +163,14 @@ export function registerAuditorRoutes(app: Router) {
       .from(documentApprovals)
       .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
       .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(eq(companyProfiles.organizationId, organizationId))
+      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
       .groupBy(documentApprovals.status);
 
-    const [{ gapReportsCount }] = await db
+    const gapReportRows = await db
       .select({ gapReportsCount: count() })
       .from(gapAnalysisReports)
       .where(eq(gapAnalysisReports.organizationId, organizationId));
+    const gapReportsCount = Number(gapReportRows[0]?.gapReportsCount ?? 0);
 
     const frameworkStats = await db
       .select({
@@ -174,7 +179,7 @@ export function registerAuditorRoutes(app: Router) {
       })
       .from(documents)
       .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(eq(companyProfiles.organizationId, organizationId))
+      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
       .groupBy(documents.framework);
 
     const totalDocs = documentStats.reduce((sum, stat) => sum + stat.count, 0);
@@ -221,7 +226,10 @@ export function registerAuditorRoutes(app: Router) {
       const framework = validated.framework;
       const organizationId = req.organizationId!;
 
-      const docConditions = [eq(companyProfiles.organizationId, organizationId)];
+      const docConditions = [
+        eq(companyProfiles.organizationId, organizationId),
+        isNull(documents.deletedAt),
+      ];
       if (framework) {
         docConditions.push(eq(documents.framework, framework));
       }
@@ -239,7 +247,7 @@ export function registerAuditorRoutes(app: Router) {
         .from(documentApprovals)
         .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
         .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(eq(companyProfiles.organizationId, organizationId))
+        .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
         .orderBy(desc(documentApprovals.createdAt))
         .then((results) => results.map((r) => r.document_approvals));
 

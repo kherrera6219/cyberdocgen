@@ -11,6 +11,17 @@ import { localEmbeddingsService } from "./localEmbeddingsService";
 import { getAnthropicClient, getOpenAIClient } from "./aiClients";
 import { agentToolLoggerService } from "./agentToolLoggerService";
 
+function extractAnthropicText(
+  content: ReadonlyArray<{ type?: string; text?: string }> | undefined
+): string {
+  if (!Array.isArray(content)) return "";
+  const textBlock = content.find(
+    (block): block is { type: "text"; text: string } =>
+      block?.type === "text" && typeof block.text === "string"
+  );
+  return textBlock?.text ?? "";
+}
+
 const QUESTION_CONCURRENCY = 4;
 const EMBEDDING_PRECOMPUTE_CONCURRENCY = 8;
 const PROGRESS_BATCH_SIZE = 5;
@@ -736,7 +747,10 @@ Format your output strictly as a JSON object:
         messages: [{ role: "user", content: systemPrompt }],
       });
 
-      const text = (message.content[0] as any).text;
+      const text = extractAnthropicText(message.content);
+      if (!text) {
+        throw new Error("Anthropic returned an empty text response");
+      }
       const parsed = JSON.parse(text);
 
       return {
@@ -760,7 +774,7 @@ Format your output strictly as a JSON object:
           max_tokens: 800,
         });
 
-        const parsed = JSON.parse(response.choices[0].message.content || "{}");
+        const parsed = JSON.parse(response.choices?.[0]?.message?.content || "{}");
         return {
           answer:
             parsed.answer ||

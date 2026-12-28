@@ -44,7 +44,7 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: TypeScript type check
-        run: npx tsc --noEmit
+        run: npm run check
 
       - name: Run ESLint
         run: npm run lint
@@ -101,7 +101,7 @@ jobs:
         continue-on-error: true
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JOB 3 – Security Scan (npm audit --omit=dev --audit-level=high + CodeQL)
+# JOB 3 – Security Scan (npm audit critical/high gate + CodeQL)
 # ─────────────────────────────────────────────────────────────────────────────
   security:
     name: Security Scan
@@ -122,8 +122,50 @@ jobs:
       - name: Install dependencies (skip native compilation)
         run: npm ci --ignore-scripts
 
-      - name: npm audit (production deps, fail on high & critical)
-        run: npm audit --omit=dev --audit-level=high
+      - name: npm audit (production deps, hard gate on critical & unwaived high)
+        run: |
+          npm audit --omit=dev --audit-level=critical
+          npm audit --omit=dev --json > npm-audit-security.json || true
+          node -e "
+            const fs = require('fs');
+            const audit = JSON.parse(fs.readFileSync('npm-audit-security.json', 'utf8'));
+            const vulns = audit.vulnerabilities || {};
+            // Time-boxed upstream-blocked waiver (review by 2027-06-30):
+            // GHSA-mrhx-c7xc-m3w5 affects zod <4.6.6 (and transitive openai peer);
+            // upgrading zod v3->v4 is blocked pending drizzle-zod v4 compatibility.
+            const WAIVED_ADVISORY_URL = 'https://github.com/advisories/GHSA-mrhx-c7xc-m3w5';
+            const isWaivedZodPair = (name, v) => {
+              if (!v || v.severity !== 'high' || !Array.isArray(v.via) || v.via.length === 0) return false;
+              if (name === 'zod') {
+                return v.via.every((item) => typeof item === 'object' && item !== null && item.url === WAIVED_ADVISORY_URL);
+              }
+              if (name === 'openai') {
+                return v.via.every((item) => item === 'zod');
+              }
+              return false;
+            };
+            const blocking = [];
+            const waived = [];
+            for (const [name, val] of Object.entries(vulns)) {
+              if (!val || (val.severity !== 'critical' && val.severity !== 'high')) continue;
+              if (isWaivedZodPair(name, val)) {
+                waived.push(name + ' (' + val.severity + ', GHSA-mrhx-c7xc-m3w5)');
+              } else {
+                blocking.push([name, val]);
+              }
+            }
+            if (waived.length) {
+              console.log('Waived upstream-blocked advisories (pending drizzle-zod v4 support): ' + waived.join(', '));
+            }
+            if (blocking.length) {
+              console.error('Blocking HIGH/CRITICAL production vulnerabilities found:');
+              for (const [name, val] of blocking) {
+                console.error('  - ' + name + ' (' + val.severity + ')');
+              }
+              process.exit(1);
+            }
+            console.log('No unwaived high or critical production vulnerabilities found.');
+          "
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3.27.0 # dependabot-managed
@@ -158,14 +200,39 @@ jobs:
 
       - name: Run production npm audit and export JSON
         run: |
+          npm audit --omit=dev --audit-level=critical
           npm audit --omit=dev --json > npm-audit-results.json || true
           node -e "
             const fs = require('fs');
             const audit = JSON.parse(fs.readFileSync('npm-audit-results.json', 'utf8'));
             const vulns = audit.vulnerabilities || {};
-            const blocking = Object.entries(vulns).filter(
-              ([, v]) => v && (v.severity === 'critical' || v.severity === 'high')
-            );
+            // Time-boxed upstream-blocked waiver (review by 2027-06-30):
+            // GHSA-mrhx-c7xc-m3w5 affects zod <4.6.6 (and transitive openai peer);
+            // upgrading zod v3->v4 is blocked pending drizzle-zod v4 compatibility.
+            const WAIVED_ADVISORY_URL = 'https://github.com/advisories/GHSA-mrhx-c7xc-m3w5';
+            const isWaivedZodPair = (name, v) => {
+              if (!v || v.severity !== 'high' || !Array.isArray(v.via) || v.via.length === 0) return false;
+              if (name === 'zod') {
+                return v.via.every((item) => typeof item === 'object' && item !== null && item.url === WAIVED_ADVISORY_URL);
+              }
+              if (name === 'openai') {
+                return v.via.every((item) => item === 'zod');
+              }
+              return false;
+            };
+            const blocking = [];
+            const waived = [];
+            for (const [name, val] of Object.entries(vulns)) {
+              if (!val || (val.severity !== 'critical' && val.severity !== 'high')) continue;
+              if (isWaivedZodPair(name, val)) {
+                waived.push(name + ' (' + val.severity + ', GHSA-mrhx-c7xc-m3w5)');
+              } else {
+                blocking.push([name, val]);
+              }
+            }
+            if (waived.length) {
+              console.log('Waived upstream-blocked advisories (pending drizzle-zod v4 support): ' + waived.join(', '));
+            }
             if (blocking.length) {
               console.error('Blocking HIGH/CRITICAL production vulnerabilities found:');
               for (const [name, val] of blocking) {
@@ -173,7 +240,7 @@ jobs:
               }
               process.exit(1);
             }
-            console.log('No high or critical production vulnerabilities found.');
+            console.log('No unwaived high or critical production vulnerabilities found.');
           "
 
       - name: Upload audit results
@@ -356,6 +423,8 @@ jobs:
         env:
           RELEASE_BUILD: "true"
           RELEASE_FORCE_CODESIGN: "true"
+          CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          CSC_NAME: ${{ secrets.WINDOWS_CSC_NAME }}
         run: npm run windows:validate
 
       - name: Build signed Windows installer

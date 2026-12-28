@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useQuery } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
 import {
   AlertTriangle,
   BarChart3,
@@ -76,41 +77,206 @@ export function EnhancedAnalytics({ className }: AnalyticsProps) {
   const [timeRange, setTimeRange] = useState("30d");
   const [selectedFramework, setSelectedFramework] = useState("all");
 
-  // Analytics data query
-  const { data: analytics, isLoading } = useQuery<AnalyticsSummary>({
-    queryKey: ["/api/analytics/summary", timeRange, selectedFramework],
+  // Aggregate real analytics from mounted backend endpoints (never use queryKey.join("/") with filters)
+  const { data: analyticsBundle, isLoading } = useQuery<{
+    summary: AnalyticsSummary;
+    qualityTrends: { date: string; score: number; framework: string }[];
+    riskHistory: { month: string; score: number }[];
+    aiUsage: { feature: string; usage: number }[];
+    riskCategories: { category: string; score: number; trend: string }[];
+    aiPerf: { metric: string; value: string; status: string }[];
+  }>({
+    queryKey: ["/api/dashboard/stats", "enhanced-analytics", timeRange, selectedFramework],
     staleTime: 5 * 60 * 1000,
+    queryFn: async ({ signal }) => {
+      const [statsRes, activityRes, trendRes, aiStatsRes, risksRes, gapsRes] =
+        await Promise.allSettled([
+          apiRequest("/api/dashboard/stats", { method: "GET", signal }),
+          apiRequest("/api/dashboard/activity?limit=15", { method: "GET", signal }),
+          apiRequest("/api/dashboard/compliance-trend", { method: "GET", signal }),
+          apiRequest(`/api/ai/stats?timeRange=${encodeURIComponent(timeRange)}`, {
+            method: "GET",
+            signal,
+          }),
+          apiRequest("/api/risks", { method: "GET", signal }),
+          apiRequest("/api/gap-analysis", { method: "GET", signal }),
+        ]);
+
+      const stats =
+        statsRes.status === "fulfilled" ? (statsRes.value?.data ?? statsRes.value ?? {}) : {};
+      const activityPayload =
+        activityRes.status === "fulfilled"
+          ? (activityRes.value?.data ?? activityRes.value ?? {})
+          : {};
+      const trendPayload =
+        trendRes.status === "fulfilled" ? (trendRes.value?.data ?? trendRes.value ?? {}) : {};
+      const aiStats =
+        aiStatsRes.status === "fulfilled" ? (aiStatsRes.value?.data ?? aiStatsRes.value ?? {}) : {};
+      const risksRaw =
+        risksRes.status === "fulfilled" ? (risksRes.value?.data ?? risksRes.value ?? []) : [];
+      const gapsRaw =
+        gapsRes.status === "fulfilled" ? (gapsRes.value?.data ?? gapsRes.value ?? []) : [];
+
+      const risksList = Array.isArray(risksRaw) ? risksRaw : [];
+      const gapsList = Array.isArray(gapsRaw) ? gapsRaw : [];
+
+      const rawFrameworkStats = stats?.frameworks?.stats ?? {};
+      const frameworkProgress: Record<string, number> = {};
+      for (const [fwKey, fwVal] of Object.entries(rawFrameworkStats)) {
+        if (
+          selectedFramework !== "all" &&
+          fwKey.toLowerCase() !== selectedFramework.toLowerCase()
+        ) {
+          continue;
+        }
+        const label =
+          fwKey === "ISO27001"
+            ? "ISO 27001"
+            : fwKey === "SOC2"
+              ? "SOC 2"
+              : fwKey === "FEDRAMP"
+                ? "FedRAMP"
+                : fwKey;
+        frameworkProgress[label] = Number((fwVal as { progress?: number })?.progress ?? 0);
+      }
+
+      const trendRows = Array.isArray(trendPayload?.trend) ? trendPayload.trend : [];
+      const qualityTrends = trendRows
+        .filter(
+          (row: any) =>
+            selectedFramework === "all" ||
+            String(row?.framework ?? "").toLowerCase() === selectedFramework.toLowerCase()
+        )
+        .map((row: any) => ({
+          date: row?.date ? new Date(row.date).toISOString().slice(0, 10) : "",
+          score: Number(row?.score ?? 0),
+          framework: String(row?.framework ?? "General"),
+        }));
+
+      const averageQualityScore =
+        qualityTrends.length > 0
+          ? Math.round(
+              qualityTrends.reduce((sum: number, item: { score: number }) => sum + item.score, 0) /
+                qualityTrends.length
+            )
+          : Number(stats?.compliance?.overallScore ?? 0);
+
+      const totalRiskScore =
+        risksList.length > 0
+          ? Math.round(
+              risksList.reduce(
+                (sum: number, r: any) => sum + Number(r?.residualScore ?? r?.inherentScore ?? 0),
+                0
+              ) / risksList.length
+            )
+          : 0;
+
+      const activitiesList = Array.isArray(activityPayload?.activities)
+        ? activityPayload.activities
+        : [];
+      const recentActivity = activitiesList.map((a: any) => ({
+        date: a?.timestamp ? new Date(a.timestamp).toLocaleDateString() : "",
+        action: String(a?.action ?? "update"),
+        entity: String(a?.resourceType ?? "system"),
+        user: String(a?.userId ?? "system"),
+      }));
+
+      const gapsByFw = new Map<string, { criticalGaps: number; totalGaps: number }>();
+      for (const gap of gapsList) {
+        const fw = String(gap?.framework ?? "General");
+        const entry = gapsByFw.get(fw) ?? { criticalGaps: 0, totalGaps: 0 };
+        entry.totalGaps += 1;
+        if (Number(gap?.overallScore ?? 100) < 60) {
+          entry.criticalGaps += 1;
+        }
+        gapsByFw.set(fw, entry);
+      }
+
+      const complianceGaps = Array.from(gapsByFw.entries()).map(([framework, counts]) => ({
+        framework,
+        ...counts,
+      }));
+
+      const riskByCategory = new Map<string, { sum: number; count: number }>();
+      for (const risk of risksList) {
+        const cat = String(risk?.category ?? "General");
+        const entry = riskByCategory.get(cat) ?? { sum: 0, count: 0 };
+        entry.sum += Number(risk?.residualScore ?? risk?.inherentScore ?? 0);
+        entry.count += 1;
+        riskByCategory.set(cat, entry);
+      }
+      const riskCategories = Array.from(riskByCategory.entries()).map(([category, v]) => ({
+        category,
+        score: v.count > 0 ? Math.round(v.sum / v.count) : 0,
+        trend: "stable",
+      }));
+
+      const riskHistory = qualityTrends.map((t: { date: string; score: number }) => ({
+        month: t.date,
+        score: Math.max(0, 100 - t.score),
+      }));
+
+      const efficiencyRows = Array.isArray(aiStats?.efficiency) ? aiStats.efficiency : [];
+      const aiGeneratedCount = Number(
+        efficiencyRows.find((e: any) => e?.aiGenerated === true)?.count ?? 0
+      );
+      const manualCount = Number(
+        efficiencyRows.find((e: any) => e?.aiGenerated === false)?.count ?? 0
+      );
+      const guardrailChecks = Array.isArray(aiStats?.guardrails)
+        ? aiStats.guardrails.reduce((acc: number, g: any) => acc + Number(g?.count ?? 0), 0)
+        : 0;
+
+      const aiUsage = [
+        { feature: "AI Generated Docs", usage: aiGeneratedCount },
+        { feature: "Manual Docs", usage: manualCount },
+        { feature: "Guardrail Checks", usage: guardrailChecks },
+      ].filter((item) => item.usage > 0);
+
+      const aiPerf = [
+        {
+          metric: "Total Tokens Used",
+          value: Number(aiStats?.totalTokens ?? 0).toLocaleString(),
+          status: "healthy",
+        },
+        {
+          metric: "Estimated AI Cost",
+          value: `$${Number(aiStats?.estimatedCost ?? 0).toFixed(2)}`,
+          status: "healthy",
+        },
+        {
+          metric: "Guardrail Evaluations",
+          value: String(guardrailChecks),
+          status: "active",
+        },
+      ];
+
+      return {
+        summary: {
+          totalDocuments: Number(stats?.documents?.total ?? 0),
+          completedDocuments: Number(stats?.documents?.completed ?? 0),
+          averageQualityScore,
+          totalRiskScore,
+          frameworkProgress,
+          recentActivity,
+          qualityTrends,
+          complianceGaps,
+        },
+        qualityTrends,
+        riskHistory,
+        aiUsage,
+        riskCategories,
+        aiPerf,
+      };
+    },
   });
 
-  // Quality trends query
-  const { data: qualityTrendsRaw } = useQuery<{ date: string; score: number; framework: string }[]>({
-    queryKey: ["/api/analytics/quality-trends", timeRange],
-    staleTime: 5 * 60 * 1000,
-  });
-
-  // Risk assessment history
-  const { data: riskHistoryRaw } = useQuery<{ month: string; score: number }[]>({
-    queryKey: ["/api/analytics/risk-history", timeRange],
-    staleTime: 5 * 60 * 1000,
-  });
-
-  // AI usage analytics
-  const { data: aiUsageRaw } = useQuery<{ feature: string; usage: number }[]>({
-    queryKey: ["/api/analytics/ai-usage", timeRange],
-    staleTime: 5 * 60 * 1000,
-  });
-
-  // Risk categories from API
-  const { data: riskCategoriesRaw } = useQuery<{ category: string; score: number; trend: string }[]>({
-    queryKey: ["/api/analytics/risk-categories", timeRange],
-    staleTime: 5 * 60 * 1000,
-  });
-
-  // AI performance metrics from API
-  const { data: aiPerfRaw } = useQuery<{ metric: string; value: string; status: string }[]>({
-    queryKey: ["/api/analytics/ai-performance", timeRange],
-    staleTime: 5 * 60 * 1000,
-  });
+  const analytics = analyticsBundle?.summary;
+  const qualityTrendsRaw = analyticsBundle?.qualityTrends;
+  const riskHistoryRaw = analyticsBundle?.riskHistory;
+  const aiUsageRaw = analyticsBundle?.aiUsage;
+  const riskCategoriesRaw = analyticsBundle?.riskCategories;
+  const aiPerfRaw = analyticsBundle?.aiPerf;
 
   if (isLoading) {
     return (

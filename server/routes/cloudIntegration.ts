@@ -1,7 +1,18 @@
 import { Router, Response } from 'express';
+import { z } from 'zod';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
-import { secureHandler, AppError } from '../utils/errorHandling';
-import { requireOrganization, type MultiTenantRequest } from '../middleware/multiTenant';
+import {
+  secureHandler,
+  validateInput,
+  validateQuery,
+  AppError,
+  NotFoundError,
+} from '../utils/errorHandling';
+import {
+  requireOrganization,
+  getDocumentWithOrgCheck,
+  type MultiTenantRequest,
+} from '../middleware/multiTenant';
 import { cloudIntegrationService } from '../services/cloudIntegrationService';
 import { microsoftGraphService } from '../services/microsoftGraphService';
 import { adobeIntegrationService } from '../services/adobeIntegrationService';
@@ -10,6 +21,57 @@ import { getRuntimeConfig, isLocalMode } from '../config/runtime';
 import crypto from 'crypto';
 
 const router = Router();
+
+const listCloudFilesQuerySchema = z.object({
+  provider: z.string().trim().min(1).max(64).optional(),
+  fileType: z.string().trim().min(1).max(64).optional(),
+  category: z.string().trim().min(1).max(64).optional(),
+  search: z.string().trim().max(255).optional(),
+});
+
+const adobeSignRequestSchema = z.object({
+  documentId: z.string().trim().min(1, 'documentId is required'),
+  recipientEmail: z.string().trim().email('Valid recipientEmail is required'),
+  recipientName: z.string().trim().max(200).optional(),
+  message: z.string().trim().max(2000).optional(),
+});
+
+async function saveSessionBeforeRedirect(req: MultiTenantRequest): Promise<void> {
+  if (!req.session || typeof req.session.save !== 'function') {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    req.session.save((err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+function sanitizeCloudIntegration<T extends Record<string, unknown>>(integration: T): Omit<
+  T,
+  'accessTokenEncrypted' | 'refreshTokenEncrypted' | 'accessToken' | 'refreshToken'
+> {
+  const {
+    accessTokenEncrypted: _accessTokenEncrypted,
+    refreshTokenEncrypted: _refreshTokenEncrypted,
+    accessToken: _accessToken,
+    refreshToken: _refreshToken,
+    ...safe
+  } = integration;
+  return safe;
+}
+
+function sanitizeCloudFile<T extends Record<string, unknown>>(file: T): T {
+  const integration = file.integration;
+  if (integration && typeof integration === 'object' && !Array.isArray(integration)) {
+    return {
+      ...file,
+      integration: sanitizeCloudIntegration(integration as Record<string, unknown>),
+    };
+  }
+  return file;
+}
 
 interface OAuthStateRecord {
   state: string;
@@ -125,6 +187,7 @@ router.get('/auth/google', isAuthenticated, requireOrganization, secureHandler(a
   const redirectUri = getRedirectUri(req, 'google');
   const state = crypto.randomBytes(24).toString('hex');
   setOAuthState(req, 'google', { state, createdAt: Date.now() });
+  await saveSessionBeforeRedirect(req);
   const authUrl = await cloudIntegrationService.getGoogleAuthUrl(redirectUri, state);
   res.redirect(authUrl);
 }));
@@ -138,6 +201,7 @@ router.get('/auth/google/callback', isAuthenticated, requireOrganization, secure
     return res.redirect('/cloud-integrations?error=invalid_oauth_state');
   }
   clearOAuthState(req, 'google');
+  await saveSessionBeforeRedirect(req);
 
   const redirectUri = getRedirectUri(req, 'google');
   const userId = getRequiredUserId(req);
@@ -158,6 +222,7 @@ router.get('/auth/microsoft', isAuthenticated, requireOrganization, secureHandle
   const redirectUri = getRedirectUri(req, 'microsoft');
   const state = crypto.randomBytes(24).toString('hex');
   setOAuthState(req, 'microsoft', { state, createdAt: Date.now() });
+  await saveSessionBeforeRedirect(req);
   const authUrl = await cloudIntegrationService.getMicrosoftAuthUrl(redirectUri, state);
   res.redirect(authUrl);
 }));
@@ -171,6 +236,7 @@ router.get('/auth/microsoft/callback', isAuthenticated, requireOrganization, sec
     return res.redirect('/cloud-integrations?error=invalid_oauth_state');
   }
   clearOAuthState(req, 'microsoft');
+  await saveSessionBeforeRedirect(req);
 
   const redirectUri = getRedirectUri(req, 'microsoft');
   const userId = getRequiredUserId(req);
@@ -185,11 +251,15 @@ router.get('/auth/microsoft/callback', isAuthenticated, requireOrganization, sec
 }));
 
 /**
- * Get user's cloud integrations
+ * Get user's cloud integrations (BE-H07: strictly org-scoped, strips encrypted OAuth tokens)
  */
 router.get('/integrations', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
   const userId = getRequiredUserId(req);
-  const integrations = await cloudIntegrationService.getUserIntegrations(userId);
+  const organizationId = req.organizationId!;
+  const allIntegrations = await cloudIntegrationService.getUserIntegrations(userId);
+  const integrations = allIntegrations
+    .filter((item) => item.organizationId === organizationId)
+    .map((item) => sanitizeCloudIntegration(item as unknown as Record<string, unknown>));
   res.json({
     success: true,
     data: {
@@ -220,17 +290,45 @@ router.post('/sync/:integrationId', isAuthenticated, requireOrganization, secure
 }));
 
 /**
- * Get organization files
+ * Get organization files (BE-H07, HIGH-06: Zod-validated query, provider filtering, strips OAuth tokens)
  */
-router.get('/files', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-  const files = await cloudIntegrationService.getOrganizationFiles(req.organizationId!, req.query as any);
-  res.json({
-    success: true,
-    data: {
-      files,
-    },
-  });
-}));
+router.get(
+  '/files',
+  isAuthenticated,
+  requireOrganization,
+  validateQuery(listCloudFilesQuerySchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response) => {
+    const query = (req.validatedQuery ?? listCloudFilesQuerySchema.parse(req.query)) as z.infer<
+      typeof listCloudFilesQuerySchema
+    >;
+
+    const rawFiles = await cloudIntegrationService.getOrganizationFiles(req.organizationId!, {
+      provider: query.provider,
+      fileType: query.fileType,
+    });
+
+    const normalizedProvider = query.provider?.toLowerCase();
+    const filteredFiles = normalizedProvider
+      ? rawFiles.filter((file) => {
+          const integrationProvider = (
+            file as unknown as { integration?: { provider?: string } }
+          ).integration?.provider?.toLowerCase();
+          return integrationProvider === normalizedProvider;
+        })
+      : rawFiles;
+
+    const files = filteredFiles.map((file) =>
+      sanitizeCloudFile(file as unknown as Record<string, unknown>)
+    );
+
+    res.json({
+      success: true,
+      data: {
+        files,
+      },
+    });
+  })
+);
 
 /**
  * Apply PDF security settings
@@ -246,11 +344,18 @@ router.post('/pdf/secure/:fileId', isAuthenticated, requireOrganization, secureH
 }));
 
 /**
- * Delete cloud integration
+ * Delete cloud integration (org-scoped)
  */
 router.delete('/integrations/:integrationId', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
   const { integrationId } = req.params;
   const userId = getRequiredUserId(req);
+  const integrations = await cloudIntegrationService.getUserIntegrations(userId);
+  const owned = integrations.find(
+    (item) => item.id === integrationId && item.organizationId === req.organizationId
+  );
+  if (!owned) {
+    throw new NotFoundError('Integration not found');
+  }
   const success = await cloudIntegrationService.deleteIntegration(integrationId, userId);
   res.json({
     success,
@@ -310,30 +415,41 @@ router.get('/microsoft/teams/channels', isAuthenticated, requireOrganization, se
 }));
 
 /**
- * Adobe Sign Request
+ * Adobe Sign Request (BE-H07: enforces tenant document ownership via getDocumentWithOrgCheck)
  */
-router.post('/adobe/sign', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response) => {
-  const { documentId, recipientEmail, recipientName, message } = req.body;
+router.post(
+  '/adobe/sign',
+  isAuthenticated,
+  requireOrganization,
+  validateInput(adobeSignRequestSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response) => {
+    const { documentId, recipientEmail, recipientName, message } = req.body as z.infer<
+      typeof adobeSignRequestSchema
+    >;
 
-  if (!documentId || !recipientEmail) {
-    res.status(400).json({ success: false, message: 'Missing required fields' });
-    return;
-  }
+    const { document, authorized } = await getDocumentWithOrgCheck(
+      documentId,
+      req.organizationId!
+    );
+    if (!authorized || !document) {
+      throw new NotFoundError('Document not found');
+    }
 
-  const agreementId = await adobeIntegrationService.requestSignature({
-    documentId,
-    recipientEmail,
-    recipientName,
-    message,
-  });
+    const agreementId = await adobeIntegrationService.requestSignature({
+      documentId,
+      recipientEmail,
+      recipientName: recipientName || recipientEmail,
+      message,
+    });
 
-  res.json({
-    success: true,
-    data: {
-      agreementId,
-      message: 'Signature request sent via Adobe Sign',
-    },
-  });
-}));
+    res.json({
+      success: true,
+      data: {
+        agreementId,
+        message: 'Signature request sent via Adobe Sign',
+      },
+    });
+  })
+);
 
 export default router;

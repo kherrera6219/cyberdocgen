@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -68,8 +68,22 @@ export function FrameworkSpreadsheet({ framework, companyProfileId }: FrameworkS
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
 
   const { data: templates, isLoading, error } = useQuery<SpreadsheetTemplate[]>({
-    queryKey: ['/api/frameworks', framework, 'spreadsheet-templates', companyProfileId],
+    queryKey: ['/api/frameworks/spreadsheet-templates', framework, companyProfileId],
     enabled: !!framework,
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({ framework });
+      if (companyProfileId) {
+        params.set('companyProfileId', companyProfileId);
+      }
+      const res = await apiRequest(`/api/frameworks/spreadsheet-templates?${params.toString()}`, {
+        method: 'GET',
+        signal,
+      });
+      const payload = res?.data ?? res;
+      if (Array.isArray(payload)) return payload;
+      if (Array.isArray(payload?.templates)) return payload.templates;
+      return [];
+    },
   });
 
   const categories = useMemo(() => {
@@ -98,14 +112,18 @@ export function FrameworkSpreadsheet({ framework, companyProfileId }: FrameworkS
       templateId: string; 
       emptyFields: Array<{ fieldId: string; variableKey: string; label: string; type: string }> 
     }) => {
-      const response = await apiRequest("POST", `/api/frameworks/${framework}/autofill`, {
+      const response = await apiRequest("POST", `/api/frameworks/autofill`, {
+        framework,
         templateId,
         emptyFields,
         companyProfileId,
       });
-      return response.data ?? response;
+      const payload = response?.data ?? response;
+      if (Array.isArray(payload)) return payload;
+      if (Array.isArray(payload?.results)) return payload.results;
+      return [];
     },
-    onSuccess: (data, variables) => {
+    onSuccess: (data) => {
       const updates: Record<string, string> = {};
       for (const result of data) {
         updates[result.fieldId] = result.value;
@@ -117,7 +135,7 @@ export function FrameworkSpreadsheet({ framework, companyProfileId }: FrameworkS
         description: `Filled ${data.length} fields using AI`,
       });
       queryClient.invalidateQueries({ 
-        queryKey: ['/api/frameworks', framework, 'spreadsheet-templates'] 
+        queryKey: ['/api/frameworks/spreadsheet-templates', framework] 
       });
     },
     onError: (error: Error) => {
@@ -132,7 +150,8 @@ export function FrameworkSpreadsheet({ framework, companyProfileId }: FrameworkS
 
   const saveMutation = useMutation({
     mutationFn: async (fieldUpdates: Array<{ fieldId: string; value: string }>) => {
-      return await apiRequest("PATCH", `/api/frameworks/${framework}/template-data`, {
+      return await apiRequest("POST", `/api/frameworks/template-data`, {
+        framework,
         companyProfileId,
         fieldUpdates,
       });
@@ -143,7 +162,7 @@ export function FrameworkSpreadsheet({ framework, companyProfileId }: FrameworkS
         description: "Template data has been saved successfully",
       });
       queryClient.invalidateQueries({ 
-        queryKey: ['/api/frameworks', framework, 'spreadsheet-templates'] 
+        queryKey: ['/api/frameworks/spreadsheet-templates', framework] 
       });
     },
     onError: (error: Error) => {

@@ -78,6 +78,11 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
   const [selectedFramework, setSelectedFramework] = useState("all");
   const [selectedStatus, setSelectedStatus] = useState("all");
   const [selectedDocument, setSelectedDocument] = useState<Document | null>(null);
+  const [editingDocument, setEditingDocument] = useState<Document | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editStatus, setEditStatus] = useState("draft");
+  const [editContent, setEditContent] = useState("");
+  const [isLoadingDocDetail, setIsLoadingDocDetail] = useState(false);
 
   const { data: documents = [], isLoading, isError, error, refetch } = useQuery<Document[]>({
     queryKey: ["/api/documents"],
@@ -87,13 +92,120 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
     },
   });
 
+  const fetchFullDocument = async (doc: Document): Promise<Document> => {
+    if (doc.content && doc.content.trim().length > 0) {
+      return doc;
+    }
+    const response = await apiRequest("GET", `/api/documents/${doc.id}`);
+    const fullDoc = response?.data ?? response;
+    return (fullDoc && typeof fullDoc === "object" ? fullDoc : doc) as Document;
+  };
+
+  const handlePreviewDocument = async (doc: Document) => {
+    setSelectedDocument(doc);
+    if (!doc.content) {
+      setIsLoadingDocDetail(true);
+      try {
+        const fullDoc = await fetchFullDocument(doc);
+        setSelectedDocument(fullDoc);
+      } catch (err) {
+        toast({
+          title: "Preview Error",
+          description: getUserFriendlyErrorMessage(err, "Could not load full document content."),
+          variant: "destructive",
+        });
+      } finally {
+        setIsLoadingDocDetail(false);
+      }
+    }
+  };
+
+  const handleOpenEditDocument = async (doc: Document) => {
+    setIsLoadingDocDetail(true);
+    try {
+      const fullDoc = await fetchFullDocument(doc);
+      setEditingDocument(fullDoc);
+      setEditTitle(fullDoc.title || "");
+      setEditStatus(fullDoc.status || "draft");
+      setEditContent(fullDoc.content || "");
+    } catch (err) {
+      toast({
+        title: "Load Failed",
+        description: getUserFriendlyErrorMessage(err, "Could not load document for editing."),
+        variant: "destructive",
+      });
+    } finally {
+      setIsLoadingDocDetail(false);
+    }
+  };
+
+  const handleDownloadDocument = async (doc: Document) => {
+    try {
+      const fullDoc = await fetchFullDocument(doc);
+      const safeName = (fullDoc.title || "document")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      const body = fullDoc.content
+        ? `# ${fullDoc.title}\n\nFramework: ${fullDoc.framework}\nStatus: ${fullDoc.status}\n\n${fullDoc.content}`
+        : `# ${fullDoc.title}\n\nFramework: ${fullDoc.framework}\nStatus: ${fullDoc.status}\n`;
+      const blob = new Blob([body], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${safeName || "document"}.md`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast({
+        title: "Download Started",
+        description: `Downloading ${fullDoc.title}.`,
+      });
+    } catch (err) {
+      toast({
+        title: "Download Failed",
+        description: getUserFriendlyErrorMessage(err, "Failed to download document."),
+        variant: "destructive",
+      });
+    }
+  };
+
+  const updateDocumentMutation = useMutation({
+    mutationFn: async (payload: { id: string; title: string; status: string; content: string }) => {
+      return apiRequest(`/api/documents/${payload.id}`, {
+        method: "PUT",
+        body: {
+          title: payload.title,
+          status: payload.status,
+          content: payload.content,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast({
+        title: "Document Updated",
+        description: "Your changes have been saved.",
+      });
+      setEditingDocument(null);
+      queryClient.invalidateQueries({ queryKey: ["/api/documents"] });
+    },
+    onError: (err: unknown) => {
+      toast({
+        title: "Update Failed",
+        description: getUserFriendlyErrorMessage(err, "Failed to update document."),
+        variant: "destructive",
+      });
+    },
+  });
+
   const generateDocumentMutation = useMutation({
     mutationFn: async (data: GenerateDocumentPayload) => {
       if (!profile?.id) {
         throw new Error("Complete your company profile before generating documents.");
       }
 
-      return apiRequest("/api/documents/generate", {
+      return apiRequest("/api/documents/from-template", {
         method: "POST",
         body: {
           ...data,
@@ -407,15 +519,25 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => setSelectedDocument(document)}
+                          onClick={() => void handlePreviewDocument(document)}
                           aria-label={`Preview ${document.title}`}
                         >
                           <Eye className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" aria-label={`Edit ${document.title}`}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleOpenEditDocument(document)}
+                          aria-label={`Edit ${document.title}`}
+                        >
                           <Edit3 className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" aria-label={`Download ${document.title}`}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleDownloadDocument(document)}
+                          aria-label={`Download ${document.title}`}
+                        >
                           <Download className="h-4 w-4" />
                         </Button>
                       </div>
@@ -474,9 +596,79 @@ export default function DocumentWorkspace(_props: DocumentWorkspaceProps) {
         {selectedDocument && (
           <DocumentPreviewModal
             document={selectedDocument}
+            isLoadingContent={isLoadingDocDetail}
             onClose={() => setSelectedDocument(null)}
+            onEdit={(doc) => {
+              setSelectedDocument(null);
+              void handleOpenEditDocument(doc);
+            }}
+            onDownload={(doc) => void handleDownloadDocument(doc)}
           />
         )}
+
+        {/* Document Edit Modal */}
+        <Dialog open={Boolean(editingDocument)} onOpenChange={(open) => !open && setEditingDocument(null)}>
+          <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Edit Document</DialogTitle>
+              <DialogDescription>
+                Update document metadata and content
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium mb-1">Title</label>
+                <Input
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Status</label>
+                <Select value={editStatus} onValueChange={setEditStatus}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="draft">Draft</SelectItem>
+                    <SelectItem value="in_progress">In Progress</SelectItem>
+                    <SelectItem value="complete">Complete</SelectItem>
+                    <SelectItem value="approved">Approved</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Content</label>
+                <Textarea
+                  value={editContent}
+                  onChange={(e) => setEditContent(e.target.value)}
+                  rows={14}
+                  className="font-mono text-sm"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" onClick={() => setEditingDocument(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  disabled={updateDocumentMutation.isPending || !editingDocument}
+                  onClick={() => {
+                    if (editingDocument) {
+                      updateDocumentMutation.mutate({
+                        id: editingDocument.id,
+                        title: editTitle,
+                        status: editStatus,
+                        content: editContent,
+                      });
+                    }
+                  }}
+                >
+                  {updateDocumentMutation.isPending ? "Saving..." : "Save Changes"}
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
       </div>
     </div>
   );
@@ -579,15 +771,21 @@ function GenerateDocumentForm({
 
 // Document Preview Modal Component
 function DocumentPreviewModal({ 
-  document, 
-  onClose 
+  document,
+  isLoadingContent,
+  onClose,
+  onEdit,
+  onDownload,
 }: { 
   document: Document;
+  isLoadingContent?: boolean;
   onClose: () => void;
+  onEdit: (document: Document) => void;
+  onDownload: (document: Document) => void;
 }) {
   const previewContent = document.content || "";
   const contentSnippet =
-    previewContent.length > 500 ? `${previewContent.substring(0, 500)}...` : previewContent;
+    previewContent.length > 2000 ? `${previewContent.substring(0, 2000)}...` : previewContent;
 
   return (
     <Dialog open={true} onOpenChange={onClose}>
@@ -607,7 +805,7 @@ function DocumentPreviewModal({
           <div className="border rounded-lg p-4 bg-gray-50 dark:bg-gray-900">
             <h4 className="font-medium mb-2">Content Preview</h4>
             <div className="text-sm text-gray-700 dark:text-gray-300 whitespace-pre-wrap">
-              {contentSnippet || "No content available yet."}
+              {isLoadingContent ? "Loading document content..." : contentSnippet || "No content available yet."}
             </div>
           </div>
 
@@ -627,11 +825,11 @@ function DocumentPreviewModal({
 
           {/* Action Buttons */}
           <div className="flex gap-2 pt-4">
-            <Button className="flex-1">
+            <Button className="flex-1" onClick={() => onEdit(document)}>
               <Edit3 className="h-4 w-4 mr-2" />
               Edit Document
             </Button>
-            <Button variant="outline" className="flex-1">
+            <Button variant="outline" className="flex-1" onClick={() => onDownload(document)}>
               <Download className="h-4 w-4 mr-2" />
               Download
             </Button>

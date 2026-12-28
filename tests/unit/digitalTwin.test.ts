@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { DigitalTwinService } from "../../server/services/digitalTwinService";
+import { companyProfiles } from "../../shared/schema";
 import { db } from "../../server/db";
 import { storage } from "../../server/storage";
 import { aiOrchestrator } from "../../server/services/aiOrchestrator";
@@ -74,6 +75,19 @@ describe("DigitalTwinService", () => {
 
     expect(storage.getMockAudit).toHaveBeenCalledWith("audit-456");
     expect(storage.updateMockAudit).toHaveBeenCalledWith("audit-456", { status: "running" });
+
+    // Verify companyProfiles query filters on companyProfiles.organizationId (not mockAudits.organizationId)
+    expect(db.query.companyProfiles.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.anything(),
+      })
+    );
+    const findFirstArgs = (db.query.companyProfiles.findFirst as any).mock.calls[0]?.[0];
+    const queryChunks: any[] = findFirstArgs?.where?.queryChunks ?? [];
+    const columnChunk = queryChunks.find((chunk) => chunk && typeof chunk === "object" && "table" in chunk);
+    const paramChunk = queryChunks.find((chunk) => chunk && typeof chunk === "object" && "value" in chunk && !Array.isArray(chunk.value));
+    expect(columnChunk).toBe(companyProfiles.organizationId);
+    expect(paramChunk?.value).toBe("org-1");
     
     // Verify final completion update
     expect(storage.updateMockAudit).toHaveBeenCalledWith("audit-456", expect.objectContaining({

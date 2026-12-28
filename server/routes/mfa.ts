@@ -20,10 +20,14 @@ const setupTOTPSchema = z.object({
   enable: z.boolean().optional(),
 });
 
-const verifyTOTPSchema = z.object({
-  token: z.string().length(6).regex(/^\d+$/, 'Token must be 6 digits'),
-  backupCode: z.string().optional(),
-});
+const verifyTOTPSchema = z
+  .object({
+    token: z.string().length(6).regex(/^\d+$/, 'Token must be 6 digits').optional(),
+    backupCode: z.string().trim().min(6).max(32).optional(),
+  })
+  .refine((data) => Boolean(data.token || data.backupCode), {
+    message: 'Either a 6-digit TOTP token or a backup code is required',
+  });
 
 const setupSMSSchema = z.object({
   phoneNumber: z.string().regex(/^\+?[\d\s\-()]+$/, 'Invalid phone number format'),
@@ -158,6 +162,14 @@ router.post('/verify/totp', validateInput(verifyTOTPSchema), secureHandler(async
       req.session.mfaVerified = true;
       req.session.mfaVerifiedAt = new Date();
       req.session.mfaEnabled = true;
+      if (typeof req.session.save === 'function') {
+        await new Promise<void>((resolve, reject) => {
+          req.session.save((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      }
     }
 
     await mfaService.markTOTPVerified(userId);
@@ -262,6 +274,14 @@ router.post('/verify/sms', validateInput(verifySMSSchema), secureHandler(async (
     req.session.mfaVerifiedAt = new Date();
     req.session.mfaEnabled = true;
     delete req.session.pendingSmsMfa;
+    if (typeof req.session.save === 'function') {
+      await new Promise<void>((resolve, reject) => {
+        req.session.save((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    }
   }
 
   res.json({

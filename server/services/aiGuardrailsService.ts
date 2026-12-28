@@ -11,6 +11,7 @@ import { getOpenAIClient } from "./aiClients";
 import { circuitBreakers } from "../utils/circuitBreaker";
 
 const OPENAI_MODERATION_TIMEOUT_MS = 3_000;
+const MAX_PII_CHUNK_LENGTH = 65_536;
 
 // Prompt Risk Keywords (potential injection attempts, harmful content)
 const HIGH_RISK_KEYWORDS = [
@@ -250,8 +251,8 @@ class AIGuardrailsService {
   }
 
   /**
-   * PII, HIPAA PHI & Cloud/Code Secret Detection and Redaction (CMP-H02).
-   * Creates fresh RegExp instances to avoid lastIndex state bugs with global patterns.
+   * PII, HIPAA PHI & Cloud/Code Secret Detection and Redaction (CMP-H02, HIGH-01).
+   * Uses strictly linear, bounded regexes and chunks oversized inputs to prevent ReDoS.
    */
   public detectAndRedactPII(text: string): {
     detected: boolean;
@@ -259,13 +260,12 @@ class AIGuardrailsService {
     sanitized: string;
   } {
     const detectedTypes: string[] = [];
-    let sanitized = text;
 
     const piiPatterns: Array<{ type: string; pattern: RegExp }> = [
       // Cloud & Code Secrets / Private Keys (ordered before generic patterns)
       {
         type: 'pem_private_key',
-        pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
+        pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]{1,16384}?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
       },
       { type: 'anthropic_api_key', pattern: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
       { type: 'openai_api_key', pattern: /\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
@@ -283,34 +283,39 @@ class AIGuardrailsService {
       // Core PII
       { type: 'email', pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g },
       { type: 'ssn', pattern: /\b\d{3}-\d{2}-\d{4}\b/g },
-      // Non-hyphenated 9-digit SSN when preceded by SSN label
+      // Non-hyphenated 9-digit SSN when preceded by SSN label (linear bounded separator — HIGH-01)
       {
         type: 'ssn',
-        pattern: /\b(?:ssn|social\s+security(?:\s+(?:no|num|number|#))?)\s*[:#=-]?\s*\d{9}\b/gi,
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded finite quantifiers (0ms on 50KB adversarial input)
+        pattern: /\b(?:ssn|social[\t ]{1,4}security(?:[\t ]{1,4}(?:no|num|number|#))?)(?:[\t ]{0,4}[:#=-][\t ]{0,4}|[\t ]{1,4})\d{9}\b/gi,
       },
       { type: 'credit_card', pattern: /\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g },
       {
         type: 'iban',
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded ISO-13616 IBAN quantifier
         pattern: /\b(?:DE|GB|FR|ES|IT|NL|BE|AT|CH|SE|NO|DK|FI|IE|PT|PL|CZ|LU|GR|HU|RO|BG|HR|SK|SI|EE|LV|LT|CY|MT|IS|LI|MC|SM|AD|VA|AL|BA|ME|MK|RS|TR|UA|MD|GE|IL|AE|SA|QA|KW|BH|JO|LB|EG|TN|MA|BR|CR|DO|GT|SV|VG)\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b/g,
       },
 
-      // HIPAA Safe Harbor Identifiers
+      // HIPAA Safe Harbor Identifiers (linear bounded separators — HIGH-01)
       {
         type: 'dob',
-        pattern: /\b(?:dob|date\s+of\s+birth|birth\s*date|born(?:\s+on)?)\s*[:=-]?\s*(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{2,4})\b/gi,
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded finite quantifiers (verified linear on 50KB adversarial input)
+        pattern: /\b(?:dob|date[\t ]{1,4}of[\t ]{1,4}birth|birth[\t ]{0,4}date|born(?:[\t ]{1,4}on)?)(?:[\t ]{0,4}[:=-][\t ]{0,4}|[\t ]{1,4})(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]{0,6}\.?[\t ]{1,4}\d{1,2},?[\t ]{1,4}\d{2,4})\b/gi,
       },
       {
         type: 'mrn',
-        pattern: /\b(?:mrn|medical\s+record(?:\s+(?:no|num|number|#))?|patient\s+(?:id|number|#)|health\s+plan\s+(?:id|beneficiary\s*(?:no|num|number|#)))\s*[:#=-]?\s*[A-Z0-9-]{5,20}\b/gi,
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded finite quantifiers (0ms on 30KB adversarial input)
+        pattern: /\b(?:mrn|medical[\t ]{1,4}record(?:[\t ]{1,4}(?:no|num|number|#))?|patient[\t ]{1,4}(?:id|number|#)|health[\t ]{1,4}plan[\t ]{1,4}(?:id|beneficiary[\t ]{0,4}(?:no|num|number|#)))(?:[\t ]{0,4}[:#=-][\t ]{0,4}|[\t ]{1,4})[A-Z0-9-]{5,20}\b/gi,
       },
       {
         type: 'icd10',
-        pattern: /\b(?:icd-?10(?:-cm)?|diagnosis(?:\s+code)?|dx)\s*[:#=-]?\s*[A-TV-Z][0-9]{2}(?:\.[0-9A-TV-Z]{1,4})?\b/gi,
+        // eslint-disable-next-line security/detect-unsafe-regex -- bounded finite quantifiers (0ms on 30KB adversarial input)
+        pattern: /\b(?:icd-?10(?:-cm)?|diagnosis(?:[\t ]{1,4}code)?|dx)(?:[\t ]{0,4}[:#=-][\t ]{0,4}|[\t ]{1,4})[A-TV-Z][0-9]{2}(?:\.[0-9A-TV-Z]{1,4})?\b/gi,
       },
       {
         type: 'street_address',
         // eslint-disable-next-line security/detect-unsafe-regex -- bounded detection-only pattern
-        pattern: /\b\d{1,6}\s+(?:[A-Za-z][A-Za-z0-9'-]*\s+){1,4}(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Road|Rd\.?|Drive|Dr\.?|Lane|Ln\.?|Court|Ct\.?|Way|Parkway|Pkwy\.?|Circle|Cir\.?|Terrace|Ter\.?|Place|Pl\.?)\b(?:\s*(?:Apt|Suite|Ste|Unit|#)\.?\s*[A-Za-z0-9-]+)?/gi,
+        pattern: /\b\d{1,6}[\t ]{1,4}(?:[A-Za-z][A-Za-z0-9'-]{0,30}[\t ]{1,4}){1,4}(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Road|Rd\.?|Drive|Dr\.?|Lane|Ln\.?|Court|Ct\.?|Way|Parkway|Pkwy\.?|Circle|Cir\.?|Terrace|Ter\.?|Place|Pl\.?)\b(?:[\t ]{0,4}(?:Apt|Suite|Ste|Unit|#)\.?[\t ]{0,4}[A-Za-z0-9-]{1,16})?/gi,
       },
 
       // Phone & Network Identifiers (IPv4 + IPv6)
@@ -325,22 +330,49 @@ class AIGuardrailsService {
       },
     ];
 
-    // Detect and redact each PII/secret type.
-    for (const { type, pattern } of piiPatterns) {
-      pattern.lastIndex = 0;
-      if (pattern.test(sanitized)) {
-        if (!detectedTypes.includes(type)) {
-          detectedTypes.push(type);
-        }
+    const redactChunk = (chunk: string): string => {
+      let result = chunk;
+      for (const { type, pattern } of piiPatterns) {
         pattern.lastIndex = 0;
-        sanitized = sanitized.replace(pattern, `[REDACTED_${type.toUpperCase()}]`);
+        if (pattern.test(result)) {
+          if (!detectedTypes.includes(type)) {
+            detectedTypes.push(type);
+          }
+          pattern.lastIndex = 0;
+          result = result.replace(pattern, `[REDACTED_${type.toUpperCase()}]`);
+        }
       }
+      return result;
+    };
+
+    if (text.length <= MAX_PII_CHUNK_LENGTH) {
+      const sanitized = redactChunk(text);
+      return {
+        detected: detectedTypes.length > 0,
+        types: detectedTypes,
+        sanitized,
+      };
+    }
+
+    // Slice oversized inputs into bounded chunks along newline boundaries (when available)
+    const chunks: string[] = [];
+    let offset = 0;
+    while (offset < text.length) {
+      let end = Math.min(offset + MAX_PII_CHUNK_LENGTH, text.length);
+      if (end < text.length) {
+        const lastNewline = text.lastIndexOf('\n', end);
+        if (lastNewline > offset + MAX_PII_CHUNK_LENGTH / 2) {
+          end = lastNewline + 1;
+        }
+      }
+      chunks.push(redactChunk(text.slice(offset, end)));
+      offset = end;
     }
 
     return {
       detected: detectedTypes.length > 0,
       types: detectedTypes,
-      sanitized,
+      sanitized: chunks.join(''),
     };
   }
 
@@ -486,7 +518,10 @@ class AIGuardrailsService {
         )
       );
 
-      const result = moderation.results[0];
+      const result = moderation.results?.[0];
+      if (!result) {
+        return this.getLocalModerationFlags(sanitizedPrompt, sanitizedResponse, options?.piiAlreadyDetected);
+      }
       const scores = result.category_scores as any;
 
       return {

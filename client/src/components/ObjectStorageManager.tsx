@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
@@ -25,15 +25,42 @@ import { FileListView } from "./storage/FileListView";
 import { UploadDialog } from "./storage/UploadDialog";
 
 interface StorageStatsResponse {
-  success: boolean;
-  stats: StorageStatsData;
+  success?: boolean;
+  stats?: StorageStatsData;
+  data?: { stats?: StorageStatsData };
   error?: string;
 }
 
 interface FileListResponse {
-  success: boolean;
-  files: string[];
+  success?: boolean;
+  files?: string[];
+  data?: { files?: string[] };
   error?: string;
+}
+
+function encodeUtf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function extractStorageStats(payload: StorageStatsResponse | StorageStatsData | undefined): StorageStatsData | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  if ("stats" in payload && payload.stats) return payload.stats;
+  if ("data" in payload && payload.data?.stats) return payload.data.stats;
+  if ("totalFiles" in payload) return payload as StorageStatsData;
+  return undefined;
+}
+
+function extractStorageFiles(payload: FileListResponse | string[] | undefined): string[] | undefined {
+  if (!payload) return undefined;
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload.files)) return payload.files;
+  if (Array.isArray(payload.data?.files)) return payload.data.files;
+  return undefined;
 }
 
 export function ObjectStorageManager() {
@@ -97,14 +124,14 @@ export function ObjectStorageManager() {
   // Upload text data mutation
   const uploadTextMutation = useMutation({
     mutationFn: async ({ filename, content }: { filename: string; content: string }) => {
-      const base64Data = btoa(content);
+      const base64Data = encodeUtf8ToBase64(content);
       return apiRequest("/api/storage/files", {
         method: "POST",
-        body: JSON.stringify({ 
+        body: { 
           filename: `${filename}.txt`, 
           data: base64Data, 
           folder: 'files' // Default for text upload
-        }),
+        },
       });
     },
     onSuccess: () => {
@@ -220,7 +247,7 @@ export function ObjectStorageManager() {
               </CardHeader>
               <CardContent>
                 <StorageStatsView 
-                  stats={stats?.success ? stats.stats : undefined} 
+                  stats={extractStorageStats(stats)} 
                   isLoading={statsLoading} 
                 />
               </CardContent>
@@ -345,21 +372,21 @@ export function ObjectStorageManager() {
         <TabsContent value="files" className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             <FileListView 
-              files={documentFiles?.success ? documentFiles.files : undefined}
+              files={extractStorageFiles(documentFiles)}
               title="Documents"
               icon={<File className="h-4 w-4" />}
               onDelete={handleDeleteFile}
               isLoading={filesLoading}
             />
             <FileListView 
-              files={profileFiles?.success ? profileFiles.files : undefined}
+              files={extractStorageFiles(profileFiles)}
               title="Profiles"
               icon={<Database className="h-4 w-4" />}
               onDelete={handleDeleteFile}
               isLoading={filesLoading}
             />
             <FileListView 
-              files={backupFiles?.success ? backupFiles.files : undefined}
+              files={extractStorageFiles(backupFiles)}
               title="Backups"
               icon={<Archive className="h-4 w-4" />}
               onDelete={handleDeleteFile}
@@ -378,7 +405,7 @@ export function ObjectStorageManager() {
             </CardHeader>
             <CardContent>
               <StorageStatsView 
-                stats={stats?.success ? stats.stats : undefined} 
+                stats={extractStorageStats(stats)} 
                 isLoading={statsLoading}
                 detailed={true}
               />

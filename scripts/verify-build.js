@@ -125,8 +125,15 @@ async function verifyBuild() {
   }
 
   // 3. Perform Build (vite build + scripts/build-server.js builds client, server, electron, and migrations)
-  log('Starting build process...');
-  if (!run('npm run build')) hasFailure = true;
+  const skipBuild =
+    process.argv.includes('--skip-build') ||
+    String(process.env.SKIP_BUILD || '').toLowerCase() === 'true';
+  if (skipBuild) {
+    log('Skipping build step (--skip-build / SKIP_BUILD=true); verifying existing dist/ output...');
+  } else {
+    log('Starting build process...');
+    if (!run('npm run build')) hasFailure = true;
+  }
 
   // 4. Verify Build Output
   log('Verifying build output...');
@@ -135,6 +142,7 @@ async function verifyBuild() {
     'dist/public/index.html',
     'dist/electron/main.js',
     'dist/electron/preload.js',
+    'dist/electron/package.json',
     'dist/pglite.wasm',
     'dist/pglite.data',
     'dist/vector.tar.gz',

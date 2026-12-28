@@ -63,6 +63,14 @@ export default function AuditTrail() {
   if (selectedEntityType !== 'all') queryParams.append('entityType', selectedEntityType);
   if (selectedAction !== 'all') queryParams.append('action', selectedAction);
   if (searchQuery) queryParams.append('search', searchQuery);
+  if (dateRange && dateRange !== 'all') {
+    const days = dateRange === '24h' ? 1 : dateRange === '7d' ? 7 : dateRange === '30d' ? 30 : dateRange === '90d' ? 90 : 0;
+    if (days > 0) {
+      const from = new Date();
+      from.setDate(from.getDate() - days);
+      queryParams.append('dateFrom', from.toISOString());
+    }
+  }
 
   const {
     data: auditResponse,
@@ -71,10 +79,19 @@ export default function AuditTrail() {
     error,
     refetch,
   } = useQuery<AuditResponse>({
-    queryKey: ["/api/audit-trail", currentPage, selectedEntityType, selectedAction, searchQuery],
+    queryKey: ["/api/audit-trail", currentPage, selectedEntityType, selectedAction, searchQuery, dateRange],
     queryFn: async () => {
       const json = await apiRequest(`/api/audit-trail?${queryParams.toString()}`, "GET");
-      return (json?.success && json?.data) ? json.data : json;
+      const raw = (json?.success && json?.data) ? json.data : json;
+      const entries = Array.isArray(raw?.data) ? raw.data : Array.isArray(raw) ? raw : [];
+      const page = Number(raw?.pagination?.page ?? raw?.page ?? currentPage);
+      const limit = Number(raw?.pagination?.limit ?? raw?.limit ?? 20);
+      const total = Number(raw?.pagination?.total ?? raw?.total ?? entries.length);
+      const pages = Number(raw?.pagination?.pages ?? Math.max(1, Math.ceil(total / Math.max(1, limit))));
+      return {
+        data: entries,
+        pagination: { page, limit, total, pages },
+      };
     },
   });
 

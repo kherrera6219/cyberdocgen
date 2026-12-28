@@ -22,6 +22,7 @@ import {
   PenTool,
 } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
+import { useOrganizationOptional } from '@/contexts/OrganizationContext';
 import { apiRequest } from '@/lib/queryClient';
 import { getUserFriendlyErrorMessage } from '@/lib/errorFormatter';
 import { openExternalUrl } from '@/lib/safeUrl';
@@ -62,6 +63,8 @@ interface CloudFile {
 
 export default function CloudIntegrations() {
   const { user } = useAuth();
+  const organizationContext = useOrganizationOptional();
+  const activeOrganizationId = organizationContext?.profile?.organizationId || 'default';
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -79,12 +82,26 @@ export default function CloudIntegrations() {
     queryKey: ['/api/cloud/integrations'],
   });
 
-  // Get cloud files
+  // Get cloud files with URL query parameters (never serialize filter objects into path segments)
   const { data: filesData } = useQuery<{ files: CloudFile[] }>({
-    queryKey: ['/api/cloud/files', {
-      provider: selectedProvider !== 'all' ? selectedProvider : undefined,
-      fileType: selectedFileType !== 'all' ? selectedFileType : undefined,
-    }],
+    queryKey: ['/api/cloud/files', selectedProvider, selectedFileType],
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams();
+      if (selectedProvider !== 'all') {
+        params.set('provider', selectedProvider);
+      }
+      if (selectedFileType !== 'all') {
+        params.set('fileType', selectedFileType);
+      }
+      const queryString = params.toString();
+      const url = queryString ? `/api/cloud/files?${queryString}` : '/api/cloud/files';
+      const response = await apiRequest(url, { method: 'GET', signal });
+      const payload = response?.data ?? response;
+      if (Array.isArray(payload)) {
+        return { files: payload };
+      }
+      return { files: Array.isArray(payload?.files) ? payload.files : [] };
+    },
   });
 
   // Get SharePoint Sites
@@ -164,11 +181,11 @@ export default function CloudIntegrations() {
   });
 
   const handleConnectGoogle = () => {
-    window.location.href = '/api/cloud/auth/google?organizationId=default';
+    window.location.href = `/api/cloud/auth/google?organizationId=${encodeURIComponent(activeOrganizationId)}`;
   };
 
   const handleConnectMicrosoft = () => {
-    window.location.href = '/api/cloud/auth/microsoft?organizationId=default';
+    window.location.href = `/api/cloud/auth/microsoft?organizationId=${encodeURIComponent(activeOrganizationId)}`;
   };
 
   const formatFileSize = (bytes: number): string => {

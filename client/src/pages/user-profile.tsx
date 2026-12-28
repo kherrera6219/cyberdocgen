@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { useAuth } from "@/hooks/useAuth";
+import { useTheme } from "@/contexts/ThemeContext";
 import { useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -18,9 +19,11 @@ import { apiRequest } from "@/lib/queryClient";
 
 export function UserProfile() {
   const { user } = useAuth() as { user: UserType | undefined };
+  const { theme, setTheme } = useTheme();
   const { toast } = useToast();
   const [, setLocation] = useLocation();
   const [isEditing, setIsEditing] = useState(false);
+  const [emailNotifications, setEmailNotifications] = useState("important");
   const queryClient = useQueryClient();
   
   const [formData, setFormData] = useState({
@@ -47,11 +50,11 @@ export function UserProfile() {
 
   const updateUserMutation = useMutation({
     mutationFn: async (data: typeof formData) => {
-      const res = await apiRequest("PATCH", "/api/user", data);
-      return await res.json();
+      return await apiRequest("PATCH", "/api/profile/me", data);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/user"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/profile/me"] });
       toast({
         title: "Profile Updated",
         description: "Your profile information has been saved successfully.",
@@ -264,7 +267,14 @@ export function UserProfile() {
             <CardContent className="space-y-4 p-4 sm:p-6 pt-0">
               <div>
                 <Label className="text-xs sm:text-sm">Theme Preference</Label>
-                <Select defaultValue="system">
+                <Select
+                  value={theme}
+                  onValueChange={(value) => {
+                    if (value === "light" || value === "dark" || value === "system") {
+                      setTheme(value);
+                    }
+                  }}
+                >
                   <SelectTrigger className="mt-1">
                     <SelectValue />
                   </SelectTrigger>
@@ -278,7 +288,18 @@ export function UserProfile() {
 
               <div>
                 <Label className="text-xs sm:text-sm">Email Notifications</Label>
-                <Select defaultValue="important">
+                <Select
+                  value={emailNotifications}
+                  onValueChange={(value) => {
+                    setEmailNotifications(value);
+                    void apiRequest("PATCH", "/api/profile/me/notifications", {
+                      emailNotifications: value !== "none",
+                      frequency: value,
+                    }).catch(() => {
+                      // Non-blocking preference sync
+                    });
+                  }}
+                >
                   <SelectTrigger className="mt-1">
                     <SelectValue />
                   </SelectTrigger>

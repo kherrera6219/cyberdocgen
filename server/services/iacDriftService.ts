@@ -64,6 +64,11 @@ const SENSITIVE_KEY_PATTERNS = [
 ] as const;
 
 const MAX_SANITIZE_DEPTH = 50;
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isUnsafeObjectKey(key: string): boolean {
+  return FORBIDDEN_PROTO_KEYS.has(key);
+}
 
 function isSensitiveAttributeKey(key: string): boolean {
   const lower = key.toLowerCase();
@@ -71,7 +76,7 @@ function isSensitiveAttributeKey(key: string): boolean {
 }
 
 /**
- * Recursively strips sensitive keys from parsed Terraform state / HCL attributes
+ * Recursively strips sensitive and prototype-pollution keys from parsed Terraform state / HCL attributes
  * so plaintext cloud credentials are never retained in memory, returned, or persisted.
  */
 function stripSensitiveAttributes<T>(value: T, depth: number = 0): T {
@@ -83,14 +88,14 @@ function stripSensitiveAttributes<T>(value: T, depth: number = 0): T {
     return value.map((item) => stripSensitiveAttributes(item, depth + 1)) as unknown as T;
   }
 
-  const sanitized: Record<string, any> = {};
+  const sanitizedEntries: Array<[string, unknown]> = [];
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (isSensitiveAttributeKey(key)) {
+    if (isUnsafeObjectKey(key) || isSensitiveAttributeKey(key)) {
       continue;
     }
-    sanitized[key] = stripSensitiveAttributes(val, depth + 1);
+    sanitizedEntries.push([key, stripSensitiveAttributes(val, depth + 1)]);
   }
-  return sanitized as T;
+  return Object.fromEntries(sanitizedEntries) as T;
 }
 
 export class IacDriftService {
@@ -116,8 +121,7 @@ export class IacDriftService {
           : "gcp";
 
         if (Array.isArray(res.instances)) {
-          for (let i = 0; i < res.instances.length; i++) {
-            const inst = res.instances[i];
+          for (const [i, inst] of res.instances.entries()) {
             const rawAttrs = inst?.attributes && typeof inst.attributes === "object" ? inst.attributes : {};
             const sanitizedAttrs = stripSensitiveAttributes<Record<string, any>>(rawAttrs);
 
@@ -152,28 +156,30 @@ export class IacDriftService {
       const name = match[2];
       const body = match[3];
 
-      const attributes: Record<string, any> = {};
+      const attributeMap = new Map<string, unknown>();
 
-      // Basic regex attribute extraction (skip sensitive keys immediately)
+      // Basic regex attribute extraction (skip prototype-pollution & sensitive keys immediately)
       const lines = body.split("\n");
       for (const line of lines) {
         const parts = line.split("=");
         if (parts.length >= 2) {
           const key = parts[0].trim();
           const val = parts.slice(1).join("=").trim().replace(/[",]/g, "");
-          if (key && val && !isSensitiveAttributeKey(key)) {
-            attributes[key] = val;
+          if (key && val && !isUnsafeObjectKey(key) && !isSensitiveAttributeKey(key)) {
+            attributeMap.set(key, val);
           }
         }
       }
 
       // Check specific flags in body
       if (body.includes("encrypted = true") || body.includes("sse_algorithm")) {
-        attributes.encrypted = true;
+        attributeMap.set("encrypted", true);
       }
       if (body.includes("0.0.0.0/0")) {
-        attributes.has_open_ingress = true;
+        attributeMap.set("has_open_ingress", true);
       }
+
+      const attributes: Record<string, any> = Object.fromEntries(attributeMap);
 
       resources.push({
         id: `${type}.${name}`,

@@ -125,12 +125,22 @@ export class AdobeIntegrationService {
         )
       );
 
-      this.accessToken = response.data.access_token;
+      const accessToken = response.data?.access_token;
+      if (typeof accessToken !== 'string' || accessToken.trim().length === 0) {
+        throw new AppError('Adobe OAuth response missing access_token', 503);
+      }
+
+      const expiresInSeconds =
+        typeof response.data?.expires_in === 'number' && Number.isFinite(response.data.expires_in)
+          ? response.data.expires_in
+          : 3600;
+
+      this.accessToken = accessToken;
       // Subtract 60 seconds from expiry for buffer
-      this.tokenExpiresAt = new Date(Date.now() + (response.data.expires_in - 60) * 1000);
+      this.tokenExpiresAt = new Date(Date.now() + Math.max(60, expiresInSeconds - 60) * 1000);
 
       logger.info('Adobe IO token exchange successful');
-      return this.accessToken!;
+      return accessToken;
     } catch (error: any) {
       if (error instanceof AppError) throw error;
       logger.error('Failed to exchange Adobe token', { error: error.message, data: error.response?.data });
@@ -174,7 +184,11 @@ export class AdobeIntegrationService {
         )
       );
 
-      return response.data.id;
+      const agreementId = response.data?.id;
+      if (typeof agreementId !== 'string' || agreementId.trim().length === 0) {
+        throw new AppError('Adobe Sign response missing agreement id', 502);
+      }
+      return agreementId;
     } catch (error: any) {
       if (error instanceof AppError) {
         throw error;

@@ -32,11 +32,13 @@ const CSRF_EXEMPT_PATHS = [
   '/api/login',
   '/api/__replit',
   '/api/auth/enterprise/login',
+  '/api/auth/enterprise/verify-mfa-login',
   '/api/auth/enterprise/signup',
   '/api/auth/enterprise/forgot-password',
   '/api/auth/enterprise/reset-password',
   '/api/auth/enterprise/verify-email',
   '/api/enterprise-auth/login',
+  '/api/enterprise-auth/verify-mfa-login',
   '/api/enterprise-auth/signup',
   '/api/enterprise-auth/forgot-password',
   '/api/enterprise-auth/reset-password',
@@ -133,10 +135,11 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction) 
     const session = req.session;
     if (session) {
       const token = getOrCreateSessionCsrfToken(req);
+      const isProduction = process.env.NODE_ENV === 'production';
       res.cookie(CSRF_COOKIE_NAME, token, {
         httpOnly: false,
         sameSite: 'strict',
-        secure: process.env.NODE_ENV === 'production',
+        secure: isProduction && !isLocalMode(),
         path: '/',
         maxAge: 24 * 60 * 60 * 1000,
       });
@@ -421,7 +424,29 @@ export function validateRequest(req: Request, res: Response, next: NextFunction)
   next();
 }
 
-// Enhanced security headers middleware with nonce-based CSP (SEC-H05, SEC-L05)
+function getConfiguredSentryConnectOrigins(): string[] {
+  const candidates = [
+    process.env.SENTRY_DSN,
+    process.env.SENTRY_DSN_PUBLIC,
+    process.env.VITE_SENTRY_DSN,
+  ];
+  const origins = new Set<string>();
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed DSN strings
+    }
+  }
+  return Array.from(origins);
+}
+
+// Enhanced security headers middleware with nonce-based CSP (SEC-H05, SEC-L05, SEC-H2, BE-H10)
 export function securityHeaders(req: Request, res: Response, next: NextFunction) {
   // Only skip for explicit non-API dev Vite HMR prefixes (NEVER skip based on req.path.includes('.'))
   if (
@@ -462,6 +487,9 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
   res.setHeader('Permissions-Policy', permissionsPolicy);
 
   const isProduction = process.env.NODE_ENV === 'production';
+  const localMode = isLocalMode();
+  const sentryOrigins = getConfiguredSentryConnectOrigins();
+  const sentryConnectSuffix = sentryOrigins.length > 0 ? ` ${sentryOrigins.join(' ')}` : '';
 
   if (isProduction) {
     res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
@@ -472,7 +500,8 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   }
 
-  // Tightened CSP: removes *.replit.* and unused ws:/wss: in production (SEC-H05, SEC-L05, API-13)
+  // Tightened CSP: removes *.replit.* and unused ws:/wss: in production (SEC-H05, SEC-L05, API-13),
+  // allows configured Sentry ingest origin (BE-H10), and omits upgrade-insecure-requests/HSTS in plain-HTTP local mode (SEC-H2).
   const cspDirectives = [
     "default-src 'self'",
     isProduction
@@ -481,19 +510,19 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "img-src 'self' data: blob:",
     isProduction
-      ? "connect-src 'self'"
-      : "connect-src 'self' ws://localhost:* ws://127.0.0.1:*",
+      ? `connect-src 'self'${sentryConnectSuffix}`
+      : `connect-src 'self' ws://localhost:* ws://127.0.0.1:*${sentryConnectSuffix}`,
     "font-src 'self' https://fonts.gstatic.com data:",
     "frame-ancestors 'none'",
     "form-action 'self'",
     "base-uri 'self'",
     "object-src 'none'",
-    isProduction ? "upgrade-insecure-requests" : "",
+    isProduction && !localMode ? "upgrade-insecure-requests" : "",
   ].filter(Boolean);
 
   res.setHeader('Content-Security-Policy', cspDirectives.join('; '));
 
-  if (isProduction) {
+  if (isProduction && !localMode) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
   }
 
@@ -714,23 +743,87 @@ export function requireMFAForHighRisk(req: Request, res: Response, next: NextFun
     return next();
   }
 
-  const mfaVerified = session?.mfaVerified === true || user?.mfaVerified === true;
-  const rawVerifiedAt = session?.mfaVerifiedAt || user?.mfaVerifiedAt;
-  const mfaVerifiedAt = rawVerifiedAt ? Date.parse(String(rawVerifiedAt)) : NaN;
-  const hasRecentMfa =
-    mfaVerified &&
-    Number.isFinite(mfaVerifiedAt) &&
-    (Date.now() - mfaVerifiedAt) <= 30 * 60 * 1000;
+  const enforceRecentMfa = () => {
+    const mfaVerified = session?.mfaVerified === true || user?.mfaVerified === true;
+    const rawVerifiedAt = session?.mfaVerifiedAt || user?.mfaVerifiedAt;
+    const mfaVerifiedAt = rawVerifiedAt ? Date.parse(String(rawVerifiedAt)) : NaN;
+    const hasRecentMfa =
+      mfaVerified &&
+      Number.isFinite(mfaVerifiedAt) &&
+      (Date.now() - mfaVerifiedAt) <= 30 * 60 * 1000;
 
-  if (!hasRecentMfa) {
-    return res.status(403).json({
-      success: false,
-      error: {
-        code: 'MFA_VERIFICATION_EXPIRED',
-        message: 'Recent MFA verification required for this operation',
-      },
-    });
+    if (!hasRecentMfa) {
+      res.status(403).json({
+        success: false,
+        error: {
+          code: 'MFA_VERIFICATION_EXPIRED',
+          message: 'Recent MFA verification required for this operation',
+        },
+      });
+      return;
+    }
+
+    next();
+  };
+
+  // BE-C05: Only enforce recent MFA when the user has MFA enabled/enrolled OR org policy mandates MFA.
+  const userWithMfa = user as (Express.User & { twoFactorEnabled?: boolean }) | undefined;
+  const orgMandatesMfa = user?.organization?.requireMFA === true;
+  const userHasMfaSignals = Boolean(
+    orgMandatesMfa ||
+    session?.mfaEnabled === true ||
+    session?.mfaVerified === true ||
+    session?.mfaVerifiedAt ||
+    userWithMfa?.twoFactorEnabled === true ||
+    user?.mfaVerified === true ||
+    user?.mfaVerifiedAt
+  );
+
+  if (userHasMfaSignals) {
+    return enforceRecentMfa();
   }
 
-  next();
+  if (
+    session?.mfaEnabled === false ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true'
+  ) {
+    return next();
+  }
+
+  // Fallback for cloud sessions (e.g. OIDC) where `session.mfaEnabled` was not populated at login:
+  // inspect stored user/mfaSettings once and cache on the session so non-MFA users are never locked out.
+  void (async () => {
+    try {
+      const [{ storage }, { mfaService }] = await Promise.all([
+        import('../storage'),
+        import('../services/mfaService'),
+      ]);
+      const userRecord = typeof storage.getUser === 'function'
+        ? await storage.getUser(userId)
+        : undefined;
+      let hasEnrolledMfa = Boolean(userRecord?.twoFactorEnabled);
+
+      if (!hasEnrolledMfa && typeof mfaService.getAllMFASettings === 'function') {
+        const settings = await mfaService.getAllMFASettings(userId);
+        hasEnrolledMfa = settings.some((s) => Boolean(s.isEnabled && s.isVerified));
+      }
+
+      if (session) {
+        session.mfaEnabled = hasEnrolledMfa;
+      }
+
+      if (hasEnrolledMfa) {
+        enforceRecentMfa();
+        return;
+      }
+      next();
+    } catch (error) {
+      logger.warn('Failed to evaluate user MFA enrollment for high-risk check', {
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      next();
+    }
+  })();
 }

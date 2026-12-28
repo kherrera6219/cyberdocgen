@@ -4,6 +4,9 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Label } from "@/components/ui/label";
 import { Shield, Key, Lock, Monitor, Mail, Smartphone, Calendar, LogOut } from "lucide-react";
+import { useLocation } from "wouter";
+import { apiRequest, clearCsrfTokenCache, queryClient } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 import { formatLocalDate, formatLocalDateTime } from "@/i18n";
 import type { ProfileData } from "@/pages/profile-settings";
 
@@ -12,6 +15,28 @@ interface SecuritySettingsProps {
 }
 
 export function SecuritySettings({ profile }: SecuritySettingsProps) {
+  const [, setLocation] = useLocation();
+  const { toast } = useToast();
+
+  const handleLogoutAll = async () => {
+    try {
+      await apiRequest("/api/auth/enterprise/logout", { method: "POST" });
+    } catch {
+      try {
+        await apiRequest("/api/logout", { method: "POST" });
+      } catch {
+        // Proceed with local cleanup
+      }
+    } finally {
+      clearCsrfTokenCache();
+      queryClient.clear();
+      toast({
+        title: "Signed Out",
+        description: "Your active session has been ended.",
+      });
+      setLocation("/login");
+    }
+  };
   return (
     <div className="space-y-6">
       <Card>
@@ -49,6 +74,7 @@ export function SecuritySettings({ profile }: SecuritySettingsProps) {
             variant={profile?.twoFactorEnabled ? "outline" : "default"}
             className="w-full sm:w-auto"
             data-testid="button-manage-2fa"
+            onClick={() => setLocation("/mfa-setup")}
           >
             <Lock className="h-4 w-4 mr-2" />
             {profile?.twoFactorEnabled ? "Manage 2FA Settings" : "Enable Two-Factor Authentication"}
@@ -144,11 +170,21 @@ export function SecuritySettings({ profile }: SecuritySettingsProps) {
           <Separator />
 
           <div className="flex flex-col sm:flex-row gap-2">
-            <Button variant="outline" data-testid="button-view-sessions">
+            <Button
+              variant="outline"
+              data-testid="button-view-sessions"
+              onClick={() => setLocation("/audit-trail")}
+            >
               <Monitor className="h-4 w-4 mr-2" />
               View Active Sessions
             </Button>
-            <Button variant="outline" data-testid="button-logout-all">
+            <Button
+              variant="outline"
+              data-testid="button-logout-all"
+              onClick={() => {
+                void handleLogoutAll();
+              }}
+            >
               <LogOut className="h-4 w-4 mr-2" />
               Log Out All Devices
             </Button>

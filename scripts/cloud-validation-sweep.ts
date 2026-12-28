@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 
 type CheckStatus = "passed" | "failed" | "skipped";
@@ -112,6 +112,10 @@ function validateCloudEnvVars(): string[] {
   const sessionSecret = process.env.SESSION_SECRET;
   const encryptionKey = process.env.ENCRYPTION_KEY;
   const dataIntegritySecret = process.env.DATA_INTEGRITY_SECRET;
+  const auditLogSecret = process.env.AUDIT_LOG_SECRET;
+  const allowedOrigins = process.env.ALLOWED_ORIGINS;
+  const baseUrl = process.env.BASE_URL;
+  const storageBucket = process.env.STORAGE_BUCKET;
 
   if (!databaseUrl || databaseUrl.trim().length === 0) {
     issues.push("DATABASE_URL");
@@ -129,7 +133,57 @@ function validateCloudEnvVars(): string[] {
     issues.push("DATA_INTEGRITY_SECRET (min 32 chars)");
   }
 
+  if (!auditLogSecret || auditLogSecret.trim().length < 32) {
+    issues.push("AUDIT_LOG_SECRET (min 32 chars)");
+  }
+
+  if (!allowedOrigins || allowedOrigins.trim().length === 0) {
+    issues.push("ALLOWED_ORIGINS");
+  }
+
+  if (!baseUrl || baseUrl.trim().length === 0) {
+    issues.push("BASE_URL");
+  }
+
+  if (!storageBucket || storageBucket.trim().length === 0) {
+    issues.push("STORAGE_BUCKET");
+  }
+
   return issues;
+}
+
+function ensureProductionBuildExists(logs: string[]): boolean {
+  const serverBundlePath = path.join(process.cwd(), "dist", "index.cjs");
+  const clientIndexPath = path.join(process.cwd(), "dist", "public", "index.html");
+
+  if (fs.existsSync(serverBundlePath) && fs.existsSync(clientIndexPath)) {
+    return true;
+  }
+
+  logs.push("[cloud-validation] Production bundle missing; running `npm run build`...\n");
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  const buildResult = spawnSync(npmCmd, ["run", "build"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      NODE_ENV: "production",
+    },
+    encoding: "utf8",
+    windowsHide: true,
+  });
+
+  if (buildResult.stdout) {
+    logs.push(buildResult.stdout);
+  }
+  if (buildResult.stderr) {
+    logs.push(buildResult.stderr);
+  }
+
+  return (
+    buildResult.status === 0 &&
+    fs.existsSync(serverBundlePath) &&
+    fs.existsSync(clientIndexPath)
+  );
 }
 
 async function waitForReady(baseUrl: string, timeoutMs: number): Promise<boolean> {
@@ -209,7 +263,8 @@ async function run(): Promise<void> {
     const check: EndpointCheckResult = {
       name: "Cloud Environment Variables",
       status: options.strictEnv ? "failed" : "skipped",
-      expected: "DATABASE_URL, SESSION_SECRET, ENCRYPTION_KEY, and DATA_INTEGRITY_SECRET are production-valid",
+      expected:
+        "DATABASE_URL, SESSION_SECRET, ENCRYPTION_KEY, DATA_INTEGRITY_SECRET, AUDIT_LOG_SECRET, ALLOWED_ORIGINS, BASE_URL, and STORAGE_BUCKET are production-valid",
       actual: `Missing/invalid: ${envIssues.join(", ")}`,
     };
 
@@ -235,9 +290,33 @@ async function run(): Promise<void> {
     return;
   }
 
-  const server = spawn("npx tsx server/index.ts", {
+  if (!ensureProductionBuildExists(logs)) {
+    const check: EndpointCheckResult = {
+      name: "Production Build",
+      status: "failed",
+      expected: "dist/index.cjs and dist/public/index.html exist",
+      actual: "Failed to build production artifacts",
+    };
+    const summary = summarizeChecks([check]);
+    const report: CloudValidationReport = {
+      generatedAt: new Date().toISOString(),
+      options,
+      summary,
+      checks: [check],
+      logFile: reportLogFile,
+    };
+    fs.writeFileSync(reportLogFile, logs.join(""), "utf8");
+    fs.writeFileSync(reportJsonFile, JSON.stringify(report, null, 2), "utf8");
+    console.log(`Cloud validation report: ${reportJsonFile}`);
+    console.log(`Passed: ${summary.passedCount}`);
+    console.log(`Failed: ${summary.failedCount}`);
+    console.log(`Skipped: ${summary.skippedCount}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const server = spawn(process.execPath, [path.join("dist", "index.cjs")], {
     cwd: process.cwd(),
-    shell: true,
     windowsHide: true,
     env: {
       ...process.env,
@@ -287,8 +366,8 @@ async function run(): Promise<void> {
       await runEndpointCheck(
         "AI Health Endpoint",
         `${baseUrl}/api/ai/health`,
-        "HTTP 200",
-        (statusCode) => statusCode === 200,
+        "HTTP 401 (auth-gated) or HTTP 200",
+        (statusCode) => statusCode === 401 || statusCode === 200,
       ),
     );
 

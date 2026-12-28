@@ -25,11 +25,11 @@ import {
   generationJobCreateSchema,
   paginationQuerySchema,
 } from '../validation/requestSchemas';
-
-/**
- * Active per-job AbortControllers so POST /:id/cancel stops in-flight generation & LLM spend (UX-H2).
- */
-const activeJobControllers = new Map<string, AbortController>();
+import {
+  registerJobController,
+  abortJobController,
+  clearJobController,
+} from './ai/jobAbortRegistry';
 
 const listGenerationJobsQuerySchema = paginationQuerySchema.extend({
   companyProfileId: z.string().min(1).optional(),
@@ -139,10 +139,7 @@ export function registerGenerationJobsRoutes(router: Router) {
         return;
       }
 
-      const controller = activeJobControllers.get(job.id);
-      if (controller && !controller.signal.aborted) {
-        controller.abort(new Error('Cancelled by user'));
-      }
+      abortJobController(job.id, 'Cancelled by user');
 
       const updatedJob = await storage.updateGenerationJob(job.id, {
         status: 'cancelled',
@@ -223,8 +220,7 @@ export function registerGenerateDocumentsRoutes(router: Router) {
 
         res.locals.auditEntityId = job.id;
 
-        const abortController = new AbortController();
-        activeJobControllers.set(job.id, abortController);
+        const abortController = registerJobController(job.id);
         const clientIp = getClientIp(req);
 
         // Background processing with AbortController cancellation & guarded failure status update (EHR-08)
@@ -339,7 +335,7 @@ export function registerGenerateDocumentsRoutes(router: Router) {
               });
             }
           } finally {
-            activeJobControllers.delete(job.id);
+            clearJobController(job.id);
           }
         })();
 

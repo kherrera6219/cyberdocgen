@@ -34,6 +34,7 @@ export interface LocalBackendSecrets {
   encryptionKey: string;
   dataIntegritySecret: string;
   auditLogSecret: string;
+  sessionSecret: string;
   source: 'environment' | 'file' | 'generated';
   path: string;
   migratedFromLegacy?: boolean;
@@ -44,6 +45,7 @@ interface PersistedLocalBackendSecretsV1 {
   encryptionKey: string;
   dataIntegritySecret: string;
   auditLogSecret?: string;
+  sessionSecret?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -53,6 +55,7 @@ interface PersistedLocalBackendSecretsV2 {
   encryptionKey: string;
   dataIntegritySecret: string;
   auditLogSecret: string;
+  sessionSecret?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -254,6 +257,15 @@ function isPersistedSecretsRecord(value: unknown): value is PersistedLocalBacken
     return false;
   }
 
+  if (candidate.sessionSecret !== undefined) {
+    if (
+      typeof candidate.sessionSecret !== 'string'
+      || candidate.sessionSecret.length < SECRET_MIN_LENGTH
+    ) {
+      return false;
+    }
+  }
+
   if (candidate.version === 2) {
     return (
       typeof candidate.auditLogSecret === 'string'
@@ -378,10 +390,12 @@ export function resolveLocalBackendSecrets(
   const rawEnvEncryptionKey = process.env.ENCRYPTION_KEY;
   const rawEnvIntegritySecret = process.env.DATA_INTEGRITY_SECRET;
   const rawEnvAuditLogSecret = process.env.AUDIT_LOG_SECRET;
+  const rawEnvSessionSecret = process.env.SESSION_SECRET;
 
   const envEncryptionKey = normalizeEncryptionKey(rawEnvEncryptionKey);
   const envIntegritySecret = normalizeSecret(rawEnvIntegritySecret);
   const envAuditLogSecret = normalizeSecret(rawEnvAuditLogSecret);
+  const envSessionSecret = normalizeSecret(rawEnvSessionSecret);
 
   if (rawEnvEncryptionKey && !envEncryptionKey) {
     logger?.warn('Ignoring invalid ENCRYPTION_KEY for local desktop runtime; using persisted/generated key');
@@ -392,6 +406,9 @@ export function resolveLocalBackendSecrets(
   if (rawEnvAuditLogSecret && !envAuditLogSecret) {
     logger?.warn('Ignoring invalid AUDIT_LOG_SECRET for local desktop runtime; using persisted/generated secret');
   }
+  if (rawEnvSessionSecret && !envSessionSecret) {
+    logger?.warn('Ignoring invalid SESSION_SECRET for local desktop runtime; using persisted/generated secret');
+  }
 
   const generatedEncryptionKey = !envEncryptionKey && !existing?.encryptionKey;
   const generatedIntegritySecret = !envIntegritySecret && !existing?.dataIntegritySecret;
@@ -401,6 +418,8 @@ export function resolveLocalBackendSecrets(
     envIntegritySecret ?? existing?.dataIntegritySecret ?? crypto.randomBytes(48).toString('hex');
   const auditLogSecret =
     envAuditLogSecret ?? existing?.auditLogSecret ?? crypto.randomBytes(32).toString('hex');
+  const sessionSecret =
+    envSessionSecret ?? existing?.sessionSecret ?? crypto.randomBytes(32).toString('hex');
 
   const nowIso = new Date().toISOString();
   const record: PersistedLocalBackendSecretsV2 = {
@@ -408,6 +427,7 @@ export function resolveLocalBackendSecrets(
     encryptionKey,
     dataIntegritySecret,
     auditLogSecret,
+    sessionSecret,
     createdAt: existing?.createdAt ?? nowIso,
     updatedAt: nowIso,
   };
@@ -418,7 +438,8 @@ export function resolveLocalBackendSecrets(
     || existing.version !== 2
     || existing.encryptionKey !== record.encryptionKey
     || existing.dataIntegritySecret !== record.dataIntegritySecret
-    || existing.auditLogSecret !== record.auditLogSecret;
+    || existing.auditLogSecret !== record.auditLogSecret
+    || existing.sessionSecret !== record.sessionSecret;
 
   if (shouldPersist) {
     persistSecrets(secretsPath, record, safeStorageAdapter, requireSafeStorage, logger);
@@ -445,6 +466,7 @@ export function resolveLocalBackendSecrets(
     encryptionKey,
     dataIntegritySecret,
     auditLogSecret,
+    sessionSecret,
     source,
     path: secretsPath,
     migratedFromLegacy: isLegacyFormat,

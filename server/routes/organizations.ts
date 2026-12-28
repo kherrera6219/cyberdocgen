@@ -14,7 +14,10 @@ import {
 } from '../utils/errorHandling';
 import { auditService, AuditAction } from '../services/auditService';
 import { idempotencyMiddleware } from '../middleware/idempotency';
-import { type MultiTenantRequest } from '../middleware/multiTenant';
+import {
+  invalidateUserOrganizationCache,
+  type MultiTenantRequest,
+} from '../middleware/multiTenant';
 
 export function registerOrganizationsRoutes(router: Router) {
   /**
@@ -70,6 +73,7 @@ export function registerOrganizationsRoutes(router: Router) {
         organizationId: organization.id,
         role: 'owner',
       });
+      invalidateUserOrganizationCache(userId);
 
       await auditService.logAction({
         action: AuditAction.CREATE,

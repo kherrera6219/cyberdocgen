@@ -165,6 +165,16 @@ export default function AIDocGenerator() {
     };
   }, []);
 
+  const initialFrameworks = (() => {
+    if (typeof window === "undefined") return [];
+    const params = new URLSearchParams(window.location.search);
+    const fw = params.get("framework")?.trim().toLowerCase();
+    if (!fw) return [];
+    if (fw === "nist" || fw === "nist-csf" || fw === "nist-800-53") return ["nist-csf"];
+    if (FRAMEWORKS.some((item) => item.id === fw)) return [fw];
+    return [];
+  })();
+
   const form = useForm<FormData>({
     resolver: zodResolver(formSchema),
     defaultValues: {
@@ -175,7 +185,7 @@ export default function AIDocGenerator() {
       cloudProviders: [],
       dataClassification: "",
       businessApplications: "",
-      frameworks: [],
+      frameworks: initialFrameworks,
       soc2TrustPrinciples: [],
       fedRampLevel: "",
     },
@@ -197,7 +207,7 @@ export default function AIDocGenerator() {
     queryKey: ["/api/documents", "ai-generated", jobId],
     enabled: !!jobId && jobStatus?.status === "completed",
     queryFn: async () => {
-      const docs = await apiRequest("/api/documents?aiGenerated=true");
+      const docs = await apiRequest("/api/documents?aiGenerated=true&includeContent=true");
       const list = docs?.data ?? (Array.isArray(docs) ? docs : []);
       return list.slice(-10);
     },
@@ -208,23 +218,27 @@ export default function AIDocGenerator() {
       abortControllerRef.current?.abort();
       abortControllerRef.current = new AbortController();
 
-      return apiRequest("/api/ai/generate-compliance-docs", "POST", {
-        companyInfo: {
-          companyName: data.companyName,
-          industry: data.industry,
-          companySize: data.companySize,
-          headquarters: data.headquarters,
-          cloudProviders: data.cloudProviders,
-          dataClassification: data.dataClassification,
-          businessApplications: data.businessApplications,
+      return apiRequest("/api/ai/generate-compliance-docs", {
+        method: "POST",
+        signal: abortControllerRef.current.signal,
+        body: {
+          companyInfo: {
+            companyName: data.companyName,
+            industry: data.industry,
+            companySize: data.companySize,
+            headquarters: data.headquarters,
+            cloudProviders: data.cloudProviders,
+            dataClassification: data.dataClassification,
+            businessApplications: data.businessApplications,
+          },
+          frameworks: data.frameworks,
+          soc2Options: data.soc2TrustPrinciples?.length ? {
+            trustPrinciples: data.soc2TrustPrinciples,
+          } : undefined,
+          fedrampOptions: data.fedRampLevel ? {
+            impactLevel: data.fedRampLevel,
+          } : undefined,
         },
-        frameworks: data.frameworks,
-        soc2Options: data.soc2TrustPrinciples?.length ? {
-          trustPrinciples: data.soc2TrustPrinciples,
-        } : undefined,
-        fedrampOptions: data.fedRampLevel ? {
-          impactLevel: data.fedRampLevel,
-        } : undefined,
       });
     },
     onSuccess: (response) => {

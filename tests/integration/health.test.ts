@@ -1,7 +1,16 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import request from "supertest";
 import express from "express";
 import { healthCheckHandler, readinessCheckHandler, livenessCheckHandler } from "../../server/utils/health";
+import healthRoutes from "../../server/routes/health";
+
+vi.mock("../../server/replitAuth", () => ({
+  isAuthenticated: (req: any, _res: any, next: any) => {
+    req.user = { claims: { sub: "user-1" }, id: "user-1" };
+    next();
+  },
+  requireSystemAdmin: () => (_req: any, _res: any, next: any) => next(),
+}));
 
 describe("Health Check Endpoints", () => {
   let app: express.Application;
@@ -12,6 +21,7 @@ describe("Health Check Endpoints", () => {
     app.get("/health", healthCheckHandler);
     app.get("/ready", readinessCheckHandler);
     app.get("/live", livenessCheckHandler);
+    app.use("/api/health", healthRoutes);
   });
 
   describe("GET /health", () => {
@@ -126,6 +136,18 @@ describe("Health Check Endpoints", () => {
         expect([200, 503]).toContain(response.status);
         expect(response.body).toHaveProperty("status");
       });
+    });
+  });
+
+  describe("POST /api/health/metrics telemetry allowlist (BE-C02)", () => {
+    it("rejects internal system event types such as auditor_comment and dsar_deletion_request with 400", async () => {
+      for (const forbiddenEvent of ["auditor_comment", "dsar_deletion_request", "arbitrary_event"]) {
+        const response = await request(app)
+          .post("/api/health/metrics")
+          .send({ eventType: forbiddenEvent, eventData: { injected: true } });
+
+        expect(response.status).toBe(400);
+      }
     });
   });
 });

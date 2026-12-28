@@ -11,40 +11,24 @@
  * - Cache management
  */
 
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const CACHE_NAME = `cyberdocgen-${CACHE_VERSION}`;
-const STATIC_CACHE = `static-${CACHE_VERSION}`;
-const DYNAMIC_CACHE = `dynamic-${CACHE_VERSION}`;
-const API_CACHE = `api-${CACHE_VERSION}`;
+const STATIC_CACHE = `cyberdocgen-static-${CACHE_VERSION}`;
+const DYNAMIC_CACHE = `cyberdocgen-dynamic-${CACHE_VERSION}`;
+const ACTIVE_CACHES = new Set([CACHE_NAME, STATIC_CACHE, DYNAMIC_CACHE]);
 
-// Assets to precache
+// Assets to precache (only verified existing static assets)
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
   '/offline.html',
   '/manifest.json',
-  '/favicon.ico',
 ];
-
-// Cache strategies
-const CACHE_STRATEGIES = {
-  CACHE_FIRST: 'cache-first',        // Static assets (images, fonts, CSS, JS)
-  NETWORK_FIRST: 'network-first',    // API calls, dynamic content
-  STALE_WHILE_REVALIDATE: 'stale-while-revalidate', // CSS, JS updates
-};
 
 // Cache size limits
 const CACHE_LIMITS = {
   [STATIC_CACHE]: 100,
   [DYNAMIC_CACHE]: 50,
-  [API_CACHE]: 30,
-};
-
-// Cache expiration times (in seconds)
-const CACHE_EXPIRATION = {
-  [STATIC_CACHE]: 7 * 24 * 60 * 60,  // 7 days
-  [DYNAMIC_CACHE]: 24 * 60 * 60,     // 1 day
-  [API_CACHE]: 5 * 60,                // 5 minutes
 };
 
 /**
@@ -81,12 +65,13 @@ self.addEventListener('activate', (event) => {
         return Promise.all(
           cacheNames
             .filter((cacheName) => {
-              // Delete old caches that don't match current version
-              return cacheName.startsWith('cyberdocgen-') &&
-                     cacheName !== CACHE_NAME &&
-                     cacheName !== STATIC_CACHE &&
-                     cacheName !== DYNAMIC_CACHE &&
-                     cacheName !== API_CACHE;
+              // Prune all legacy and outdated caches including old static-*, dynamic-*, api-*, and cyberdocgen-* caches
+              const isManagedCache =
+                cacheName.startsWith('cyberdocgen-') ||
+                cacheName.startsWith('static-') ||
+                cacheName.startsWith('dynamic-') ||
+                cacheName.startsWith('api-');
+              return isManagedCache && !ACTIVE_CACHES.has(cacheName);
             })
             .map((cacheName) => {
               console.log('[SW] Deleting old cache:', cacheName);
@@ -165,29 +150,13 @@ async function handleNavigationRequest(request) {
 
 /**
  * Handle API requests
- * Strategy: Network-first with short-lived cache
+ * Security policy: NEVER cache authenticated /api/* responses in CacheStorage.
  */
 async function handleApiRequest(request) {
-  const cache = await caches.open(API_CACHE);
-
   try {
-    const networkResponse = await fetch(request);
-
-    // Only cache successful GET requests
-    if (networkResponse.ok && request.method === 'GET') {
-      cache.put(request, networkResponse.clone());
-      await limitCacheSize(API_CACHE, CACHE_LIMITS[API_CACHE]);
-    }
-
-    return networkResponse;
+    return await fetch(request);
   } catch (error) {
-    console.log('[SW] API network failed, checking cache');
-
-    const cachedResponse = await cache.match(request);
-    if (cachedResponse) {
-      console.log('[SW] Serving cached API response');
-      return cachedResponse;
-    }
+    console.log('[SW] API network failed (not serving cached API data)');
 
     // Return offline response for API
     return new Response(
@@ -197,7 +166,7 @@ async function handleApiRequest(request) {
       }),
       {
         status: 503,
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
       }
     );
   }

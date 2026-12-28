@@ -35,6 +35,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Build production bundle
+        run: npm run build
+        env:
+          NODE_ENV: production
+
       - name: Run cloud validation sweep
         env:
           LOCAL_SERVER: "true"
@@ -45,6 +50,7 @@ jobs:
           AUDIT_LOG_SECRET: ${{ secrets.AUDIT_LOG_SECRET }}
           ALLOWED_ORIGINS: ${{ secrets.ALLOWED_ORIGINS }}
           BASE_URL: ${{ secrets.BASE_URL }}
+          STORAGE_BUCKET: ${{ secrets.STORAGE_BUCKET || 'cyberdocgen-ci-validation-bucket' }}
         run: npm run cloud:validate:strict -- --timeout-ms=${{ inputs.timeout_ms }}
 
       - name: Upload cloud validation reports

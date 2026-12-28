@@ -3,8 +3,7 @@ import { drizzle as drizzlePglite, type PgliteDatabase } from "drizzle-orm/pglit
 import { drizzle as drizzlePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { PGlite } from "@electric-sql/pglite";
 import { vector } from "@electric-sql/pglite/vector";
-import pg from "pg";
-import type { Pool as PgPool } from "pg";
+import pg, { type Pool as PgPool } from "pg";
 import path from "path";
 import fs from "fs";
 import os from "os";
@@ -132,7 +131,7 @@ export const db: DbInstance = new Proxy({} as DbInstance, {
         "[DB] Database accessed before initialization. Call getDbAsync() or providers.db.connect() first."
       );
     }
-    return (instance as unknown as Record<PropertyKey, unknown>)[prop];
+    return Reflect.get(instance as object, prop, instance);
   },
 });
 
@@ -627,23 +626,43 @@ export async function executeWithRetry<T>(
 export async function closeDatabaseConnections(): Promise<void> {
   initPromise = null;
 
+  const poolsToClose = new Set<PgPool>();
   if (pool) {
-    const closingPool = pool;
-    pool = null;
+    poolsToClose.add(pool);
+  }
+  const registeredPool = getActivePostgresPool()?.pool;
+  if (registeredPool) {
+    poolsToClose.add(registeredPool);
+  }
+  pool = null;
+
+  for (const closingPool of poolsToClose) {
     _db = null;
     clearActivePostgresPool(closingPool);
     await closingPool.end();
     logger.info("[Postgres] Connection pool closed gracefully");
   }
 
+  const pglitesToClose = new Set<PGlite>();
   if (pgInstance) {
-    const closingPg = pgInstance;
-    pgInstance = null;
+    pglitesToClose.add(pgInstance);
+  }
+  const registeredPglite = getActivePglite()?.instance;
+  if (registeredPglite) {
+    pglitesToClose.add(registeredPglite);
+  }
+  pgInstance = null;
+
+  for (const closingPg of pglitesToClose) {
     _db = null;
     clearActivePglite(closingPg);
-    await closingPg.close();
+    if (!(closingPg as unknown as { closed?: boolean }).closed) {
+      await closingPg.close();
+    }
     logger.info("[PGlite] Connection closed gracefully");
   }
+
+  _db = null;
 }
 
 export function getLocalDatabasePath(): string {

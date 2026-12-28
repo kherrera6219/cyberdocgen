@@ -1,7 +1,16 @@
-import Anthropic from '@anthropic-ai/sdk';
-import OpenAI from "openai";
 import { logger } from "../utils/logger";
 import { getAnthropicClient, getOpenAIClient } from "./aiClients";
+
+function extractAnthropicText(
+  content: ReadonlyArray<{ type?: string; text?: string }> | undefined
+): string {
+  if (!Array.isArray(content)) return "";
+  const textBlock = content.find(
+    (block): block is { type: "text"; text: string } =>
+      block?.type === "text" && typeof block.text === "string"
+  );
+  return textBlock?.text ?? "";
+}
 
 export interface QualityMetric {
   name: string;
@@ -97,9 +106,12 @@ Be specific and actionable in feedback.`;
         }]
       });
 
-      const resultText = (response.content[0] as any).text;
+      const resultText = extractAnthropicText(response.content);
       
       try {
+        if (!resultText) {
+          return this.parseQualityAnalysis("", framework);
+        }
         return JSON.parse(resultText);
       } catch {
         return this.parseQualityAnalysis(resultText, framework);
@@ -147,7 +159,7 @@ Return JSON with numeric scores for each dimension.`;
         max_tokens: 500
       });
 
-      return JSON.parse(response.choices[0].message.content || "{}") as ContentAnalysis;
+      return JSON.parse(response.choices?.[0]?.message?.content || "{}") as ContentAnalysis;
     } catch (error) {
       logger.error("Content structure analysis failed:", error);
       return {
@@ -197,9 +209,12 @@ Return JSON with:
         }]
       });
 
-      const resultText = (response.content[0] as any).text;
+      const resultText = extractAnthropicText(response.content);
       
       try {
+        if (!resultText) {
+          throw new Error("Empty Anthropic alignment response");
+        }
         return JSON.parse(resultText);
       } catch {
         return {
@@ -274,7 +289,7 @@ Focus on high-impact, practical improvements.`;
         max_tokens: 1500
       });
 
-      return JSON.parse(response.choices[0].message.content || "{}");
+      return JSON.parse(response.choices?.[0]?.message?.content || "{}");
     } catch (error) {
       logger.error("Improvement plan generation failed:", error);
       throw new Error("Failed to generate improvement plan");

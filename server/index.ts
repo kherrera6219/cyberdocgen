@@ -15,7 +15,11 @@ import { logger } from "./utils/logger";
 registerProcessLifecycleHandlers();
 
 const app = createApp();
-const runStandaloneServer = !isFirebaseFunctionsRuntime() && process.env.NODE_ENV !== "test";
+const isVitest = process.env.VITEST === "true";
+const runStandaloneServer =
+  !isFirebaseFunctionsRuntime() &&
+  !isVitest &&
+  (process.env.LOCAL_SERVER === "true" || process.env.NODE_ENV !== "test");
 
 const initializationPromise = initializeApp(app, {
   serveClient: runStandaloneServer,
