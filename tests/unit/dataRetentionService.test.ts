@@ -3,6 +3,12 @@ import { DataRetentionService } from "../../server/services/dataRetentionService
 import { db } from "../../server/db";
 import { logger } from "../../server/utils/logger";
 
+const mockObjectStorage = vi.hoisted(() => ({
+  uploadFileFromBytes: vi.fn(),
+  deleteDocument: vi.fn(),
+  deleteObject: vi.fn(),
+}));
+
 const mockDb = vi.hoisted(() => {
   const chain: any = {
     select: vi.fn(() => chain),
@@ -10,6 +16,7 @@ const mockDb = vi.hoisted(() => {
     update: vi.fn(() => chain),
     delete: vi.fn(() => chain),
     from: vi.fn(() => chain),
+    innerJoin: vi.fn(() => chain),
     where: vi.fn(() => chain),
     limit: vi.fn(() => Promise.resolve([])),
     values: vi.fn(() => chain),
@@ -21,6 +28,10 @@ const mockDb = vi.hoisted(() => {
 
 vi.mock("../../server/db", () => ({
   db: mockDb,
+}));
+
+vi.mock("../../server/services/objectStorageService", () => ({
+  objectStorageService: mockObjectStorage,
 }));
 
 vi.mock("../../server/utils/logger", () => ({
@@ -42,12 +53,16 @@ vi.mock("../../shared/schema", () => ({
     updatedAt: "updatedAt",
     lastEnforcedAt: "lastEnforcedAt",
   },
-  documents: { id: "id", companyProfileId: "companyProfileId", createdAt: "createdAt" },
+  documents: { id: "id", organizationId: "organizationId", companyProfileId: "companyProfileId", createdAt: "createdAt" },
   companyProfiles: { id: "id", organizationId: "organizationId" },
   aiGuardrailsLogs: { organizationId: "organizationId", createdAt: "createdAt" },
   auditLogs: { organizationId: "organizationId", timestamp: "timestamp" },
-  cloudFiles: { organizationId: "organizationId", createdAt: "createdAt" },
-  documentVersions: { id: "id", documentId: "documentId", createdAt: "createdAt" },
+  cloudFiles: { id: "id", organizationId: "organizationId", filePath: "filePath", createdAt: "createdAt" },
+  documentVersions: { id: "id", organizationId: "organizationId", documentId: "documentId", createdAt: "createdAt" },
+  documentEmbeddings: { documentId: "documentId", evidenceId: "evidenceId" },
+  userSessions: { id: "id", expiresAt: "expiresAt" },
+  passwordResetTokens: { id: "id", expiresAt: "expiresAt" },
+  emailVerificationTokens: { id: "id", expiresAt: "expiresAt" },
 }));
 
 vi.mock("drizzle-orm", () => ({
@@ -69,11 +84,18 @@ describe("DataRetentionService", () => {
     mockDb.update.mockReturnValue(mockDb);
     mockDb.delete.mockReturnValue(mockDb);
     mockDb.from.mockReturnValue(mockDb);
+    mockDb.innerJoin.mockReturnValue(mockDb);
     mockDb.where.mockReturnValue(mockDb);
     mockDb.limit.mockResolvedValue([]);
     mockDb.values.mockReturnValue(mockDb);
     mockDb.set.mockReturnValue(mockDb);
     mockDb.returning.mockResolvedValue([]);
+    mockObjectStorage.uploadFileFromBytes.mockResolvedValue({
+      success: true,
+      path: "archives/org-1/export.jsonl",
+    });
+    mockObjectStorage.deleteDocument.mockResolvedValue({ success: true });
+    mockObjectStorage.deleteObject.mockResolvedValue({ success: true });
   });
 
   it("creates a policy with defaults", async () => {
@@ -177,15 +199,12 @@ describe("DataRetentionService", () => {
   it.each([
     "documents",
     "ai_guardrails_logs",
-    "audit_logs",
     "cloud_files",
     "document_versions",
   ])(
     "enforces %s policy and deletes expired records when deleteAfterExpiry=true",
     async (dataType) => {
-      mockDb.where
-        .mockResolvedValueOnce([{ id: "old-1" }, { id: "old-2" }])
-        .mockResolvedValueOnce({ rowCount: 2 });
+      mockDb.where.mockResolvedValueOnce([{ id: "old-1" }, { id: "old-2" }]);
 
       const result = await (service as any).enforcePolicyForDataType({
         id: "policy-1",
@@ -194,12 +213,38 @@ describe("DataRetentionService", () => {
         dataType,
         retentionDays: 30,
         deleteAfterExpiry: true,
+        archiveBeforeDelete: false,
       });
 
       expect(result).toEqual({ archived: 0, deleted: 2 });
       expect(db.delete).toHaveBeenCalled();
     }
   );
+
+  it("archives audit_logs without hard-deleting even when deleteAfterExpiry=true (CMP-C04)", async () => {
+    mockDb.where.mockResolvedValueOnce([
+      { id: "audit-1", action: "create" },
+      { id: "audit-2", action: "update" },
+    ]);
+
+    const result = await (service as any).enforcePolicyForDataType({
+      id: "policy-audit",
+      organizationId: "org-1",
+      policyName: "audit_logs policy",
+      dataType: "audit_logs",
+      retentionDays: 30,
+      deleteAfterExpiry: true,
+      archiveBeforeDelete: true,
+    });
+
+    expect(result).toEqual({ archived: 2, deleted: 0 });
+    expect(db.delete).not.toHaveBeenCalled();
+    expect(mockObjectStorage.uploadFileFromBytes).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("Audit log hard-deletion blocked"),
+      expect.objectContaining({ organizationId: "org-1" })
+    );
+  });
 
   it("enforces policy with archive mode (deleteAfterExpiry=false)", async () => {
     mockDb.where.mockResolvedValueOnce([{ id: "old-1" }]);
@@ -211,9 +256,11 @@ describe("DataRetentionService", () => {
       dataType: "documents",
       retentionDays: 30,
       deleteAfterExpiry: false,
+      archiveBeforeDelete: true,
     });
 
     expect(result).toEqual({ archived: 1, deleted: 0 });
+    expect(mockObjectStorage.uploadFileFromBytes).toHaveBeenCalledTimes(2);
     expect(db.delete).not.toHaveBeenCalled();
   });
 
@@ -260,13 +307,13 @@ describe("DataRetentionService", () => {
   it("updates policy status and wraps errors", async () => {
     mockDb.where.mockResolvedValueOnce({ rowCount: 1 });
     await expect(
-      service.updatePolicyStatus("policy-1", "inactive")
+      service.updatePolicyStatus("policy-1", "inactive", "org-1")
     ).resolves.toBeUndefined();
 
     mockDb.update.mockImplementationOnce(() => {
       throw new Error("update failed");
     });
-    await expect(service.updatePolicyStatus("policy-1", "active")).rejects.toThrow(
+    await expect(service.updatePolicyStatus("policy-1", "active", "org-1")).rejects.toThrow(
       "Failed to update policy status: update failed"
     );
   });
@@ -276,7 +323,7 @@ describe("DataRetentionService", () => {
       .spyOn(service, "updatePolicyStatus")
       .mockResolvedValueOnce(undefined);
 
-    await service.deletePolicy("policy-1");
-    expect(statusSpy).toHaveBeenCalledWith("policy-1", "inactive");
+    await service.deletePolicy("policy-1", "org-1");
+    expect(statusSpy).toHaveBeenCalledWith("policy-1", "inactive", "org-1");
   });
 });

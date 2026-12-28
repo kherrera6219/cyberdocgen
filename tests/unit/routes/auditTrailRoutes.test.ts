@@ -7,10 +7,14 @@ const getAuditLogsMock = vi.hoisted(() => vi.fn());
 const logActionMock = vi.hoisted(() => vi.fn());
 const getAuditStatsMock = vi.hoisted(() => vi.fn());
 const getAuditByIdMock = vi.hoisted(() => vi.fn());
+const verifyChainMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../../../server/replitAuth", () => ({
   isAuthenticated: (_req: any, _res: any, next: any) => next(),
   getRequiredUserId: getRequiredUserIdMock,
+  getUserId: getRequiredUserIdMock,
+  requireOrganizationRole: vi.fn(() => (_req: any, _res: any, next: any) => next()),
+  requireSystemAdmin: vi.fn(() => (_req: any, _res: any, next: any) => next()),
 }));
 
 vi.mock("../../../server/services/auditService", () => ({
@@ -19,6 +23,7 @@ vi.mock("../../../server/services/auditService", () => ({
     logAction: logActionMock,
     getAuditStats: getAuditStatsMock,
     getAuditById: getAuditByIdMock,
+    verifyChain: verifyChainMock,
   },
 }));
 

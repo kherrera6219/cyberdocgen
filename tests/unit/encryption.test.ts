@@ -269,7 +269,7 @@ describe('EncryptionService', () => {
       expect(isValid).toBe(true);
     });
 
-    it('generates sealed hardware signature envelope in TPM mode', async () => {
+    it('generates software HMAC attestation envelope when TPM mode is requested without HSM', async () => {
       const signedAt = new Date().toISOString();
       process.env.TPM_ATTESTATION = 'true';
 
@@ -277,7 +277,7 @@ describe('EncryptionService', () => {
 
       expect(envelope.algorithm).toBe('sha256-hmac');
       expect(envelope.tpmAttestation).toBeDefined();
-      expect(envelope.tpmAttestation).toMatch(/^HardwareSealed:[0-9a-f]{64}$/);
+      expect(envelope.tpmAttestation).toMatch(/^SoftwareHMAC:[0-9a-f]{64}$/);
 
       const isValid = await encryptionService.verifySignatureEnvelope(userId, docId, signedAt, envelope);
       expect(isValid).toBe(true);

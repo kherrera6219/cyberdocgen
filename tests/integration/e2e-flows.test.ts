@@ -85,13 +85,8 @@ describe('E2E Flow Tests', () => {
         });
       });
 
-      it('should return AI service health status', async () => {
-        const response = await request(app)
-          .get('/api/ai/health')
-          .expect(200);
-
-        expect(response.body).toHaveProperty('status');
-        expect(response.body).toHaveProperty('models');
+      it('should require authentication for AI service health status', async () => {
+        await expectAuthRequired(app, 'get', '/api/ai/health');
       });
     });
 
@@ -110,18 +105,16 @@ describe('E2E Flow Tests', () => {
     });
 
     describe('Control Approvals', () => {
-      it('should require authentication to list pending approvals', async () => {
-        // Route may return 500 if database tables are missing in test environment
+      it('should require authentication to list pending approvals (never 500)', async () => {
         const response = await request(app).get('/api/controls/approvals');
-        expect([401, 403, 500]).toContain(response.status);
+        expect([401, 403]).toContain(response.status);
       });
 
-      it('should require authentication to approve a control', async () => {
-        // Route may return 500 if database tables are missing in test environment
+      it('should require authentication to approve a control (never 500)', async () => {
         const response = await request(app)
           .post('/api/controls/1/approve')
           .send({ approved: true, comments: 'Approved after review' });
-        expect([401, 403, 500]).toContain(response.status);
+        expect([401, 403]).toContain(response.status);
       });
     });
   });

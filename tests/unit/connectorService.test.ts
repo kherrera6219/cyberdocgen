@@ -58,6 +58,12 @@ vi.mock("../../server/services/auditService", () => ({
 
 vi.mock("../../server/services/encryption", () => ({
   encryptionService: {
+    encryptSensitiveField: vi.fn().mockResolvedValue({
+      encryptedValue: "enc-secret",
+      iv: "iv-hex",
+      authTag: "tag-hex",
+      encryptionVersion: 2,
+    }),
     decryptSensitiveField: vi.fn().mockResolvedValue("access-token"),
   },
   DataClassification: {
@@ -376,6 +382,8 @@ describe("connectorService config management", () => {
   });
 
   it("creates configs and redacts secrets in returned scope config", async () => {
+    // Org-scoped cloud integration ownership check
+    mockedDbFns.whereMock.mockResolvedValueOnce([{ id: "int-1" }]);
     mockedDbFns.insertReturningMock.mockResolvedValueOnce([
       {
         id: "cfg-10",
@@ -385,7 +393,7 @@ describe("connectorService config management", () => {
         connectorType: "jira",
         scopeConfig: {
           baseUrl: "https://jira.example.com",
-          apiToken: "super-secret-token",
+          apiToken: { encryptedValue: "enc-secret", iv: "iv-hex", authTag: "tag-hex", encryptionVersion: 2 },
           nested: { bearerToken: "secret-bearer" },
         },
       },
@@ -413,6 +421,21 @@ describe("connectorService config management", () => {
         resourceType: "connector_config",
       })
     );
+  });
+
+  it("rejects creating a config when cloud integration is outside organization scope", async () => {
+    mockedDbFns.whereMock.mockResolvedValueOnce([]);
+
+    await expect(
+      connectorService.createConfig(
+        "user-1",
+        "org-1",
+        "foreign-int",
+        "Foreign Import",
+        "jira",
+        { baseUrl: "https://jira.example.com" }
+      )
+    ).rejects.toThrow("Cloud integration foreign-int not found for organization");
   });
 
   it("redacts secrets when listing configs", async () => {
@@ -453,6 +476,7 @@ describe("connectorService config management", () => {
         scopeConfig: {
           allowedProjects: ["A", "B"],
           credentials: [{ bearerToken: "hidden" }],
+          endpoints: [{ url: "https://api.example.com", bearerToken: "hidden" }],
         },
       },
     ]);
@@ -462,6 +486,8 @@ describe("connectorService config management", () => {
     expect(configs[0]).toBeNull();
     expect(configs[1].scopeConfig).toBeUndefined();
     expect(configs[2].scopeConfig.allowedProjects).toEqual(["A", "B"]);
-    expect(configs[2].scopeConfig.credentials[0].bearerToken).toBe("********");
+    expect(configs[2].scopeConfig.credentials).toBe("********");
+    expect(configs[2].scopeConfig.endpoints[0].bearerToken).toBe("********");
+    expect(configs[2].scopeConfig.endpoints[0].url).toBe("https://api.example.com");
   });
 });

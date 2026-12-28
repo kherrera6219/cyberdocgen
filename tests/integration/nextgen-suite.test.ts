@@ -1,11 +1,18 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import crypto from "crypto";
 import request from "supertest";
 import express from "express";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import { sql } from "drizzle-orm";
 import { registerRoutes } from "../../server/routes";
+import { globalErrorHandler } from "../../server/utils/errorHandling";
+import { db, getDbAsync } from "../../server/db";
+import { organizations, users, companyProfiles, documents } from "@shared/schema";
+import { webauthnSignoffService } from "../../server/services/webauthnSignoffService";
 
 const testAuth = {
-  userId: "user-nextgen-1",
-  organizationId: "org-nextgen-1",
+  userId: "",
+  organizationId: "",
 };
 
 vi.mock("../../server/replitAuth", async (importOriginal) => {
@@ -38,11 +45,64 @@ vi.mock("../../server/middleware/multiTenant", async (importOriginal) => {
 describe("Next-Gen Enterprise Features Integration Suite", () => {
   let app: express.Express;
   let server: any;
+  let seededDocId: string;
 
   beforeAll(async () => {
+    await getDbAsync();
+    await db.execute(sql`CREATE EXTENSION IF NOT EXISTS vector`);
+    await migrate(db, { migrationsFolder: "./server/migrations/pglite" });
+
+    const suffix = Date.now().toString(36);
+    const [org] = await db
+      .insert(organizations)
+      .values({ name: "Acme Corp", slug: `acme-nextgen-${suffix}` })
+      .returning();
+    testAuth.organizationId = org.id;
+
+    const [user] = await db
+      .insert(users)
+      .values({
+        email: `admin.${suffix}@enterprise.dev`,
+        username: `nextgen_admin_${suffix}`,
+        role: "admin",
+      })
+      .returning();
+    testAuth.userId = user.id;
+
+    const [profile] = await db
+      .insert(companyProfiles)
+      .values({
+        organizationId: org.id,
+        createdBy: user.id,
+        companyName: "Acme Corp",
+        industry: "Technology",
+        companySize: "50-200",
+        headquarters: "San Francisco, CA",
+        dataClassification: "Confidential",
+        businessApplications: "Enterprise Portal",
+      })
+      .returning();
+
+    const [doc] = await db
+      .insert(documents)
+      .values({
+        organizationId: org.id,
+        companyProfileId: profile.id,
+        createdBy: user.id,
+        title: "FedRAMP System Security Plan",
+        framework: "FedRAMP",
+        category: "ssp",
+        content: "# System Description\nAll secure.",
+        status: "approved",
+        version: 1,
+      })
+      .returning();
+    seededDocId = doc.id;
+
     app = express();
     app.use(express.json());
     server = await registerRoutes(app);
+    app.use(globalErrorHandler);
   });
 
   afterAll(async () => {
@@ -132,33 +192,42 @@ describe("Next-Gen Enterprise Features Integration Suite", () => {
   });
 
   describe("POST /api/auditor-vault/sign and /export", () => {
-    it("should sign a document version and export the standalone Auditor Vault", async () => {
-      // 1. Sign
+    it("should cryptographically sign a document version and export the standalone Auditor Vault", async () => {
+      const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
+        namedCurve: "prime256v1",
+      });
+      const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+      const content = "# System Description\nAll secure.";
+      const version = "1.0.0";
+      const contentHash = webauthnSignoffService.computeDocumentHash(content, seededDocId, version);
+      const signatureHex = crypto
+        .sign("sha256", Buffer.from(contentHash, "utf8"), privateKey)
+        .toString("hex");
+
+      // 1. Sign with real ECDSA keypair
       const signResponse = await request(app)
         .post("/api/auditor-vault/sign")
         .send({
-          documentId: "doc-123",
-          version: "1.0.0",
-          content: "# System Description\nAll secure.",
-          signatureHex: "abcd1234ef5678",
+          documentId: seededDocId,
+          version,
+          content,
+          signatureHex,
+          publicKeyPem,
+          algorithm: "ES256",
           signerRole: "CISO",
         });
 
       expect(signResponse.status).toBe(201);
       expect(signResponse.body.success).toBe(true);
       expect(signResponse.body.data.signatureId).toBeDefined();
+      expect(signResponse.body.data.verified).toBe(true);
 
-      // 2. Export Vault
+      // 2. Export authoritative Vault from DB
       const exportResponse = await request(app)
         .post("/api/auditor-vault/export")
         .send({
-          documentId: "doc-123",
-          documentTitle: "FedRAMP System Security Plan",
-          framework: "FedRAMP",
-          version: "1.0.0",
-          organizationName: "Acme Corp",
-          generatedAt: new Date().toISOString(),
-          contentMarkdown: "# System Description\nAll secure.",
+          documentId: seededDocId,
+          version,
           signatures: [signResponse.body.data],
           evidence: [],
           controls: [],
@@ -166,7 +235,8 @@ describe("Next-Gen Enterprise Features Integration Suite", () => {
 
       expect(exportResponse.status).toBe(200);
       expect(exportResponse.headers["content-type"]).toContain("text/html");
-      expect(exportResponse.text).toContain("Auditor Vault - FedRAMP System Security Plan");
+      expect(exportResponse.headers["x-content-type-options"]).toBe("nosniff");
+      expect(exportResponse.text).toContain("Auditor Review Package - FedRAMP System Security Plan");
     });
   });
 });

@@ -162,7 +162,9 @@ describe('MFA Middleware', () => {
         '/api/generation-jobs',
         '/api/admin',
         '/api/auth/enterprise',
+        '/api/storage',
         '/api/storage/backups',
+        '/api/cloud',
         '/api/audit-trail',
         '/api/gap-analysis/generate',
       ];
@@ -263,9 +265,7 @@ describe('MFA Middleware', () => {
     describe('Medium Security Routes', () => {
       const mediumSecurityRoutes = [
         '/api/documents',
-        '/api/storage/documents',
         '/api/ai/analyze-document',
-        '/api/cloud',
       ];
 
       mediumSecurityRoutes.forEach(route => {
@@ -355,65 +355,83 @@ describe('MFA Middleware', () => {
       expect(mockNext).toHaveBeenCalledWith();
     });
 
-    it('should verify MFA token and set session', () => {
+    it('should reject unverified x-mfa-token header bypass when MFA is required', () => {
       mockReq.user = { claims: { sub: 'user-123' } };
-      mockReq.headers = { 'x-mfa-token': 'valid-token' };
+      mockReq.mfaRequired = true;
+      mockReq.headers = { 'x-mfa-token': 'forged-header-token' };
       mockReq.session = {} as any;
 
       verifyMFA(mockReq as Request, mockRes as Response, mockNext);
 
+      expect(mockReq.mfaVerified).toBeUndefined();
+      expect(mockReq.session!.mfaVerified).toBeUndefined();
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Rejected unverified x-mfa-token header; MFA must be verified via dedicated MFA endpoints',
+        expect.objectContaining({
+          userId: 'user-123',
+          ip: '127.0.0.1',
+        })
+      );
+      expect(mockNext).toHaveBeenCalledWith(expect.any(ForbiddenError));
+      const error = mockNext.mock.calls[0][0];
+      expect(error.code).toBe('MFA_TOKEN_REQUIRED');
+    });
+
+    it('should allow access when session MFA is verified', () => {
+      mockReq.user = { claims: { sub: 'user-123' } };
+      mockReq.mfaRequired = true;
+      mockReq.session = { mfaVerified: true } as any;
+
+      verifyMFA(mockReq as Request, mockRes as Response, mockNext);
+
       expect(mockReq.mfaVerified).toBe(true);
-      expect(mockReq.session!.mfaVerified).toBe(true);
-      expect(mockReq.session!.mfaVerifiedAt).toBeInstanceOf(Date);
-      expect(auditService.logAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
-        action: AuditAction.READ,
-        resourceType: 'mfa_verification',
-        riskLevel: RiskLevel.LOW,
-        additionalContext: expect.objectContaining({
-          tokenProvided: true,
-          verified: true,
-        }),
-      }));
       expect(mockNext).toHaveBeenCalledWith();
     });
 
-    it('should verify MFA token without session', () => {
+    it('should not verify MFA from x-mfa-token header when session is absent', () => {
       mockReq.user = { claims: { sub: 'user-123' } };
+      mockReq.mfaRequired = true;
       mockReq.headers = { 'x-mfa-token': 'valid-token' };
       mockReq.session = undefined;
 
       verifyMFA(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(mockReq.mfaVerified).toBe(true);
-      expect(mockNext).toHaveBeenCalledWith();
+      expect(mockReq.mfaVerified).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledWith(expect.any(ForbiddenError));
     });
 
-    // Error handling test removed - edge case
-
-    it('should log audit event with correct IP', () => {
+    it('should log rejected x-mfa-token warning with request IP', () => {
       mockReq.user = { claims: { sub: 'user-123' } };
       mockReq.headers = { 'x-mfa-token': 'valid-token' };
       mockReq.ip = '192.168.1.100';
-      mockReq.session = {} as any;
+      mockReq.session = { mfaVerified: true } as any;
 
       verifyMFA(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(auditService.logAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
-        ipAddress: '192.168.1.100',
-      }));
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Rejected unverified x-mfa-token header; MFA must be verified via dedicated MFA endpoints',
+        expect.objectContaining({
+          ip: '192.168.1.100',
+        })
+      );
+      expect(mockNext).toHaveBeenCalledWith();
     });
 
-    it('should handle missing IP address', () => {
+    it('should handle missing IP address when logging rejected x-mfa-token header', () => {
       mockReq.user = { claims: { sub: 'user-123' } };
       mockReq.headers = { 'x-mfa-token': 'valid-token' };
       mockReq.ip = undefined;
-      mockReq.session = {} as any;
+      mockReq.session = { mfaVerified: true } as any;
 
       verifyMFA(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(auditService.logAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
-        ipAddress: 'unknown',
-      }));
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Rejected unverified x-mfa-token header; MFA must be verified via dedicated MFA endpoints',
+        expect.objectContaining({
+          ip: 'unknown',
+        })
+      );
+      expect(mockNext).toHaveBeenCalledWith();
     });
   });
 

@@ -15,7 +15,11 @@ function createSelectChain() {
     innerJoin: vi.fn(() => chain),
     where: vi.fn(() => chain),
     orderBy: vi.fn(() => chain),
-    limit: vi.fn(() => Promise.resolve(limitResults.shift() ?? [])),
+    limit: vi.fn(() => ({
+      offset: vi.fn(() => Promise.resolve(selectResults.shift() ?? [])),
+      then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+        Promise.resolve(limitResults.shift() ?? []).then(resolve, reject),
+    })),
     then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
       Promise.resolve(selectResults.shift() ?? []).then(resolve, reject),
   };
@@ -49,6 +53,7 @@ const deleteMock = vi.hoisted(() => vi.fn(() => ({ where: deleteWhereMock })));
 vi.mock("../../../server/replitAuth", () => ({
   isAuthenticated: (_req: any, _res: any, next: any) => next(),
   getRequiredUserId: getRequiredUserIdMock,
+  getUserId: getRequiredUserIdMock,
 }));
 
 vi.mock("../../../server/db", () => ({
@@ -57,6 +62,13 @@ vi.mock("../../../server/db", () => ({
     insert: insertMock,
     update: updateMock,
     delete: deleteMock,
+  },
+}));
+
+vi.mock("../../../server/services/auditService", () => ({
+  auditService: {
+    logAction: vi.fn().mockResolvedValue(undefined),
+    logAuditEvent: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -269,11 +281,12 @@ describe("projects routes", () => {
       .expect(404);
     expect(removeMissing.body.error.code).toBe("NOT_FOUND");
 
-    limitResults.push([{ role: "owner" }], [{ id: memberId, projectId: "other-project", userId: targetUserId }]);
+    // Cross-project memberId is excluded by compound predicate (id AND projectId) -> 404 (SEC-H02)
+    limitResults.push([{ role: "owner" }], []);
     const wrongProject = await request(app)
       .delete(`/api/projects/${projectId}/members/${memberId}`)
-      .expect(403);
-    expect(wrongProject.body.error.code).toBe("FORBIDDEN");
+      .expect(404);
+    expect(wrongProject.body.error.code).toBe("NOT_FOUND");
 
     limitResults.push([{ role: "owner" }], [{ id: memberId, projectId, userId: "user-1" }]);
     const removeSelf = await request(app).delete(`/api/projects/${projectId}/members/${memberId}`).expect(403);

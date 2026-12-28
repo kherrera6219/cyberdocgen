@@ -1,126 +1,287 @@
 /**
- * Visual Regression Tests for Compliance Scorecard
- * 
- * Uses Playwright's visual comparison capabilities to detect
- * unintended UI changes in critical compliance views.
+ * Visual Regression Tests (TST-H3)
+ *
+ * Uses Playwright's visual comparison capabilities against real existing routes,
+ * landmarks, and deterministic API fixtures (replacing all legacy non-existent
+ * selectors/routes).
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from "@playwright/test";
 
-test.describe('Visual Regression - Compliance Scorecard', () => {
+const VISUAL_DOCUMENTS = [
+  {
+    id: "vis-doc-1",
+    title: "Information Security Policy",
+    description: "Enterprise ISMS governance policy",
+    framework: "ISO27001",
+    category: "policy",
+    status: "complete",
+    version: 3,
+    updatedAt: "2026-03-01T12:00:00.000Z",
+    createdAt: "2026-01-15T12:00:00.000Z",
+  },
+  {
+    id: "vis-doc-2",
+    title: "SOC 2 Access Control Standard",
+    description: "Logical access and MFA enforcement standard",
+    framework: "SOC2",
+    category: "procedure",
+    status: "in_progress",
+    version: 1,
+    updatedAt: "2026-03-05T12:00:00.000Z",
+    createdAt: "2026-02-20T12:00:00.000Z",
+  },
+];
+
+async function mockDeterministicAuthenticatedApis(page: Page) {
+  await page.route("**/api/config", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        deploymentMode: "cloud",
+        isProduction: false,
+        airGapMode: false,
+        egressGated: false,
+        databaseEngine: "postgres",
+        environment: "visual-test",
+        appVersion: "2.4.0",
+      }),
+    });
+  });
+
+  await page.route("**/api/auth/user", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "visual-user-1",
+        email: "ciso@acme.com",
+        firstName: "Visual",
+        lastName: "Tester",
+        role: "admin",
+      }),
+    });
+  });
+
+  await page.route("**/api/company-profiles*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: "profile-visual-1",
+          companyName: "Acme Security Corp",
+          industry: "Technology",
+          size: "51-200",
+          location: "United States",
+        },
+      ]),
+    });
+  });
+
+  await page.route("**/api/documents*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(VISUAL_DOCUMENTS),
+    });
+  });
+
+  await page.route("**/api/document-templates*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([]),
+    });
+  });
+
+  await page.route("**/api/frameworks/*/control-statuses*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: "st-1",
+          organizationId: "org-visual",
+          framework: "soc2",
+          controlId: "CC1.1",
+          status: "implemented",
+          evidenceStatus: "complete",
+          notes: null,
+          updatedBy: "visual-user-1",
+          updatedAt: "2026-03-01T12:00:00.000Z",
+        },
+      ]),
+    });
+  });
+
+  await page.route("**/api/evidence*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ evidence: [], count: 0 }),
+    });
+  });
+
+  await page.route("**/api/notifications*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ notifications: [], unreadCount: 0 }),
+    });
+  });
+
+  await page.route("**/api/analytics/**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        totalDocuments: 2,
+        completedDocuments: 1,
+        averageQualityScore: 88,
+        totalRiskScore: 24,
+        frameworkProgress: { ISO27001: 75, SOC2: 60 },
+        recentActivity: [],
+        qualityTrends: [],
+        complianceGaps: [],
+      }),
+    });
+  });
+}
+
+test.describe("Visual Regression - Public Surfaces", () => {
+  test("landing page renders primary hero landmark consistently", async ({ page }) => {
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+    await expect(page.getByTestId("button-get-started")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("landing-public.png", {
+      maxDiffPixelRatio: 0.02,
+      animations: "disabled",
+    });
+  });
+
+  test("enterprise login page renders form landmark consistently", async ({ page }) => {
+    await page.goto("/login");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+    await expect(page.locator("input[name='identifier']")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("enterprise-login.png", {
+      maxDiffPixelRatio: 0.02,
+      animations: "disabled",
+    });
+  });
+});
+
+test.describe("Visual Regression - Core Authenticated Views", () => {
   test.beforeEach(async ({ page }) => {
-    // Navigate to the dashboard with scorecard
-    await page.goto('/dashboard');
-    
-    // Wait for the page to fully load
-    await page.waitForLoadState('networkidle');
+    await mockDeterministicAuthenticatedApis(page);
   });
 
-  test('dashboard scorecard renders correctly', async ({ page }) => {
-    // Wait for scorecard component to be visible
-    const scorecard = page.locator('[data-testid="compliance-scorecard"]');
-    await expect(scorecard).toBeVisible({ timeout: 10000 });
-    
-    // Take a screenshot and compare
-    await expect(page).toHaveScreenshot('dashboard-scorecard.png', {
-      maxDiffPixelRatio: 0.02, // Allow 2% difference for anti-aliasing
-      animations: 'disabled',
-    });
-  });
+  test("authenticated dashboard renders main landmark consistently", async ({ page }) => {
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
 
-  test('scorecard with perfect score displays correctly', async ({ page }) => {
-    // Navigate to a profile with 100% compliance
-    await page.goto('/dashboard?demo=perfect-score');
-    await page.waitForLoadState('networkidle');
-    
-    const scorecard = page.locator('[data-testid="compliance-scorecard"]');
-    await expect(scorecard).toBeVisible();
-    
-    await expect(page).toHaveScreenshot('scorecard-perfect-score.png', {
+    await expect(page.locator("main#main-content")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+
+    await expect(page).toHaveScreenshot("dashboard-desktop.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 
-  test('scorecard with critical gaps displays correctly', async ({ page }) => {
-    // Navigate to a profile with compliance gaps
-    await page.goto('/dashboard?demo=critical-gaps');
-    await page.waitForLoadState('networkidle');
-    
-    const scorecard = page.locator('[data-testid="compliance-scorecard"]');
-    await expect(scorecard).toBeVisible();
-    
-    await expect(page).toHaveScreenshot('scorecard-critical-gaps.png', {
+  test("gap analysis view renders heading and compliance cards consistently", async ({ page }) => {
+    await page.goto("/gap-analysis");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+
+    await expect(page).toHaveScreenshot("gap-analysis-view.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 
-  test('gap analysis view renders correctly', async ({ page }) => {
-    await page.goto('/gap-analysis');
-    await page.waitForLoadState('networkidle');
-    
-    // Wait for the gap analysis table to load
-    const gapTable = page.locator('[data-testid="gap-analysis-table"]');
-    await expect(gapTable).toBeVisible({ timeout: 10000 });
-    
-    await expect(page).toHaveScreenshot('gap-analysis-view.png', {
+  test("SOC 2 framework page renders progress bar and control tracker consistently", async ({
+    page,
+  }) => {
+    await page.goto("/soc2-framework");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.getByTestId("text-page-title")).toBeVisible();
+    await expect(page.getByTestId("progress-compliance")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("soc2-framework-view.png", {
+      maxDiffPixelRatio: 0.03,
+      animations: "disabled",
+    });
+  });
+
+  test("documents library renders search bar and document rows consistently", async ({ page }) => {
+    await page.goto("/documents");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.getByTestId("input-search-documents")).toBeVisible();
+    await expect(page.getByText("Documents (2)")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("documents-library.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
-    });
-  });
-
-  test('framework comparison chart renders correctly', async ({ page }) => {
-    await page.goto('/frameworks/comparison');
-    await page.waitForLoadState('networkidle');
-    
-    const chart = page.locator('[data-testid="framework-comparison-chart"]');
-    await expect(chart).toBeVisible({ timeout: 10000 });
-    
-    await expect(page).toHaveScreenshot('framework-comparison.png', {
-      maxDiffPixelRatio: 0.05, // Charts may have minor rendering differences
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 });
 
-test.describe('Visual Regression - Responsive Layout', () => {
-  test('dashboard renders correctly on mobile', async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 667 }); // iPhone SE
-    await page.goto('/dashboard');
-    await page.waitForLoadState('networkidle');
-    
-    await expect(page).toHaveScreenshot('dashboard-mobile.png', {
+test.describe("Visual Regression - Responsive Layout", () => {
+  test.beforeEach(async ({ page }) => {
+    await mockDeterministicAuthenticatedApis(page);
+  });
+
+  test("dashboard renders correctly on mobile", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("dashboard-mobile.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 
-  test('dashboard renders correctly on tablet', async ({ page }) => {
-    await page.setViewportSize({ width: 768, height: 1024 }); // iPad
-    await page.goto('/dashboard');
-    await page.waitForLoadState('networkidle');
-    
-    await expect(page).toHaveScreenshot('dashboard-tablet.png', {
+  test("dashboard renders correctly on tablet", async ({ page }) => {
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("dashboard-tablet.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 });
 
-test.describe('Visual Regression - Dark Mode', () => {
-  test('scorecard renders correctly in dark mode', async ({ page }) => {
-    // Enable dark mode
-    await page.emulateMedia({ colorScheme: 'dark' });
-    await page.goto('/dashboard');
-    await page.waitForLoadState('networkidle');
-    
-    const scorecard = page.locator('[data-testid="compliance-scorecard"]');
-    await expect(scorecard).toBeVisible();
-    
-    await expect(page).toHaveScreenshot('scorecard-dark-mode.png', {
+test.describe("Visual Regression - Dark Mode", () => {
+  test("dashboard renders correctly in dark mode", async ({ page }) => {
+    await mockDeterministicAuthenticatedApis(page);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+
+    await expect(page.locator("main#main-content")).toBeVisible();
+
+    await expect(page).toHaveScreenshot("dashboard-dark-mode.png", {
       maxDiffPixelRatio: 0.02,
-      animations: 'disabled',
+      animations: "disabled",
     });
   });
 });

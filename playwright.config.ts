@@ -1,4 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
+import os from "os";
+import path from "path";
 
 /**
  * Playwright E2E & Visual Regression Test Configuration
@@ -6,6 +8,13 @@ import { defineConfig, devices } from "@playwright/test";
  */
 const runCrossBrowser = process.env.PLAYWRIGHT_CROSS_BROWSER === "true";
 const runVisual = process.env.PLAYWRIGHT_VISUAL === "true";
+
+// Use an isolated temporary directory for E2E PGlite state so repeated runs
+// never leak state or pollute the repository root.
+const e2eLocalDataPath =
+  process.env.LOCAL_DATA_PATH ||
+  path.join(os.tmpdir(), "cyberdocgen-e2e-local");
+process.env.LOCAL_DATA_PATH = e2eLocalDataPath;
 
 const projects = [
   {
@@ -42,6 +51,7 @@ if (runVisual) {
 
 export default defineConfig({
   testDir: "./tests/e2e",
+  globalSetup: "./tests/e2e/globalSetup.ts",
   /* Run tests in files in parallel */
   fullyParallel: true,
   /* Fail the build on CI if you accidentally left test.only in the source code. */
@@ -79,7 +89,11 @@ export default defineConfig({
   /* Run your local dev server before starting the tests */
   webServer: {
     command:
-      "cross-env DEPLOYMENT_MODE=local LOCAL_AUTH_BYPASS=false LOCAL_SERVER=true NODE_ENV=test HOST=127.0.0.1 PORT=5000 LOCAL_PORT=5000 LOCAL_DATA_PATH=./test-data/e2e-local tsx server/index.ts",
+      "cross-env DEPLOYMENT_MODE=local LOCAL_AUTH_BYPASS=false LOCAL_SERVER=true NODE_ENV=test HOST=127.0.0.1 PORT=5000 LOCAL_PORT=5000 tsx server/index.ts",
+    env: {
+      ...process.env,
+      LOCAL_DATA_PATH: e2eLocalDataPath,
+    },
     url: "http://localhost:5000",
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,

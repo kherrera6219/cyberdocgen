@@ -5,19 +5,10 @@ import ControlApprovals from "../../../client/src/pages/control-approvals";
 import { renderWithProviders } from "../utils/renderWithProviders";
 
 const toastMock = vi.hoisted(() => vi.fn());
-const apiRequestMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/hooks/use-toast", () => ({
   useToast: () => ({ toast: toastMock }),
 }));
-
-vi.mock("@/lib/queryClient", async () => {
-  const actual = await vi.importActual<typeof import("@/lib/queryClient")>("@/lib/queryClient");
-  return {
-    ...actual,
-    apiRequest: (...args: unknown[]) => apiRequestMock(...args),
-  };
-});
 
 function jsonResponse(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -60,15 +51,22 @@ const approvedApproval = {
 describe("ControlApprovals interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("reviews and approves a pending request with reviewer comments", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  it("reviews and approves a pending request with CSRF token and reviewer comments via apiRequest", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "approval-csrf-token" });
+      }
+      if (url.includes("/api/approvals/approval-1/approve") && init?.method === "POST") {
+        return jsonResponse({ success: true });
+      }
       if (url.includes("/api/approvals")) {
         return jsonResponse([pendingApproval]);
       }
@@ -76,7 +74,6 @@ describe("ControlApprovals interactions", () => {
     });
 
     vi.stubGlobal("fetch", fetchMock);
-    apiRequestMock.mockResolvedValueOnce({ success: true });
 
     const user = userEvent.setup();
     renderWithProviders(<ControlApprovals />);
@@ -92,10 +89,19 @@ describe("ControlApprovals interactions", () => {
     await user.click(screen.getByTestId("button-approve"));
 
     await waitFor(() => {
-      expect(apiRequestMock).toHaveBeenCalledWith(
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/csrf-token",
+        expect.objectContaining({ credentials: "include" }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
         "/api/approvals/approval-1/approve",
         expect.objectContaining({
           method: "POST",
+          credentials: "include",
+          headers: expect.objectContaining({
+            "Content-Type": "application/json",
+            "X-CSRF-Token": "approval-csrf-token",
+          }),
           body: JSON.stringify({
             comment: "Control mapping and evidence trail look good.",
           }),

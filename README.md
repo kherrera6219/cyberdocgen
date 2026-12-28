@@ -4,28 +4,27 @@
 
 # CyberDocGen
 
-### Next-Gen AI-Powered GRC & Compliance Operating System
+### AI-Powered GRC & Compliance Operating System
 
-**Local-First · On-Premises Ready · Multi-Framework · Enterprise-Grade**
+**Local-First Desktop · Multi-Tenant Cloud Ready · Multi-Framework · Enterprise-Grade**
 
 [![CI Security Pipeline](https://github.com/kherrera6219/cyberdocgen/actions/workflows/ci.yml/badge.svg)](https://github.com/kherrera6219/cyberdocgen/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/Tests-1633%20passed%20%28100%25%29-brightgreen)](#validation--quality-gates)
 [![Node.js](https://img.shields.io/badge/Node.js-22%20LTS-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![AI Engine](https://img.shields.io/badge/AI-Gemini%203.8%20%7C%20GPT--5.4%20%7C%20Claude%204.6-blueviolet)](#ai--llm-integration)
-[![NIST OSCAL](https://img.shields.io/badge/NIST-OSCAL%201.1%20Compliant-orange)](#1-oscal-11-machine-readable-export-engine)
-[![License: PolyForm NC](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20Desktop%20%7C%20Docker-0078D4?logo=windows&logoColor=white)](docs/WINDOWS_DESKTOP_GUIDE.md)
+[![AI Engine](https://img.shields.io/badge/AI-Gemini%202.5%20%7C%20GPT--5.4%20%7C%20Claude%204.6-blueviolet)](#ai--llm-integration)
+[![NIST OSCAL](https://img.shields.io/badge/NIST-OSCAL%201.1-orange)](#1-oscal-11-machine-readable-export-engine)
+[![License: PolyForm NC 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Docker%20%7C%20Kubernetes-0078D4?logo=windows&logoColor=white)](docs/WINDOWS_DESKTOP_GUIDE.md)
 
 ---
 
-*The local-first compliance operating system that runs entirely on your hardware — no cloud dependency, no data egress, no vendor lock-in.*
+*A dual-mode compliance platform (`cyberdocgen@2.4.0`) that runs locally on your hardware with embedded PGlite WASM or scales in multi-tenant cloud environments on PostgreSQL & Kubernetes.*
 
 </div>
 
 ---
 
-## 📸 Visual Product Showcase
+## Visual Product Showcase
 
 <div align="center">
 
@@ -36,31 +35,31 @@
 <br/><br/>
 
 ### AI Auditor "Digital Twin" Simulator
-*Multi-agent adversarial debate engine pitting a strict AI Auditor against an AI Admin defending policies with real-time gap telemetry.*
+*Multi-agent adversarial debate engine pitting an AI Auditor against an AI Admin defending policies with real-time gap telemetry.*
 <img src="docs/screenshots/ai_digital_twin.png" alt="AI Digital Twin Simulator" width="95%" />
 
 <br/><br/>
 
 ### Gated Customer Trust Center
-*Public attested security portal featuring cryptographically sealed NDA enforcement and dynamic watermarked document downloads.*
+*Attested security portal featuring HMAC-signed NDA enforcement and dynamically watermarked PDF downloads.*
 <img src="docs/screenshots/trust_center_portal.png" alt="Customer Trust Center Portal" width="95%" />
 
 <br/><br/>
 
 ### Real-Time Document Workspace & Multi-Framework Authoring
-*Audit-ready policy authoring, automated version control, and multi-model AI synthesis across SOC 2, ISO 27001, FedRAMP, and NIST.*
+*Audit-ready policy authoring, version control, and multi-model AI synthesis across SOC 2, ISO 27001, FedRAMP, and NIST.*
 <img src="docs/screenshots/documents_workspace.png" alt="Document Workspace" width="95%" />
 
 <br/><br/>
 
 ### Dynamic Gap Analysis & Control Coverage Matrix
-*Automated control scoring, evidence-to-requirement tracing, and immediate remediation roadmaps.*
+*Automated control scoring, evidence-to-requirement tracing, and prioritized remediation roadmaps.*
 <img src="docs/screenshots/gap_analysis.png" alt="Gap Analysis Matrix" width="95%" />
 
 <br/><br/>
 
-### Frontier Multi-Model AI Orchestrator
-*Intelligent model routing across Google Gemini 3.8 Flash, OpenAI GPT-5.4, and Anthropic Claude Sonnet 4.6.*
+### Multi-Model AI Orchestrator
+*Policy-driven model routing across Google Gemini (`gemini-2.5-pro` / `gemini-2.5-flash`), OpenAI (`gpt-5.4` / `gpt-5-mini`), and Anthropic (`claude-sonnet-4-6` / `claude-opus-4-6`).*
 <img src="docs/screenshots/ai_orchestrator.png" alt="AI Orchestrator" width="95%" />
 
 </div>
@@ -77,147 +76,128 @@
 6. [Deployment Modes](#deployment-modes)
 7. [Quick Start](#quick-start)
 8. [AI & LLM Integration](#ai--llm-integration)
-9. [Compliance Frameworks](#compliance-frameworks)
-10. [Database & Storage](#database--storage)
-11. [Security Architecture](#security-architecture)
-12. [Validation & Quality Gates](#validation--quality-gates)
-13. [Production Deployment](#production-deployment)
-14. [Documentation Map](#documentation-map)
-15. [Contributing & License](#contributing--license)
+9. [Security & Compliance Highlights](#security--compliance-highlights)
+10. [Validation & Quality Gates](#validation--quality-gates)
+11. [Documentation Map](#documentation-map)
+12. [Contributing & Licensing](#contributing--licensing)
 
 ---
 
 ## What is CyberDocGen?
 
-CyberDocGen is an **enterprise-grade Governance, Risk & Compliance (GRC) platform** that combines multi-model AI orchestration with comprehensive compliance tooling. Designed for security teams, compliance officers, and auditors, it generates, scores, reviews, and manages the full lifecycle of compliance documentation — entirely on-premises.
+CyberDocGen (`cyberdocgen@2.4.0`) is a **Governance, Risk & Compliance (GRC) platform** combining multi-model AI orchestration with full-lifecycle compliance tooling. Built for security teams, compliance officers, DevSecOps engineers, and auditors, it generates, scores, reviews, and tracks compliance documentation across **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5**.
 
-Unlike SaaS-based GRC tools that transmit sensitive policies, architecture diagrams, and evidence to third-party cloud infrastructure, CyberDocGen operates as a **self-contained local application**. It ships as a native Windows desktop installer (`.exe`), can be deployed as a Docker container on a VM, and connects seamlessly to an embedded PGlite WASM engine or external PostgreSQL instance.
+Run it **local-first** as a self-contained Windows Electron desktop application backed by embedded PGlite WASM (`pgvector` included), or deploy it in **multi-tenant cloud mode** on Docker / Kubernetes with managed PostgreSQL 16+, Row-Level Security (RLS), OpenTelemetry, and Prometheus metrics.
 
 ### Who is it for?
 
 | Persona | Primary Use |
 |---|---|
-| **CISO / Security Executive** | Program-level compliance oversight, WebAuthn sign-offs, risk register, policy lifecycle |
-| **Compliance Officer** | Living SSP drift management, OSCAL 1.1 exports, gap analysis, evidence mapping |
-| **Auditor** | Standalone `.cyberdoc` vault review, immutable evidence provenance, deficiency logging |
+| **CISO / Security Executive** | Program-level compliance oversight, cryptographic sign-offs, risk register, policy lifecycle |
+| **Compliance Officer** | Living SSP drift management, OSCAL 1.1 exports, gap analysis, GDPR DSAR & residency controls |
+| **Auditor** | Standalone CSP-hardened HTML auditor vault review, persisted Q&A comments, HMAC audit chain verification |
 | **DevSecOps / Platform Engineer** | Policy-as-Code (OPA/Rego) synthesis, Terraform compliance tests, CI/CD gating |
-| **Enterprise IT** | Active Directory / LDAP synchronization, local admin settings, offline air-gapped readiness |
+| **Enterprise IT** | Active Directory / LDAP (LDAPS/StartTLS) authentication, Microsoft Entra ID SSO, directory sync, air-gapped desktop mode |
 
 ---
 
-## 🚀 Next-Generation Platform Capabilities
+## Next-Generation Platform Capabilities
 
 ### 1. OSCAL 1.1 Machine-Readable Export Engine
-* **Standardized Government & Defense Compliance**: Automatically generates official **NIST SP 800-53 Rev 5** and **FedRAMP Moderate/High** compliant System Security Plans (SSPs) in native **OSCAL 1.1 JSON and YAML**.
-* **Validated Schemas**: Full structural compliance covering `import-profile`, `system-characteristics`, `system-implementation`, and `control-implementation`.
-* **API Endpoints**: `POST /api/oscal/ssp/generate`, `POST /api/oscal/validate`.
+- Generates **NIST SP 800-53 Rev. 5** and **FedRAMP Moderate/High** System Security Plans (SSPs) in **OSCAL 1.1 JSON and YAML** with AJV structural JSON Schema validation.
+- **API Endpoints**: `POST /api/oscal/ssp/generate`, `POST /api/oscal/validate`.
 
 ### 2. Living SSP & IaC Drift Detection Engine
-* **Eliminate Documentation Rot**: Parses Terraform source code (`.tf`) and Terraform state files (`.tfstate`) to extract live cloud configurations (S3 buckets, RDS databases, Security Groups, IAM policies).
-* **Automated Discrepancy Analysis**: Detects when active infrastructure diverges from documented compliance claims (e.g. unencrypted S3 buckets violating NIST SC-13 or open ingress violating NIST SC-7).
-* **One-Click Documentation Diffs**: Computes real-time compliance scores and outputs AI-powered documentation amendment diffs.
-* **API Endpoints**: `POST /api/drift/analyze`.
+- Parses Terraform source code (`.tf`) and state files (`.tfstate`, stripping sensitive secret keys upon ingestion) to detect divergence from documented compliance baselines.
+- **API Endpoints**: `POST /api/drift/analyze`.
 
 ### 3. Architecture Diagram-to-Graph & Boundary Extractor
-* **Multimodal Vision Intelligence**: Powered by **Gemini 3.8 Flash Vision**, parses uploaded architecture diagrams (PNG, JPEG, WebP, SVG).
-* **Automated Topology Mapping**: Extracts subnets (Public DMZ, Private App Tier, Isolated DB Tier), ingress/egress points, and cross-boundary encrypted data flows.
-* **NIST Section 9 & 10 Narratives**: Automatically composes NIST SP 800-18 / FedRAMP Section 9 (System Architecture) and Section 10 (Authorization Boundary) text, with executable Mermaid flowcharts.
-* **API Endpoints**: `POST /api/diagrams/analyze`.
+- Uses **Google Gemini Vision** to parse uploaded architecture diagrams (PNG, JPEG, WebP, SVG) with magic-byte validation and AI guardrail enforcement, extracting subnets, boundaries, Mermaid flowcharts, and NIST Section 9/10 narratives.
+- **API Endpoints**: `POST /api/diagrams/analyze`.
 
-### 4. Policy-as-Code (PaC) Bi-Directional Synthesizer
-* **From Legal Prose to CI/CD Enforcement**: Automatically translates natural-language cybersecurity policies into executable **Open Policy Agent (OPA) Rego** rules.
-* **Terraform Tests**: Generates `terraform test` assert blocks to validate infrastructure code before apply.
-* **Turnkey CI/CD**: Packages ready-to-run GitHub Actions workflows for automated PR compliance gating.
-* **API Endpoints**: `POST /api/policy-as-code/synthesize`.
+### 4. Policy-as-Code (PaC) Synthesizer
+- Translates natural-language cybersecurity policies into validated **Open Policy Agent (OPA) Rego** rules, `terraform test` assertions, and GitHub Actions gating workflows.
+- **API Endpoints**: `POST /api/policy-as-code/synthesize`.
 
-### 5. Interactive Auditor Vault & WebAuthn Cryptographic Sign-Offs
-* **Hardware-Backed FIDO2 / Passkey Sign-Offs**: Computes canonical SHA-256 document content hashes and produces verifiable cryptographic signature manifests (ECDSA ES256 / RSA RS256) for CISO, CTO, and Legal approvals.
-* **Self-Contained Auditor Package (`.cyberdoc`)**: Exports an encrypted, zero-dependency HTML bundle containing the complete document, interactive control matrix, clickable citations with SHA-256 evidence hashes, and an in-browser deficiency logging tool.
-* **API Endpoints**: `POST /api/auditor-vault/export`, `POST /api/auditor-vault/sign`.
+### 5. Interactive Auditor Vault & Cryptographic Sign-Offs
+- **Cryptographic Approval Manifests**: Computes canonical SHA-256 document digests and verifies ECDSA / registered WebAuthn passkey signatures (`verified: true` only when cryptographically verified against a registered public key or passkey credential).
+- **Self-Contained Auditor Package (`.html`)**: Exports a zero-dependency, XSS-escaped, CSP-hardened HTML package loaded from verified database records with SHA-256 evidence digests and interactive control review (note: the exported HTML file is self-contained and integrity-hashed, not an encrypted archive).
+- **API Endpoints**: `POST /api/auditor-vault/export`, `POST /api/auditor-vault/sign`.
 
 ---
 
 ## Key Features
 
-### 📋 Multi-Framework Documentation Engine
-- Multi-model AI generation across **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5**.
-- Framework-aligned policy templates with version control, diff comparison, and approval lifecycles.
-- Document watermarking, PDF encryption (AES-256), and digital signatures.
+### Multi-Framework Documentation Engine
+- Synchronous deterministic template generation (`POST /api/documents/from-template`) and cancellable asynchronous multi-document AI batch generation (`POST /api/documents/generate` / `POST /api/generation-jobs`).
+- Framework-aligned policy templates across **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5** with atomic version numbering, approvals, and policy acknowledgments.
 
-### 👁️ Multimodal Evidence Vision Auditor
-- **Gemini 3.8 Vision Evidence Inspection**: Inspect visual evidence files (screenshots of AWS console, firewall rules, server configs) using computer vision.
-- **Automated Verification**: Generates audit verdicts, confidence ratings, and detailed auditor notes stored in the local evidence database.
+### Gated Customer Trust Center Portal
+- Organization-scoped compliance portal with HMAC-signed buyer NDAs, continuous download audit ledger, and dynamic per-buyer **PDF watermarking** (`pdfSecurityService` watermark overlays; password/AES-256 PDF encryption is not applied by `pdf-lib`).
 
-### 🛡️ Gated Customer Trust Center Portal
-- **Attested Security Portal**: Showcase real-time compliance maturity, SOC 2/ISO certifications, and policy catalogs to prospective buyers via `client/src/pages/trust-center.tsx`.
-- **Cryptographically Sealed NDAs**: Legally-binding SHA-256 HMAC NDA signing workflow.
-- **Watermarked & Locked Downloads**: Dynamic watermarking overlays (`RESTRICTED - FOR <BUYER> ONLY...`) and AES-256 password locks applied on the fly.
+### AI Auditor "Digital Twin" Simulator
+- Multi-agent adversarial GRC simulation (`digitalTwinService`) pitting an AI Auditor against an AI Admin defending active organization policies, complete with readiness scoring and findings reports.
 
-### 🤖 AI Auditor "Digital Twin" Simulator
-- **Multi-Agent GRC Debates**: Run background simulations in `services/digitalTwinService.ts` where an **AI Auditor Twin** challenges organizational controls, and an **AI Admin Twin** defends them using active policy documents.
-- **Readiness Scoring & Roadmaps**: Live transcripts, circular compliance dial scores, and downloadable mock-audit markdown reports.
+### Enterprise Identity, RBAC & Privacy Controls
+- **Authentication**: Enterprise email/password with TOTP MFA (`POST /api/auth/enterprise/verify-mfa-login`) and `scrypt`-hashed backup codes, tenant-allowlisted **Microsoft Entra ID** OIDC/PKCE, **LDAP / Active Directory** (RFC 4515 filter escaping + LDAPS/StartTLS), and multi-provider Directory Sync (Okta, Entra ID, Rippling, Gusto) with encrypted secrets.
+- **Privacy & Compliance**: PostgreSQL-persisted **GDPR Art. 15/20 DSAR Export** (`GET /api/privacy/export`), **GDPR Art. 17 Right-to-Erasure** (`POST /api/privacy/erasure`), organization-scoped **Data Residency Policies** (`/api/privacy/residency`), and serialized per-org **Tamper-Evident Audit Chain Verification** (`GET /api/audit-trail/verify-chain`).
 
-### 🏢 Enterprise Identity & Active Directory Bindings
-- **LDAP / Active Directory Integration**: Robust on-premises AD binding (LDAP URL, Bind DN, search scopes) allowing corporate network teams to authenticate with domain credentials.
-- **Identity Sync Matrix**: Multi-provider sync (Okta, Microsoft Entra ID, Rippling, Gusto) via Directory APIs, executing access revocation reviews and automated user offboarding telemetry.
-
-### 🔍 Local pgvector Semantic RAG
-- **Spreadsheet Question Answering**: Ingest custom security questionnaire spreadsheets (CSV, XLSX) sent by prospective clients.
-- **Local pgvector RAG**: Automatically answers questions by querying policy documents, active controls, and codebases, providing confidence scores and exact policy citations.
+### Local pgvector Semantic RAG & MCP Integration
+- Spreadsheet security questionnaire solver (`ExcelJS` / RFC-4180 CSV) backed by `pgvector` embeddings with model/version vector-space tagging.
+- **Model Context Protocol (MCP)**: Authenticated JSON-RPC 2.0 endpoint (`POST /api/mcp/rpc`: `initialize`, `ping`, `tools/list`, `tools/call`) alongside REST tool/agent endpoints (`/api/mcp/tools`, `/api/mcp/tools/:name/execute`, `/api/mcp/tools/batch`, `/api/mcp/agents/:id/execute`).
 
 ---
 
 ## Architecture
 
-CyberDocGen follows a **local-first, service-oriented architecture** built on a TypeScript monorepo with end-to-end type safety:
-
 ```mermaid
 flowchart TD
-    subgraph Client ["Client Layer (React 18 + Vite)"]
+    subgraph Client ["Client Layer (React 18.3 + Vite 6.4 + i18next)"]
         UI["Executive Dashboard · Trust Center · Document Workspace<br/>Digital Twin · Gap Analysis · Living SSP Drift · Auditor Vault"]
     end
 
-    subgraph DesktopShell ["Desktop Shell"]
-        Electron["Electron 40 (Frameless Window · System Tray · Native IPC)"]
+    subgraph DesktopShell ["Optional Desktop Shell"]
+        Electron["Electron 45 (OS safeStorage · LOCAL_IPC_TOKEN · exports/ IPC confinement)"]
     end
 
-    subgraph Backend ["Server & Services (Express 4 + TypeScript)"]
-        Router["API Gateway & Security Middleware"]
-        Orchestrator["AI Orchestrator (Multi-Model Router)"]
-        OscalEngine["OSCAL 1.1 Machine-Readable Engine"]
-        DriftEngine["IaC Drift Detection Service"]
-        VisionEngine["Gemini 3.8 Flash Vision Extractor"]
-        PacEngine["Policy-as-Code Synthesizer"]
-        VaultEngine["Auditor Vault & WebAuthn Sign-off"]
+    subgraph Backend ["Server & Services (Express 4.22 + TypeScript 5.9)"]
+        App["server/app.ts (Security Headers · CSP Nonce · CSRF · RBAC · SSRF safeFetch)"]
+        Routes["60 Route Modules (/api/v1/*) + JSON-RPC 2.0 /api/mcp/rpc"]
+        Orchestrator["AI Orchestrator (PII/Secret Guardrails · Residency/BAA Gate · Circuit Breakers)"]
+        Engines["OSCAL 1.1 · IaC Drift · Vision · PaC · Auditor Vault · Trust Center · GDPR DSAR"]
+        Repos["23 Domain Repositories (server/storage.ts · 76 Tables / 194 Indexes)"]
     end
 
-    subgraph Persistence ["Local-First Persistence"]
-        PGlite["PGlite WASM Database + pgvector Extension"]
-        Vault["AES-256-GCM Authenticated Secrets Vault"]
+    subgraph Persistence ["Dual-Mode Database & Storage"]
+        PGCloud["Cloud: Managed PostgreSQL 16+ (pg.Pool · RLS · Audit Immutability Trigger)"]
+        PGliteLocal["Local: Embedded PGlite WASM + pgvector (gzip + HMAC Backups)"]
+        Storage["GCS Cloud Storage or Confined Local Filesystem"]
     end
 
-    subgraph FrontierAI ["Frontier AI Provider Ecosystem"]
-        Gemini["Google Gemini 3.8 Flash & Gemini Vision"]
-        OpenAI["OpenAI GPT-5.4"]
-        Claude["Anthropic Claude Sonnet 4.6 (Thinking)"]
+    subgraph Observability ["Observability"]
+        Obs["OpenTelemetry OTLP · Prometheus /metrics · Sentry · W3C traceparent"]
+    end
+
+    subgraph AIProviders ["AI Providers (Gated by Egress & Guardrails)"]
+        Gemini["Google Gemini 2.5 Pro / Flash"]
+        OpenAI["OpenAI GPT-5.4 / GPT-5-mini"]
+        Claude["Anthropic Claude Sonnet 4.6 / Opus 4.6"]
     end
 
     Electron --> UI
-    UI --> Router
-    Router --> Orchestrator
-    Router --> OscalEngine
-    Router --> DriftEngine
-    Router --> VisionEngine
-    Router --> PacEngine
-    Router --> VaultEngine
-
-    Orchestrator --> FrontierAI
-    VisionEngine --> Gemini
-    OscalEngine --> PGlite
-    DriftEngine --> PGlite
-    VaultEngine --> Vault
-    Router --> PGlite
+    UI --> App
+    App --> Routes
+    Routes --> Orchestrator
+    Routes --> Engines
+    Routes --> Repos
+    Orchestrator --> AIProviders
+    Repos --> PGCloud
+    Repos --> PGliteLocal
+    Engines --> Storage
+    App --> Obs
 ```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical architecture reference.
 
 ---
 
@@ -225,42 +205,37 @@ flowchart TD
 
 | Layer | Technology | Purpose |
 |---|---|---|
-| **Runtime** | Node.js 22 LTS | Server runtime |
-| **Language** | TypeScript 5.9 | End-to-end strict type safety |
-| **Frontend** | React 18.3 + Vite 6.4 | SPA with Lightning HMR |
-| **UI Primitives** | Radix UI + Tailwind CSS 3 | Accessible, responsive enterprise design system |
-| **API Server** | Express 4 | REST API + defense-in-depth middleware |
-| **ORM** | Drizzle ORM 0.45 | Type-safe SQL schema & query generation |
-| **Database (Local)** | PGlite WASM + pgvector | Embedded in-process PostgreSQL engine |
-| **Database (Remote)** | PostgreSQL 15+ | Enterprise VM / cloud deployments |
-| **Desktop Packaging** | Electron 40 + electron-builder | Native Windows desktop installer (`.exe`) |
-| **AI: Google** | `@google/genai` | Gemini 3.8 Flash & Gemini Vision |
-| **AI: OpenAI** | `openai` SDK | GPT-5.4 & GPT-4o |
-| **AI: Anthropic** | `@anthropic-ai/sdk` | Claude Sonnet 4.6 (Extended Thinking) |
-| **Machine-Readable Standard** | OSCAL 1.1 | NIST / FedRAMP JSON & YAML SSP export |
-| **Policy Enforcement** | OPA / Rego | Policy-as-Code synthesis for CI/CD |
-| **Cryptography** | AES-256-GCM + PBKDF2 + WebAuthn | Field-level encryption & hardware-backed sign-offs |
-| **Testing** | Vitest 4.1 + Playwright | 100% pass rate across 180 test files |
+| **Runtime** | Node.js `>=22.12.0` (Node 22 LTS) | Server runtime |
+| **Language** | TypeScript `5.9.x` | Strict type safety across client, server, shared, and Electron |
+| **Frontend** | React `18.3.1` + Vite `6.4.x` | SPA with chunk size budgets (`< 250 KB`) & `i18next` |
+| **UI Primitives** | Radix UI + Tailwind CSS `3.4.x` | Accessible enterprise design system |
+| **API Server** | Express `4.22.x` | Versioned REST (`/api/v1/*`) + MCP JSON-RPC 2.0 (`/api/mcp/rpc`) |
+| **ORM & Schema** | Drizzle ORM `0.45.2` | **76** canonical tables, **194** indexes, pure-TS DTOs (`shared/types/schema.ts`) |
+| **Database (Cloud)** | PostgreSQL 16+ (`pg.Pool`) | Multi-tenant cloud with RLS, advisory-locked migrations & audit trigger |
+| **Database (Local)** | PGlite WASM (`@electric-sql/pglite`) + `pgvector` | Zero-dependency embedded PostgreSQL engine for desktop/dev |
+| **Desktop Packaging** | Electron `45.8.x` + `electron-builder` | Native Windows desktop installer (`.exe`) |
+| **AI Providers** | `@google/genai`, `openai`, `@anthropic-ai/sdk` | Multi-model orchestration with fail-closed PII/secret guardrails |
+| **Observability** | OpenTelemetry OTLP + `prom-client` + Sentry 10 | Distributed tracing, `/metrics` Prometheus scrape, error tracking & RUM |
+| **Testing** | Vitest `4.1.x` + Playwright `1.57.x` + `axe-core` | Unit, integration, accessibility, bundle-size, parity & E2E verification |
 
 ---
 
 ## Deployment Modes
 
-CyberDocGen supports three deployment topologies from the exact same codebase:
-
 | Mode | Infrastructure | Auth | Database | Best For |
 |---|---|---|---|---|
-| **Desktop (Default)** | Windows 10/11 PC | Local admin bypass | PGlite WASM (embedded) | Single-user, fully air-gapped workstations |
-| **On-Premises VM** | Linux/Windows Server | LDAP / Active Directory | PostgreSQL | Enterprise internal network deployment |
-| **Cloud** | Docker / Kubernetes | Enterprise SSO / OIDC | PostgreSQL | Scalable multi-tenant cloud deployment |
+| **Desktop (`DEPLOYMENT_MODE=local`)** | Windows 10/11 Electron app | Loopback local bypass (`LOCAL_IPC_TOKEN`) | Embedded PGlite WASM + `pgvector` | Single-user, local-first, or air-gapped workstations |
+| **Docker / On-Premises VM** | `Dockerfile` / `docker-compose.prod.yml` (`node:22.14.0-alpine`, `postgres:16.8-alpine`) | Enterprise Email/MFA, LDAP/AD, or Entra ID | PostgreSQL 16+ | Self-hosted enterprise network deployments |
+| **Kubernetes Cloud (`DEPLOYMENT_MODE=cloud`)** | `k8s/` (HPA 3–12, PDB, `readOnlyRootFilesystem`, UID `10001`, migration Job) | Enterprise SSO (Entra ID / OIDC) + MFA | Managed PostgreSQL 16+ + GCS | Horizontally scalable multi-tenant cloud deployments |
+| **Firebase Cloud Functions (Optional)** | `server/firebase.ts` + `firebase.json` | Enterprise SSO / OIDC | Managed PostgreSQL 16+ + GCS | Serverless HTTP adapter deployment |
 
 ---
 
 ## Quick Start
 
 ### Prerequisites
-- Node.js ≥ 20.0.0 (Node 22 LTS recommended)
-- npm ≥ 10.0.0
+- Node.js `>=22.12.0` (Node 22 LTS)
+- npm `>=10.0.0`
 - Git
 
 ### 1. Clone & Install
@@ -271,43 +246,68 @@ npm install
 ```
 
 ### 2. Configure Environment
+Copy `.env.example` (for local development) or `.env.production.example` (for cloud production) to `.env`:
+
 ```bash
 cp .env.example .env
 ```
 
-Configure your `.env` with security keys and your choice of AI provider:
+Generate a strong 64-character hex `ENCRYPTION_KEY`:
+```bash
+npx tsx scripts/generate-encryption-key.ts
+```
+
+Key environment variables (see `.env.example` and `.env.production.example` for the full list):
 ```dotenv
-# Leave blank to use embedded PGlite WASM (recommended for local desktop)
-DATABASE_URL=
+# Core runtime mode: "local" (embedded PGlite) or "cloud" (managed PostgreSQL)
+NODE_ENV=development
+DEPLOYMENT_MODE=local
+LOCAL_SERVER=true
+HOST=127.0.0.1
+PORT=5000
 
-# Cryptographic secrets — generate with: openssl rand -hex 32
-SESSION_SECRET=replace-with-a-random-32-char-secret
-ENCRYPTION_KEY=replace-with-a-64-char-hex-key-0000000000000000
-DATA_INTEGRITY_SECRET=replace-with-a-random-secret
+# Required in DEPLOYMENT_MODE=cloud (ignored in local PGlite mode)
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/cyberdocgen
 
-# AI Providers (configure at least one)
-GOOGLE_GENERATIVE_AI_KEY=AIza...
-OPENAI_API_KEY=sk-...
-ANTHROPIC_API_KEY=sk-ant-...
+# Cryptographic secrets (ALL required in cloud production; >= 32 chars, 64-char hex for ENCRYPTION_KEY)
+SESSION_SECRET=replace-with-random-secret-minimum-32-characters
+ENCRYPTION_KEY=replace-with-64-char-hex-key-from-generate-encryption-key-script
+DATA_INTEGRITY_SECRET=replace-with-random-integrity-secret-minimum-32-chars
+AUDIT_LOG_SECRET=replace-with-random-audit-hmac-secret-minimum-32-chars
+
+# Explicit CORS allowlist & canonical public URL (required in cloud production)
+ALLOWED_ORIGINS=http://localhost:5000,http://127.0.0.1:5000
+BASE_URL=http://localhost:5000
+
+# AI Providers (configure at least one; omit for offline/air-gap mode)
+GOOGLE_GENERATIVE_AI_KEY=
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+
+# Optional Observability
+METRICS_API_KEY=
+SENTRY_DSN=
+OTEL_EXPORTER_OTLP_ENDPOINT=
 ```
 
 ### 3. Build & Run
 ```bash
-# Push database schema
-npm run db:push
-
-# Start local server
+# Start local development server (embedded PGlite + Vite HMR)
 npm run dev
 
-# Or run complete desktop production build
+# Or build and run standalone production server
 npm run build
-npm run start
+npm start
+
+# Build Windows desktop installer
+npm run build:win:release
 ```
 
-Access the application:
-* Web Application: `http://localhost:5000` (or configured port)
-* Health Check: `http://localhost:5000/health`
-* Swagger API Documentation: `http://localhost:5000/api-docs` (when `ENABLE_SWAGGER=true`)
+Access the running server:
+- Web Application: `http://localhost:5000`
+- Health / Readiness / Liveness Probes: `http://localhost:5000/health`, `/ready`, `/live`
+- Prometheus Metrics: `http://localhost:5000/metrics` (authenticated or via `METRICS_API_KEY`)
+- Swagger OpenAPI 3.1 UI: `http://localhost:5000/api-docs` (enabled automatically in `NODE_ENV=development`, or in production when `ENABLE_SWAGGER=true`)
 
 ---
 
@@ -315,61 +315,73 @@ Access the application:
 
 ### Multi-Provider Orchestration Matrix
 
-| Provider | Model | Primary Capabilities |
-|---|---|---|
-| **Google** | **Gemini 3.8 Flash** | High-velocity policy generation, RAG summarization, low-latency MCP tools |
-| **Google** | **Gemini Vision** | Multimodal screenshot verification, architecture diagram-to-graph extraction |
-| **OpenAI** | **GPT-5.4** | Deep legal and regulatory synthesis, complex gap analysis |
-| **Anthropic** | **Claude Sonnet 4.6** | Multi-step control mapping, extended architectural reasoning |
+| Provider | Primary Model | Fallback Model | Configuration Env Vars |
+|---|---|---|---|
+| **Google** | `gemini-2.5-pro` | `gemini-2.5-flash` | `GEMINI_PRO_MODEL`, `GEMINI_FLASH_MODEL` |
+| **OpenAI** | `gpt-5.4` | `gpt-5-mini` | `OPENAI_PRIMARY_MODEL`, `OPENAI_FALLBACK_MODEL` |
+| **Anthropic** | `claude-sonnet-4-6` | `claude-opus-4-6` | `ANTHROPIC_PRIMARY_MODEL`, `ANTHROPIC_FALLBACK_MODEL` |
+
+All external AI calls pass through fail-closed PII/PHI & secret redaction (`aiGuardrailsService`), organization residency/BAA/air-gap egress enforcement (`enforceAIEgressPolicy`), per-provider circuit breakers, and token budget accounting.
+
+---
+
+## Security & Compliance Highlights
+
+- **Encryption & Honest Attestations**: AES-256-GCM field encryption with AAD binding (`ENCRYPTION_KEY`), separate `DATA_INTEGRITY_SECRET` and `AUDIT_LOG_SECRET`, OS `safeStorage` in Electron desktop, software HMAC seals (`SoftwareHMAC:`) with optional `HSM_PROVIDER`/`IKmsKeyStore` hooks, and dynamic PDF watermarking (`NONE_WATERMARK_ONLY`).
+- **Tamper-Evident Audit Chain**: Per-organization serialized HMAC-SHA256 hash chain over all 13 forensic columns, PostgreSQL `prevent_audit_log_mutation` trigger, and `GET /api/audit-trail/verify-chain`.
+- **Defense-in-Depth**: DNS-pinned `safeFetch()` SSRF protection, strict CSP with per-request nonce injection, session-bound CSRF, RBAC (`requireSystemAdmin` / `requireOrganizationRole`), and PostgreSQL RLS across 25 multi-tenant tables.
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and full security control boundaries.
 
 ---
 
 ## Validation & Quality Gates
 
-CyberDocGen enforces a rigorous quality and security pipeline:
-
-| Gate | Tool | Status | Metrics |
-|---|---|:---:|---|
-| **TypeScript Type Safety** | `tsc` strict | ✅ Passing | **0 errors** across all client & server modules |
-| **Linting & Code Style** | ESLint 9 | ✅ Passing | **0 errors, 0 warnings** |
-| **Unit & Integration Tests** | Vitest 4.1 | ✅ Passing | **180 / 180 test files passed (100%)** |
-| **Total Test Suite Volume** | Vitest | ✅ Passing | **1,633 / 1,633 tests passed (0 skipped, 0 failed)** |
-| **Build & Packaging** | Vite + esbuild | ✅ Passing | Clean client bundle and Electron distribution |
-
 ### Local Verification Commands
 ```bash
-npm run check          # TypeScript type check (0 errors)
-npm run lint           # ESLint verification
-npm run test:run       # Full test execution (1,633 tests)
-npm run build          # Client and server production build
-npm run build:desktop  # Complete desktop distribution build
+npm run check               # Strict TypeScript check (server, client, shared + tsconfig.electron.json)
+npm run lint                # ESLint 9 + eslint-plugin-security
+npm run test:run            # Vitest unit & integration test suite
+npm run test:a11y           # Accessibility test suite (axe-core)
+npm run db:validate-parity  # Strict Drizzle <-> Postgres/PGlite migration parity gate (76 tables, 194 indexes)
+npm run test:size           # Production build + client bundle size budget enforcement
+npm run test:e2e            # Playwright end-to-end suite
+npm run build               # Production Vite client + esbuild server & Electron bundles
+npm run build:desktop       # Full desktop build
+npm run build:win:release   # Windows NSIS installer build via electron-builder
 ```
 
 ---
 
 ## Documentation Map
 
-### Architecture & Standards
-* [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Comprehensive technical architecture
-* [docs/MODEL_CARDS.md](docs/MODEL_CARDS.md) — AI model specifications and governance
-* [docs/LOCAL_FIRST_SECURITY_ARCHITECTURE.md](docs/LOCAL_FIRST_SECURITY_ARCHITECTURE.md) — Cryptographic and storage protections
-* [docs/LOCAL_FIRST_ERROR_HANDLING.md](docs/LOCAL_FIRST_ERROR_HANDLING.md) — Local error handling standards
+### Architecture & API
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Canonical technical architecture specification
+- [docs/API_ENDPOINTS.md](docs/API_ENDPOINTS.md) — REST (`/api/v1/*`) & MCP JSON-RPC 2.0 endpoint reference
+- [docs/OPENAPI.md](docs/OPENAPI.md) — OpenAPI 3.1 / Swagger UI usage and client codegen
+- [docs/MODEL_CARDS.md](docs/MODEL_CARDS.md) — AI model specifications and governance
 
-### Deployment & Operations
-* [docs/WINDOWS_DESKTOP_GUIDE.md](docs/WINDOWS_DESKTOP_GUIDE.md) — Windows desktop installation guide
-* [docs/ENVIRONMENT_SETUP.md](docs/ENVIRONMENT_SETUP.md) — Environment configuration reference
-* [docs/TESTING.md](docs/TESTING.md) — Testing strategy and QA framework
+### Security, Compliance & Operations
+- [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy & implemented security control boundaries
+- [docs/LOCAL_FIRST_SECURITY_ARCHITECTURE.md](docs/LOCAL_FIRST_SECURITY_ARCHITECTURE.md) — Desktop cryptographic and storage architecture
+- [docs/WINDOWS_DESKTOP_GUIDE.md](docs/WINDOWS_DESKTOP_GUIDE.md) — Windows desktop installation guide
+- [docs/ENVIRONMENT_SETUP.md](docs/ENVIRONMENT_SETUP.md) — Environment configuration reference
+- [docs/TESTING.md](docs/TESTING.md) — Testing strategy and QA framework
+- [LICENSES_ALLOWED.md](LICENSES_ALLOWED.md) — Third-party dependency license policy
 
 ---
 
-## Contributing & License
+## Contributing & Licensing
 
 We welcome contributions from the cybersecurity, GRC, and developer communities. Please review [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before submitting Pull Requests.
 
-CyberDocGen is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+### Dual-License Model (Source-Available)
+CyberDocGen is **source-available** software distributed under a dual-license model:
+- **Noncommercial Use (Free):** Licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`) for personal, educational, charitable, public research, government, and other noncommercial purposes.
+- **Commercial Use (Paid):** Commercial, for-profit, and enterprise business deployments require a commercial license under a separate Commercial License Agreement. See **[COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)** for commercial licensing tiers and contact details.
 
 <div align="center">
 
-Built with ❤️ for the global cybersecurity and compliance community.
+Built for the global cybersecurity and compliance community.
 
 </div>

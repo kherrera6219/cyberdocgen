@@ -15,7 +15,9 @@ const selectResults = vi.hoisted(() => [] as any[]);
 const selectChain = vi.hoisted(() => {
   const chain: any = {
     innerJoin: vi.fn(() => chain),
+    where: vi.fn(() => chain),
     orderBy: vi.fn(() => chain),
+    limit: vi.fn(() => chain),
     then: (resolve: any, reject?: any) =>
       Promise.resolve(selectResults.shift() ?? []).then(resolve, reject),
   };
@@ -39,6 +41,25 @@ vi.mock("../../../server/replitAuth", () => ({
   isAuthenticated: (_req: any, _res: any, next: any) => next(),
   getRequiredUserId: getRequiredUserIdMock,
   getUserId: getUserIdMock,
+  requireSystemAdmin: vi.fn(() => async (req: any, res: any, next: any) => {
+    const userId = getUserIdMock(req);
+    if (!userId) {
+      return res.status(401).json({ success: false, error: { code: "UNAUTHORIZED", message: "Unauthorized" } });
+    }
+    const user = await usersFindFirstMock();
+    if (!user || !["admin", "superadmin", "platform_admin"].includes(user.role)) {
+      return res.status(403).json({ success: false, error: { code: "FORBIDDEN", message: "Admin access required" } });
+    }
+    next();
+  }),
+  requireOrganizationRole: vi.fn(() => (_req: any, _res: any, next: any) => next()),
+}));
+
+vi.mock("../../../server/middleware/multiTenant", () => ({
+  requireOrganization: (req: any, _res: any, next: any) => {
+    req.organizationId = req.organizationId ?? "org-1";
+    next();
+  },
 }));
 
 vi.mock("../../../server/db", () => ({
@@ -173,12 +194,26 @@ describe("admin routes", () => {
         },
       },
     ]);
-    // For GET /api/admin/stats select query
-    selectResults.push([
-      { fileType: "pdf", isSecurityLocked: true },
-      { fileType: "docx", isSecurityLocked: false },
-      { fileType: "xlsx", isSecurityLocked: true },
-    ]);
+    // For GET /api/admin/stats select queries (orgUsers, activeIntegrations, orgCloudFiles, recentAudits)
+    selectResults.push(
+      [
+        { id: "admin-1", role: "admin", isActive: true, twoFactorEnabled: true },
+        { id: "user-2", role: "user", isActive: true, twoFactorEnabled: false },
+      ],
+      [
+        {
+          id: "integration-1",
+          provider: "google_drive",
+          isActive: true,
+        },
+      ],
+      [
+        { fileType: "pdf", isSecurityLocked: true },
+        { fileType: "docx", isSecurityLocked: false },
+        { fileType: "xlsx", isSecurityLocked: true },
+      ],
+      [{ id: "audit-1" }],
+    );
     dbDeleteWhereMock.mockResolvedValue(undefined);
 
     getOAuthSettingsForUIMock.mockResolvedValue({ googleConfigured: true, microsoftConfigured: false });

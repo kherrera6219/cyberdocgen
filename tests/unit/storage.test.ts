@@ -329,7 +329,18 @@ describe('Storage Layer Tests', () => {
       expect(await storage.revokeInvitation('missing-invite')).toBe(false);
       expect(await storage.acceptInvitation('missing-token', userB.id)).toBeUndefined();
       expect(await storage.revokeInvitation(invitation.id)).toBe(true);
-      const accepted = await storage.acceptInvitation('invite-token', userB.id);
+      // Revoked invitations must be rejected (DM-C2)
+      expect(await storage.acceptInvitation('invite-token', userB.id)).toBeUndefined();
+
+      const validInvitation = await storage.createInvitation({
+        email: 'invitee-valid@example.com',
+        token: 'invite-token-valid',
+        invitedBy: userA.id,
+        organizationId: 'org-1',
+        expiresAt: new Date(Date.now() + 1000 * 60 * 60),
+      } as any);
+      expect(validInvitation.status).toBe('pending');
+      const accepted = await storage.acceptInvitation('invite-token-valid', userB.id);
       expect(accepted?.status).toBe('accepted');
 
       const activeSession = await storage.createUserSession({

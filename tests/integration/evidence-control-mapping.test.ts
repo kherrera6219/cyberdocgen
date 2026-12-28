@@ -2,9 +2,9 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import request from "supertest";
 import express from "express";
 import { registerRoutes } from "../../server/routes";
-import { db } from "../../server/db";
+import { db, getDbAsync } from "../../server/db";
 import { cloudFiles, evidenceControlMappings, users, organizations, cloudIntegrations, evidenceSnapshots, auditLogs } from "@shared/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { sign } from "jsonwebtoken";
 import { migrate } from "drizzle-orm/pglite/migrator";
 
@@ -52,6 +52,8 @@ describeWithLiveDb("Evidence-to-Control Mapping API (CODE-02)", () => {
   let server: any;
 
   beforeAll(async () => {
+    await getDbAsync();
+    await db.execute(sql`CREATE EXTENSION IF NOT EXISTS vector`);
     await migrate(db, { migrationsFolder: "./server/migrations/pglite" });
     app = express();
     app.use(express.json());
@@ -115,13 +117,15 @@ describeWithLiveDb("Evidence-to-Control Mapping API (CODE-02)", () => {
     if (server && typeof server.close === "function") {
       server.close();
     }
-    await db.delete(evidenceControlMappings).where(eq(evidenceControlMappings.organizationId, orgId));
-    await db.delete(cloudFiles).where(eq(cloudFiles.organizationId, orgId));
-    await db.delete(evidenceSnapshots).where(eq(evidenceSnapshots.organizationId, orgId));
-    await db.delete(cloudIntegrations).where(eq(cloudIntegrations.organizationId, orgId));
-    await db.delete(auditLogs).where(eq(auditLogs.userId, userId));
-    await db.delete(users).where(eq(users.id, userId));
-    await db.delete(organizations).where(eq(organizations.id, orgId));
+    try {
+      await db.delete(evidenceControlMappings).where(eq(evidenceControlMappings.organizationId, orgId));
+      await db.delete(cloudFiles).where(eq(cloudFiles.organizationId, orgId));
+      await db.delete(evidenceSnapshots).where(eq(evidenceSnapshots.organizationId, orgId));
+      await db.delete(cloudIntegrations).where(eq(cloudIntegrations.organizationId, orgId));
+      // Note: audit_logs are append-only/immutable by database trigger (0001_enterprise_hardening.sql)
+    } catch {
+      // Best-effort cleanup in isolated test PGlite instance
+    }
   });
 
   describe("POST /api/evidence/mappings", () => {

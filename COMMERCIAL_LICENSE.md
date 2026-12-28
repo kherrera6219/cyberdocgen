@@ -1,28 +1,30 @@
 # Commercial License Information
 
-## CyberDocGen Commercial License
+## CyberDocGen Dual-License Model
 
-CyberDocGen is available under a dual-license model:
+CyberDocGen (`cyberdocgen`) is **source-available** software offered under a dual-license model:
 
-### Free for Noncommercial Use
-The software is free to use under the **PolyForm Noncommercial License 1.0.0** for:
+### 1. Free for Noncommercial Use (`PolyForm-Noncommercial-1.0.0`)
+The software is free to use under the **PolyForm Noncommercial License 1.0.0** (`SPDX: PolyForm-Noncommercial-1.0.0`, declared in `package.json` and [LICENSE](LICENSE)) for:
 - Personal use and hobby projects
 - Educational institutions
 - Charitable organizations
 - Public research organizations
 - Government institutions
-- Any noncommercial purpose
+- Any noncommercial purpose permitted under the license text
 
-See the [LICENSE](LICENSE) file for full terms.
+> **Note:** `PolyForm-Noncommercial-1.0.0` is a **source-available noncommercial license** (not an OSI-approved open-source license). Review [LICENSE](LICENSE) for full legal terms.
 
-### Paid Commercial License
-For commercial use, including but not limited to:
-- Use in a commercial organization
-- Integration into commercial products or services
-- Providing services to customers using this software
-- Any use that generates revenue or is part of a for-profit business
+### 2. Paid Commercial License
+For any commercial use—including, without limitation:
+- Internal use within a for-profit business or commercial organization
+- Integration into commercial products or SaaS offerings
+- Providing consulting, managed compliance, or audit services to customers using this software
+- Any use that generates revenue or supports a for-profit operation
 
-You must purchase a commercial license.
+you must obtain a **Commercial License Agreement** from the licensor.
+
+---
 
 ## Commercial Licensing Options
 
@@ -49,51 +51,57 @@ You must purchase a commercial license.
 - 24/7 priority support
 - Dedicated success manager
 - Customization services
-- On-premise deployment options
-- Service level agreements (SLA)
+- On-premises, Kubernetes, and air-gapped deployment options
+- Service Level Agreements (SLA)
 - Training and onboarding
+
+---
 
 ## How to Purchase
 
-Contact us for commercial licensing:
+Contact us for commercial licensing, enterprise procurement questionnaires, or SBOM/dependency compliance documentation (see also [LICENSES_ALLOWED.md](LICENSES_ALLOWED.md)):
 
-**Email:** kevin@cyberdocgen.com  
-**Website:** https://cyberdocgen.com  
-**GitHub:** https://github.com/kherrera6219/cyberdocgen
+- **Email:** kevin@cyberdocgen.com
+- **Website:** https://cyberdocgen.com
+- **GitHub:** https://github.com/kherrera6219/cyberdocgen
+
+---
 
 ## Frequently Asked Questions
 
 ### Q: Can I use CyberDocGen for my business?
-A: You need a commercial license if your business generates revenue or the use is part of a for-profit operation.
+A: You need a commercial license if your organization is a for-profit entity or uses the software in connection with commercial operations or revenue-generating services.
 
-### Q: Can educational institutions use CyberDocGen for free?
-A: Yes! Educational institutions can use CyberDocGen for free under the noncommercial license.
+### Q: Can educational institutions or government agencies use CyberDocGen for free?
+A: Yes. Educational institutions, charitable organizations, public research organizations, and government institutions may use CyberDocGen for free under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)).
 
 ### Q: What happens if I'm not sure whether my use is commercial?
-A: Contact us at kevin@cyberdocgen.com and we'll help you determine the right license for your use case.
+A: Contact kevin@cyberdocgen.com and we will clarify licensing requirements for your use case.
 
-### Q: Can I modify the source code under the commercial license?
-A: Yes, commercial licenses include the right to modify and customize the software for your needs.
+### Q: Can I modify the source code under a commercial license?
+A: Yes. Commercial licenses include the right to modify and customize the software for your organization's internal needs as specified in the Commercial License Agreement.
 
 ### Q: Do you offer discounts for nonprofits?
-A: Yes! Contact us for special pricing for registered nonprofit organizations.
+A: Noncommercial use by charitable organizations is covered under `PolyForm-Noncommercial-1.0.0`. For commercial support or SLAs, contact us for nonprofit pricing.
 
-### Q: Can I get a trial before purchasing?
-A: Yes, we offer a 30-day evaluation period for commercial licenses. Contact us to get started.
-
-## Terms and Conditions
-
-Commercial licenses are governed by a separate Commercial License Agreement that will be provided upon purchase. Key terms include:
-
-- License grant for commercial use
-- Support and maintenance terms
-- Warranty and liability provisions
-- Termination conditions
-- Payment terms
-
-For questions about commercial licensing, contact kevin@cyberdocgen.com.
+### Q: Can I evaluate CyberDocGen before purchasing?
+A: Yes. We offer a 30-day evaluation period for commercial licenses. Contact kevin@cyberdocgen.com to request an evaluation agreement.
 
 ---
 
-**Last Updated:** January 2026  
-**License Version:** PolyForm Noncommercial 1.0.0
+## Terms and Conditions
+
+Commercial licenses are governed by a separate **Commercial License Agreement** provided upon purchase. Key terms include:
+- Commercial license grant and user/deployment scope
+- Support, maintenance, and SLA commitments
+- Warranty and liability provisions
+- Termination and renewal terms
+- Payment terms
+
+For questions about commercial licensing or enterprise procurement, contact kevin@cyberdocgen.com.
+
+---
+
+**Package:** `cyberdocgen@2.4.0`  
+**Noncommercial License Identifier:** `PolyForm-Noncommercial-1.0.0` (see [LICENSE](LICENSE))  
+**Commercial License:** Separate Commercial License Agreement (this document)

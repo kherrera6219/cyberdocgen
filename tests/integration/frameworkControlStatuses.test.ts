@@ -73,8 +73,14 @@ describe('FrameworkControlStatuses Routes', () => {
                 { id: 1, controlId: 'ctrl-1', status: 'implemented' }
             ];
 
+            const mockOffset = vi.fn().mockResolvedValue(mockStatuses);
+            const mockLimit = vi.fn().mockImplementation(() => ({
+                offset: mockOffset
+            }));
             const mockWhere = vi.fn().mockImplementation(() => ({
-                orderBy: vi.fn().mockResolvedValue(mockStatuses)
+                orderBy: vi.fn().mockImplementation(() => ({
+                    limit: mockLimit
+                }))
             }));
             const mockFrom = vi.fn().mockImplementation(() => ({
                 where: mockWhere
@@ -133,12 +139,15 @@ describe('FrameworkControlStatuses Routes', () => {
 
     describe('GET /api/framework-control-statuses/summary', () => {
         it('returns summary statistics', async () => {
-            const mockStatuses = [
-                { framework: 'iso27001', status: 'implemented' },
-                { framework: 'iso27001', status: 'in_progress' }
+            const mockAggregatedRows = [
+                { framework: 'iso27001', status: 'implemented', count: 1 },
+                { framework: 'iso27001', status: 'in_progress', count: 1 }
             ];
 
-            const mockWhere = vi.fn().mockResolvedValue(mockStatuses);
+            const mockGroupBy = vi.fn().mockResolvedValue(mockAggregatedRows);
+            const mockWhere = vi.fn().mockImplementation(() => ({
+                groupBy: mockGroupBy
+            }));
             const mockFrom = vi.fn().mockImplementation(() => ({
                 where: mockWhere
             }));
@@ -153,6 +162,8 @@ describe('FrameworkControlStatuses Routes', () => {
             expect(response.body.success).toBe(true);
             expect(response.body.data.summary.iso27001).toBeDefined();
             expect(response.body.data.summary.iso27001.total).toBe(2);
+            expect(response.body.data.summary.iso27001.implemented).toBe(1);
+            expect(response.body.data.summary.iso27001.inProgress).toBe(1);
         });
     });
 });

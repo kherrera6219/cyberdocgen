@@ -1,271 +1,155 @@
 # CyberDocGen Architecture Documentation
 
-See [DIAGRAMS.md](DIAGRAMS.md) for rendered system, deployment, AI, and evidence-flow diagrams.
+> **Canonical Reference:** This document is the authoritative technical architecture specification for `cyberdocgen@2.4.0` (superseding historical snapshots under `docs/archive/`). See [DIAGRAMS.md](DIAGRAMS.md) for visual diagrams and [API_ENDPOINTS.md](API_ENDPOINTS.md) for the HTTP & MCP endpoint reference.
+
+---
 
 ## System Overview
 
-CyberDocGen is an enterprise-grade compliance management platform that leverages multiple AI models to automate compliance workflows. The system is built with modern web technologies and designed for scalability, security, and performance. It supports ISO 27001:2022, SOC 2, FedRAMP, and NIST 800-53 Rev 5 frameworks with comprehensive document generation, gap analysis, and risk assessment capabilities.
+CyberDocGen (`cyberdocgen@2.4.0`) is a dual-mode (local-first desktop and multi-tenant cloud) Governance, Risk, and Compliance (GRC) platform built as a TypeScript monorepo. It supports **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5** workflows including AI-assisted document generation, gap analysis, OSCAL 1.1 System Security Plan (SSP) synthesis, Infrastructure-as-Code (IaC) drift detection, Policy-as-Code synthesis, multimodal evidence review, Customer Trust Center portals, and tamper-evident audit logging.
+
+---
 
 ## Architecture Components
 
 ### Frontend Architecture
-- **Framework**: React 18.3 with TypeScript 5.9
-- **Build Tool**: Vite 6.4 for fast development and optimized production builds
-- **UI Library**: Radix UI primitives (52+ components) with shadcn/ui components
-- **Styling**: Tailwind CSS 3.4 with custom design tokens
-- **State Management**: TanStack React Query for server state, React Hook Form + Zod for forms
-- **Routing**: Wouter for lightweight client-side routing
-- **Pages**: 42 fully verified, reachable routes across all compliance, AI, and administrative domains
-- **Components**: 100+ organized, reusable UI components (extracted out of monolithic pages)
-- **Data Layers**: Static compliance datasets (FedRAMP, NIST, SOC2, ISO27001) decoupled into `client/src/data/frameworks/`
-- **Custom Hooks**: 9 specialized React hooks
-- **Performance**: 86% bundle size reduction with code splitting (40+ lazy-loaded routes)
+- **Framework**: React `18.3.1` with TypeScript `5.9.x` (`^5.9.3`)
+- **Build Tool**: Vite `6.4.x` (`^6.4.2`) with manual vendor chunking (all production chunks `< 250 KB`, enforced via `scripts/check-bundle-size.ts`) and optional `rollup-plugin-visualizer` (`ANALYZE=true`)
+- **UI Library**: Radix UI primitives with shadcn/ui components and Tailwind CSS `3.4.x`
+- **State Management & Forms**: TanStack React Query (`@tanstack/react-query`) for server state, React Hook Form + Zod for client validation, `apiRequest()` with CSRF & structured error envelope parsing (`client/src/lib/queryClient.ts`, `client/src/lib/errorFormatter.ts`)
+- **Internationalization & Accessibility**: `i18next` + `react-i18next` (`client/src/i18n/`), locale-aware date/time formatting, `<MotionConfig reducedMotion="user">`, `:focus-visible` outlines, and WCAG contrast utilities
+- **Routing**: Wouter with lazy-loaded route modules and route-scoped `<ErrorBoundary>` recovery
+- **Framework Unification**: Shared `<ComplianceFrameworkPage />` (`client/src/components/ComplianceFrameworkPage.tsx`) powering ISO 27001, SOC 2, FedRAMP, and NIST pages with DB-persisted optimistic control updates
+- **Pure-TS Shared Contracts**: Browser code imports DTO types from `shared/types/schema.ts` with zero `drizzle-orm` runtime imports in the client bundle
 
 ### Backend Architecture
-- **Runtime**: Node.js 22 with Express.js 4.21 framework
-- **Language**: TypeScript 5.9 for type safety
-- **Database**: Dual-engine architecture with Drizzle ORM 0.39
-  - **Local Mode**: Embedded PGlite (WASM) with local file storage for zero-dependency desktop execution
-  - **Server Mode**: PostgreSQL 16 (Neon Serverless) with connection pooling
-  - **Vector Search**: `pgvector` enabled for 1536-dimensional embeddings (RAG)
-  - Automatic migration execution and health checking on startup
-- **Storage Layer**: Domain-Driven Design using the **Repository Pattern** and a **Composition Facade** (`server/storage.ts` orchestrates 15 independent domain repositories).
-- **Authentication**: Enterprise authentication with MFA support
-- **AI Integration**: Multi-model orchestration (OpenAI GPT-5.4, Anthropic Claude Sonnet 4.6, Google Gemini 3.8 Flash & Gemini Vision)
-- **Storage**: Cloud object storage for document assets (Google Cloud Storage)
-- **Route Modules**: 32 organized API route modules
-- **Business Services**: 61 specialized service modules
-- **Middleware Stack**: 10-layer security and monitoring middleware
+- **Package & Runtime**: `cyberdocgen@2.4.0`, Node.js `>=22.12.0` (Node 22 LTS), Express `4.22.x` (`^4.22.3`), TypeScript `5.9.x` (`^5.9.3`)
+- **Application Factory & Entrypoints**:
+  - `server/app.ts` — canonical Express app factory (`createApp()`, `initializeApp()`), ordered middleware & provider bootstrap, fail-fast crash handlers, and centralized graceful shutdown coordinator
+  - `server/index.ts` — standalone HTTP server entrypoint preloading `server/instrument.ts` before Express/HTTP/DB modules; automatically listens on standalone Node/Docker/Kubernetes/Electron runtimes (whenever not running inside Firebase Cloud Functions)
+  - `server/firebase.ts` — isolated optional Firebase Cloud Functions v2 `onRequest` adapter (`createFirebaseApiHandler`)
+- **ORM & Schema**: Drizzle ORM `0.45.2` (`^0.45.2`) managing **76 canonical tables** across `shared/schema.ts`, `shared/schema/vectors.ts`, and `shared/schema-migrations.ts` with **194 indexes** (verified via `npm run db:validate-parity` / `scripts/validate-schema-parity.ts`)
+- **Storage & Repository Layer**: Composition facade (`server/storage.ts`) orchestrating **23 domain repositories** (`server/repositories/*Repository.ts`) with shared pagination normalization, transaction helpers, and constant-time comparisons (`server/repositories/utils.ts`)
+- **API Route Layer**: **60 route modules** (58+ core and domain routers under `server/routes/`, including `server/routes/ai/`, `server/routes/privacy.ts`, and `server/routes/auditorComments.ts`) mounted by `server/routes.ts` with `/api/v1/*` prefix support and `API-Version: 1` response headers
+- **Provider Abstractions (`server/providers/`)**:
+  - Database: `PostgresDbProvider` (cloud) / `PgliteDbProvider` (local desktop) via shared handle registry (`server/providers/db/registry.ts`)
+  - Object Storage: `CloudStorageProvider` (GCS via `objectStorageService` with circuit breaker and HEAD metadata) / `LocalFsStorageProvider` (async `fs.promises` with `path.relative` + `realpath` symlink confinement)
+  - Secrets: `EnvironmentSecretsProvider` (cloud, with KMS backend hook `IKmsSecretsBackend`) / `WindowsCredManSecretsProvider` (local desktop, with Electron `safeStorage` delegate hook `ILocalSecretsDelegate`)
+  - Authentication: Enterprise email/password + TOTP MFA, Microsoft Entra ID OIDC/PKCE (`EntraIdAuthProvider`), Replit OIDC, LDAP/Active Directory, and loopback-only `LocalAuthBypassProvider` (desktop)
 
-### Database Design
-- **Engines**: PGlite 0.4 (Local Embedded) and PostgreSQL 16 (Server)
-- **Vector Search**: `pgvector` extension used for semantic policy lookups
-- **ORM**: Drizzle ORM 0.39 with type-safe queries and schemas
-- **Connection Pool**: 20 max connections (Server mode) or direct WASM boundary (Local mode)
-- **Resilience**: Health checks, connection testing, graceful degradation
-- **Schema**: Multi-tenant with organization-based data isolation (40+ tables, 1,670+ lines)
-- **Migrations**: Automated through Drizzle Kit
-- **Audit Trail**: Comprehensive activity logging with integrity verification
-- **Indexes**: 40+ optimized indexes for performance
-- **Data Models**: Complete coverage for users, organizations, documents, compliance, AI, security
-- **Data Retention**: Automated GDPR/CCPA-compliant deletion with policy-driven retention periods
+---
 
-## AI Services Architecture
+## Dual-Mode Database Architecture
+
+CyberDocGen runs two PostgreSQL-compatible engines from the same Drizzle schema and byte-identical migrations (`server/migrations/postgres/` and `server/migrations/pglite/`). Legacy SQLite (`SqliteDbProvider` and `server/migrations/sqlite/`) has been retired.
+
+| Aspect | Cloud Mode (`DEPLOYMENT_MODE=cloud`) | Local / Desktop Mode (`DEPLOYMENT_MODE=local`) |
+|---|---|---|
+| **Provider** | `PostgresDbProvider` (`server/providers/db/postgres.ts`) | `PgliteDbProvider` (`server/providers/db/pglite.ts`) |
+| **Engine & Driver** | Managed PostgreSQL 16+ via `pg.Pool` + `drizzle-orm/node-postgres` | Embedded WASM PGlite (`@electric-sql/pglite`) + `drizzle-orm/pglite` |
+| **Connection Pooling** | Configurable `PG_POOL_MAX` (default `20`), `idleTimeoutMillis: 30000`, `connectionTimeoutMillis: 5000`, `statement_timeout: 30000`, `idle_in_transaction_session_timeout: 30000`, TLS (`sslmode=require`) | Direct in-process WASM boundary (`pgdata/` under user data directory) |
+| **Migrations** | Drizzle migrations guarded by `pg_advisory_lock(8842109)` / `pg_advisory_unlock` (also runnable via K8s pre-deploy migration Job) | Official `drizzle-orm/pglite/migrator` (`drizzle.__drizzle_migrations`) with automatic bridge from legacy `public._migrations` |
+| **Vector Search** | `pgvector` extension (`embedding_model` and `embedding_version` metadata tagged per vector) | Bundled PGlite `pgvector` (`dist/vector.tar.gz`) with dimension/space compatibility checks |
+| **Multi-Tenant Defense** | Application-layer `organizationId` scoping + PostgreSQL Row-Level Security (RLS) via `public.current_app_organization_id()` across 25 multi-tenant tables | Single-user local workstation isolation with org-scoped queries |
+| **Audit Immutability** | `BEFORE UPDATE OR DELETE` trigger (`prevent_audit_log_mutation`) on `audit_logs` (with `app.audit_archive_bypass` escape hatch for sealed archival) | Same trigger applied by `0001_enterprise_hardening.sql` |
+| **Backup & Restore** | Managed PostgreSQL snapshots / WAL archiving | `CHECKPOINT` + `pg.dumpDataDir('gzip')` (`.tar.gz`) + SHA-256/HMAC `.integrity.json` sidecar verification + atomic staged swap with rollback |
+| **Retry Policy** | `executeWithRetry()` retries transient SQLSTATE/network errors only with capped exponential backoff + full jitter (never retries `22xxx`/`23xxx`/`42xxx`/`28xxx`/`0Axxx`) | Same transient retry classification |
+
+---
+
+## AI Services & MCP Architecture
 
 ### Multi-Model Orchestration
-The system implements intelligent model selection based on task requirements with automatic fallback:
+`server/services/aiOrchestrator.ts` coordinates model routing (`modelRoutingPolicyService`), token budget enforcement (`tokenBudgetService`, fail-closed in production via `TOKEN_BUDGET_FAIL_CLOSED`), prompt template versioning (`promptTemplateRegistry`), and shared SDK clients (`server/services/aiClients.ts`, 60s timeout via `AI_CLIENT_TIMEOUT_MS`, `maxRetries: 2`):
 
-- **OpenAI GPT-5.4**: Document generation, content analysis (latest flagship model, March 2026)
-- **Anthropic Claude Sonnet 4.6**: Complex reasoning, profile integration (latest reasoning model, March 2026)
-- **Google Gemini 3.1 Pro Preview**: Multimodal analysis, compliance review (latest multimodal model, March 2026)
-- **Automatic Fallback**: Graceful degradation when models are unavailable with health checking
-- **Load Balancing**: Intelligent distribution across available models
+| Provider | Primary Model (Default) | Fallback Model (Default) | Env Overrides |
+|---|---|---|---|
+| **Google Gemini** (`@google/genai`) | `gemini-2.5-pro` | `gemini-2.5-flash` | `GEMINI_PRO_MODEL`, `GEMINI_FLASH_MODEL` |
+| **OpenAI** (`openai`) | `gpt-5.4` | `gpt-5-mini` | `OPENAI_PRIMARY_MODEL`, `OPENAI_FALLBACK_MODEL` |
+| **Anthropic** (`@anthropic-ai/sdk`) | `claude-sonnet-4-6` | `claude-opus-4-6` | `ANTHROPIC_PRIMARY_MODEL`, `ANTHROPIC_FALLBACK_MODEL` |
 
-### AI Guardrails System
-- **Prompt Injection Detection**: Prevents malicious prompt manipulation
-- **PII Redaction**: Automatic detection and removal of sensitive personal information
-- **Output Moderation**: Content safety checks on AI-generated output
-- **Rate Limiting**: Per-user and per-organization AI usage limits
-- **Compliance Validation**: Ensures generated content meets regulatory requirements
+### Fail-Closed AI Guardrails & Egress Controls
+- **Pre- and Post-Generation PII/Secret Redaction (`server/services/aiGuardrailsService.ts`)**: `detectAndRedactPII()` detects and redacts HIPAA Safe Harbor identifiers (SSNs, DOBs, MRNs, ICD-10 codes, street addresses, emails, phones, IBANs, IPv4/IPv6) and credentials/secrets (`sk-ant-*`, `sk-*`, `AIza*`, `AKIA/ASIA*`, `ghp_*`/`github_pat_*`, JWTs, PEM private keys) **before** any text leaves the server.
+- **Opt-In Moderation**: External OpenAI Moderation API calls are disabled by default (`ENABLE_OPENAI_MODERATION=true` or explicit `allowOpenAIModeration` opt-in), receive **only** redacted text (`piiResult.sanitized` / `sanitizedResponse`), and are protected by a 3s `AbortSignal.timeout` and `circuitBreakers.openai`.
+- **Residency, BAA/ZDR & Air-Gap Egress Gate (`enforceAIEgressPolicy`)**: Enforces `AIR_GAP_MODE=true`, HIPAA BAA/ZDR requirements, FedRAMP boundary constraints, and organization data residency policies (`dataResidencyService.validateRegion()`) prior to external LLM invocation.
+- **Health Checks**: `GET /api/ai/health` requires authentication and returns TTL-cached (`60s`) circuit-breaker and API-key availability state rather than firing live LLM completions on every request.
+- **Circuit Breakers & Bulkheads (`server/utils/circuitBreaker.ts`)**: Provider circuit breakers (`openai`, `anthropic`, `gemini`, `cloudStorage`) pass `AbortSignal` timeouts, clear timers in `finally`, enforce `maxHalfOpenRequests = 1`, ignore non-transient 4xx client errors (except `408`/`429`), and isolate external MCP tools onto dedicated per-tool breakers via `getOrCreateBreaker('mcp:' + name)` so failing external tools never trip `circuitBreakers.openai`.
 
-### AI Service Endpoints
-- `/api/ai/health` - Model availability status and health checks
-- `/api/ai/models` - List available AI models and their capabilities
-- `/api/ai/generate-compliance-docs` - Generate compliance documents for frameworks
-- `/api/ai/generate-insights` - Compliance insights generation
-- `/api/ai/analyze-document` - Detailed document content analysis
-- `/api/ai/analyze-quality` - Document quality scoring with recommendations
-- `/api/ai/chat` - Interactive compliance chatbot assistance
-- `/api/ai/risk-assessment` - Automated organizational risk assessment
+### Model Context Protocol (MCP) Integration
+CyberDocGen exposes both a **JSON-RPC 2.0 MCP compatibility endpoint** and **REST agent/tool management endpoints** under `/api/mcp` (`server/mcp/server.ts`), all guarded by `isAuthenticated`, `extractOrganizationContext`, and `aiLimiter` on execution routes:
 
-## Security Architecture
+- **JSON-RPC 2.0 Endpoint**: `POST /api/mcp/rpc` implementing `initialize`, `ping`, `notifications/initialized`, `tools/list`, and `tools/call` (protocol version `2024-11-05`).
+- **REST Endpoints**: `GET /api/mcp/tools`, `GET /api/mcp/tools/:name`, `POST /api/mcp/tools/:name/execute`, `POST /api/mcp/tools/batch` (up-front two-phase validation of all items before executing item 1, max 10 items), `GET /api/mcp/agents`, `GET /api/mcp/agents/:id`, `POST /api/mcp/agents/:id/execute`, `POST /api/mcp/agents/:id/clear`, and `GET /api/mcp/health`.
+- **Multi-Tenant & Memory Isolation**: Every internal and advanced MCP tool requires `context.organizationId` and executes org-scoped queries; `AgentClient` shares `aiClients.ts` + `circuitBreakers`, serializes concurrent turns per `conversationId`, and bounds `activeConversations` (`LRUCache`, max 500, 30m TTL) and `rateLimitTracking` (`LRUCache`, max 5000).
 
-### Authentication & Authorization
-- **Primary Auth**: Replit OpenID Connect
-- **Session Management**: PostgreSQL-backed sessions with configurable TTL
-- **Authorization**: Role-based access control (RBAC)
-- **Multi-tenancy**: Organization-scoped data access
+---
 
-### Security Middleware Stack
-1. **Security Headers**: CORS, CSP, XSS protection, HSTS, frame options
-2. **Cookie Parser**: Secure cookie handling
-3. **CSRF Protection**: Session-bound CSRF tokens
-4. **Threat Detection**: Real-time threat pattern detection and logging
-5. **Audit Logger**: Immutable audit trail for all operations
-6. **Route Access Validation**: Route-level access control
-7. **Performance Logging**: Request/response time tracking
-8. **Rate Limiting**: Tiered limits (1000 requests per 15 min general, 50/hour for AI)
-9. **MFA Enforcement**: Multi-factor authentication for high-risk operations
-10. **Request Validation**: Comprehensive Zod schema validation
+## Security Architecture & Honest Cryptographic Attestations
 
-### Threat Detection System
-- **Pattern Detection**: SQL injection, XSS, path traversal, command injection attempts
-- **Suspicious IP Tracking**: Automated blocking and alerting
-- **Rate Limit Violations**: Tracked and logged with escalating penalties
-- **Security Event Logging**: All threats logged with full context
-- **Alert Integration**: Real-time alerting for security incidents
+### Defense-in-Depth Middleware Stack
+1. **Security Headers (`server/middleware/security.ts` + `server/static.ts`)**: Strict CSP with per-request `res.locals.cspNonce` injected into `index.html`, HSTS, `X-Frame-Options`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy` applied uniformly across HTML and API routes (no dot-path bypass).
+2. **Correlation Tracing (`server/middleware/tracing.ts` + `server/utils/requestContext.ts`)**: Populates `AsyncLocalStorage<RequestContext>` with `requestId`, `traceId`, `spanId`, `userId`, and `organizationId`; propagates W3C `traceparent` and `X-Request-ID`.
+3. **Rate Limiting**: Tiered `generalLimiter`, IP + account `authLimiter`, `aiLimiter`, and `generationLimiter` (configured via `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX`).
+4. **Body Parsing & Threat Detection**: `express.json`/`express.urlencoded` execute **before** `threatDetection` (with bounded 16 KB inspection and stateless non-`/g` regexes) and `validateRequest`.
+5. **API Versioning & Strict CORS**: `/api/v1/*` rewrite with `API-Version: 1`; in production cloud mode, `ALLOWED_ORIGINS` is required (defaults to `origin: false` when unset; no wildcard third-party origins).
+6. **Sessions & CSRF**: PostgreSQL-backed sessions (`connect-pg-simple` sharing `pg.Pool` with seconds-based TTL, idle & absolute timeouts, and `req.session.regenerate()` on login/SSO callbacks) + double-submit session-bound CSRF verified with `crypto.timingSafeEqual` (including on logout routes).
+7. **SSRF & Egress Control (`server/middleware/egressControl.ts`)**: `ipaddr.js`-backed CIDR filtering (IPv6 bracket stripping, IPv4-mapped IPv6 normalization, blocking RFC 1918, loopback, link-local, CGNAT, ULA, and cloud metadata endpoints) + DNS-pinned `safeFetch()` with manual redirect re-validation used across Jira, web crawler, and website extraction services.
+8. **RBAC & Multi-Tenancy (`server/replitAuth.ts`, `server/middleware/multiTenant.ts`)**: Fail-closed `extractOrganizationContext` (`403 ORG_ACCESS_DENIED` on unauthorized `X-Organization-Id`), bounded 30s LRU membership cache, `requireSystemAdmin()` for platform endpoints, and `requireOrganizationRole(...)` / `requirePermission(...)` scoped strictly to `(userId, organizationId)`.
+9. **MFA Enforcement (`server/middleware/mfa.ts`, `server/services/mfaService.ts`)**: Fail-closed `enforceMFATimeout`, expanded `HIGH_SECURITY_ROUTES`, TOTP time-step replay prevention, `scrypt`-hashed backup codes, and mandatory verified MFA prior to overwriting enrolled TOTP secrets.
+10. **Canonical Error Handling (`server/utils/errorHandling.ts`)**: Single `globalErrorHandler` mounted last in `server/app.ts` emitting `{ success: false, error: { code, message, requestId, details? } }` and sanitizing internal 5xx details in production.
 
-### Data Protection
-- **Encryption at Rest**: AES-256 encryption for sensitive data
-- **Encryption in Transit**: TLS 1.3 for all communications
-- **Key Rotation**: Automated encryption key rotation service
-- **Access Control**: Granular RBAC permissions per resource
-- **Audit Logging**: Complete activity tracking with tamper detection and integrity verification
-- **Data Isolation**: Organization-based data segregation with multi-tenant security
+### Cryptographic Controls & Accurate Attestation Boundaries
+CyberDocGen documents its cryptographic guarantees strictly as implemented:
+- **Field-Level Encryption (`server/services/encryption.ts`)**: AES-256-GCM with 12-byte random IVs, 16-byte authentication tags, and AAD binding (`classification` + context) keyed by `ENCRYPTION_KEY`; separate HMAC signing key (`DATA_INTEGRITY_SECRET`) and audit chain key (`AUDIT_LOG_SECRET`); keyed HMAC-SHA256 `hashForIndexing()`. Sensitive DB credentials (LDAP bind passwords, directory-sync client secrets, GitHub PATs, cloud OAuth tokens) are encrypted via `DataClassification.RESTRICTED`; plaintext TOTP `qrCodeUrl` values are never persisted in the database.
+- **E-Signature Seals & Hardware Key Hooks**: By default, document signature envelopes emit `SoftwareHMAC:` seals (not hardware TPM 2.0 HSM attestations). Organizations requiring hardware-backed sealing can integrate an external HSM/KMS via the `HSM_PROVIDER` / `IKmsKeyStore` extension points (`server/services/encryption.ts`, `server/services/keyRotationService.ts`).
+- **WebAuthn / Cryptographic Sign-Offs (`server/services/webauthnSignoffService.ts`)**: Signature manifests are marked `verified: true` **only** when cryptographically verified against a supplied public key or registered `passkeyCredentials` record; unverified payloads are explicitly marked `verified: false`.
+- **PDF Document Security (`server/services/pdfSecurityService.ts`, `server/services/trustCenterService.ts`)**: Trust Center and secured PDF downloads apply dynamic per-buyer text watermarks ephemerally in memory / per-request UUID temp files and report `encryptionLevel: 'NONE_WATERMARK_ONLY'` and `passwordProtected: false`. Native AES-256 PDF password encryption is **not** performed by `pdf-lib`.
+- **Standalone Auditor Vault (`.html`) (`server/services/auditorVaultService.ts`)**: Exports a self-contained, XSS-escaped HTML package with a strict per-export nonce `<meta http-equiv="Content-Security-Policy">`, authoritative DB-loaded document/organization metadata, SHA-256 evidence digests, and verifiable signature metadata. The exported HTML file is **not** an encrypted archive.
+- **Tamper-Evident Audit Chain (`server/services/auditService.ts`, `server/repositories/auditRepository.ts`)**: Serialized per-organization HMAC-SHA256 hash chain (`pg_advisory_xact_lock` + in-process mutex inside `db.transaction()`) signing all 13 forensic columns via deterministic `stableStringify`, verified in constant time via `GET /api/audit-trail/verify-chain`, and protected from mutation/deletion by the `prevent_audit_log_mutation` DB trigger.
 
-## Performance & Monitoring
+---
 
-### Metrics Collection
-- **Request Metrics**: Response times, status codes, endpoint usage
-- **AI Metrics**: Generation counts, error rates, model performance
-- **Database Metrics**: Query performance, error tracking
-- **Security Metrics**: Authentication attempts, rate limit hits
+## Observability, Resilience & Graceful Shutdown
 
-### Performance Optimizations
-- **Database**: Indexed queries, connection pooling
-- **Caching**: Strategic caching for static content and AI responses
-- **Compression**: Gzip compression for API responses
-- **Bundle Optimization**: Code splitting and tree shaking
+- **OpenTelemetry Preload**: `server/instrument.ts` initializes `@opentelemetry/sdk-node` with `OTLPTraceExporter` (`@opentelemetry/exporter-trace-otlp-http`) before Express/HTTP/DB modules load whenever `OTEL_EXPORTER_OTLP_ENDPOINT` is configured (no-op in production when unset or `SKIP_TELEMETRY=true`).
+- **Prometheus Metrics & Alerting**: `server/monitoring/metrics.ts` integrates `prom-client` (`collectDefaultMetrics`, `http_request_duration_seconds`, `http_requests_total`, `ai_request_duration_seconds`, `db_query_duration_seconds`, `storage_operations_total`) with bounded normalized route cardinality. `GET /metrics` serves Prometheus text exposition by default (`?format=json` or `Accept: application/json` for JSON), protected via session auth or constant-time `METRICS_API_KEY` (`x-metrics-key` / `Authorization: Bearer`). Scraped by `monitoring/prometheus.yml` with alert rules in `monitoring/alerts.yml` (`HighErrorRate`, `HighLatencyP95`, `DbPoolSaturation`, `AuditChainFailure`, `MemoryPressure`, `PodRestartLoop`, `AiCircuitBreakerOpen`).
+- **Error Tracking & RUM**:
+  - Backend Sentry (`@sentry/node@10.54.0`) wired via `setupSentryExpressErrorHandler(app)` with header/cookie/body scrubbing; optional Google Cloud Error Reporting (`server/monitoring/googleCloud.ts`) mounted after routes.
+  - Frontend Sentry (`@sentry/react@10.54.0`) initialized from runtime `GET /api/config` (`sentryDsn`, `appVersion`, `environment`) with PII scrubbing; Web Vitals RUM reported via `POST /api/telemetry/web-vitals`.
+- **Structured Logging**: `server/utils/logger.ts` integrates `server/utils/logSanitizer.ts` for uniform PII/secret redaction, auto-injects `AsyncLocalStorage` (`requestId`/`traceId`/`organizationId`), emits pure JSON to stdout/stderr in containers, and keeps `DailyRotateFile` enabled only in local desktop mode or opt-in. Disk monitoring runs separately in `server/monitoring/diskMonitor.ts` via native Node 22 `fs.promises.statfs()`.
+- **Health Probes**:
+  - `GET /live` — lightweight process liveness probe (`200`)
+  - `GET /ready` — readiness probe checking `shuttingDown`, DB connectivity, storage availability, and completed migrations (`200` ready / `503` not ready)
+  - `GET /health` — detailed health summary (`200` for `healthy`/`degraded`, `503` for `unhealthy`)
+- **Centralized Graceful Shutdown (`server/app.ts`)**: Handles `SIGTERM`, `SIGINT`, and Electron IPC `{ type: 'shutdown' }` by immediately setting `/ready` to `503`, stopping schedulers (`retentionSchedulerService`) and monitors (`diskMonitor`, `alertingService`), draining HTTP connections (25s timeout + `closeIdleConnections()`), closing database connections, shutting down OpenTelemetry and Sentry, and flushing logs.
+- **Feature Flags & Kill Switches (`server/config/featureFlags.ts`)**: Runtime flags (`ai.generation`, `connectors.sync`, `maintenance.readOnly`, `webCrawler`) with `FF_*` env overrides and `maintenanceReadOnlyGuard`.
 
-## Deployment Architecture
+---
 
-### Environment Configuration
-- **Local Desktop**: Embedded PGlite database, Windows Authenticode packaging, local MiniLM ONNX embeddings
-- **Server Deployment**: Remote PostgreSQL, Docker containerization
-- **Storage**: Local filesystem (Desktop) or Cloud Object Storage (Server)
+## Hosting & Deployment Topologies
 
-### CI/CD Pipeline
-- **Build**: TypeScript compilation and bundling
-- **Testing**: Unit tests, integration tests, type checking
-- **Deployment**: Automated deployment via Replit
-- **Monitoring**: Real-time health checks and metrics
+| Topology | Entrypoint / Packaging | Database & Storage | Key Hardening Controls |
+|---|---|---|---|
+| **Docker & Docker Compose** | `Dockerfile` (`node:22.14.0-alpine`), `docker-compose.yml` / `docker-compose.prod.yml` (`postgres:16.8-alpine`) | Managed/Container PostgreSQL + GCS (`STORAGE_BUCKET`) | Non-root UID/GID `10001`, `read_only`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `no-new-privileges`, `HEALTHCHECK` -> `/live`, `stop_grace_period: 30s`, `json-file` log rotation |
+| **Kubernetes (`k8s/`)** | `k8s/deployment.yaml`, `hpa.yaml`, `pdb.yaml`, `migration-job.yaml`, `ingress.yaml`, `network-policy.yaml`, `external-secret.yaml.example` | Managed PostgreSQL + GCS | UID/GID `10001`, `RuntimeDefault` seccomp, `readOnlyRootFilesystem: true`, `automountServiceAccountToken: false`, HPA (3–12 replicas), PDB (`minAvailable: 2`), `startupProbe` + `preStop` sleep 5 + `terminationGracePeriodSeconds: 45`, pre-deploy migration Job (`pg_advisory_lock(8842109)`), restrictive egress `NetworkPolicy` |
+| **Firebase Cloud Functions (Optional)** | `server/firebase.ts` (`export const api`) + `firebase.json` | Managed PostgreSQL + GCS | Thin `onRequest` adapter isolating `firebase-functions` from standalone Node/Docker/Electron builds |
+| **Windows Electron Desktop** | `electron/main.ts`, `electron/preload.ts`, `electron-builder.yml` (Electron `45.8.x`) | Embedded PGlite WASM (`dist/*.wasm`, `dist/*.data`, `dist/vector.tar.gz`, `dist/migrations/pglite/`) + local FS | `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, OS `safeStorage` encryption for `backend-secrets.json`, per-launch `LOCAL_IPC_TOKEN`, `read-file`/`write-file` IPC confined strictly to `<userData>/exports/` (with symlink checks), strict `new URL()` origin check on `will-navigate`, DevTools stripped in packaged builds |
 
-## Data Flow Architecture
+### CI/CD Pipelines
+- **GitHub Actions (`.github/workflows/ci.yml`, `docker-build.yml`, `cloud-validation.yml`)**: TypeScript checking (server, client, and `tsconfig.electron.json`), ESLint + `eslint-plugin-security`, Vitest unit/integration/accessibility suites, Playwright E2E, schema parity gate (`npm run db:validate-parity`), bundle-size budget check (`npm run test:size`), UI semantic link check, `npm audit --omit=dev --audit-level=high`, hard-failing `AGPL;SSPL` license gate, CycloneDX SBOM generation, Trivy CRITICAL/HIGH container scanning, and Cosign keyless image signing.
+- **Cloud Build Pipelines**: `gcp/cloudbuild.yaml` (Artifact Registry + canary `--no-traffic` smoke check + promotion), `aws/buildspec.yml`, and `azure/pipeline.yaml`.
 
-### Request Processing
-1. **Client Request** → Authentication middleware → Authorization check
-2. **Route Handler** → Input validation → Business logic
-3. **Storage Layer** → Database operations with audit logging
-4. **Response** → Data serialization → Client delivery
+---
 
-### AI Processing Flow
-1. **AI Request** → Model selection → Context preparation
-2. **AI Processing** → Response validation → Quality assessment
-3. **Storage** → Result caching → Audit trail logging
-4. **Client Response** → Formatted output → Usage tracking
+## Core Domain Services
 
-## Error Handling & Resilience
+- **Next-Gen Compliance Engines**: `oscalService` (AJV-validated NIST OSCAL 1.1 SSP JSON/YAML), `iacDriftService` (Terraform/HCL & `.tfstate` drift detection with secret stripping), `diagramArchitectureService` (Gemini Vision topology & NIST Section 9/10 extraction), `policyAsCodeService` (validated OPA Rego, Terraform tests, CI workflows), `auditorVaultService` (CSP-hardened HTML package + SHA-256 manifests), `trustCenterService` (gated NDA workflow + ephemeral watermarked PDF downloads), `digitalTwinService` (multi-agent Auditor vs Admin simulations).
+- **Compliance & GRC Services**: `complianceGapAnalysis`, `documentAnalysis`, `qualityScoring`, `riskAssessment`, `questionnaireSolverService` (`ExcelJS`/CSV + pgvector RAG index), `repoParserService` (streaming `yauzl` zip extraction blocking `.env`/`*.pem`/`*.key`), `repoAnalysisService` (atomic `indexed` -> `analyzing` transition), `policySyncService` (org-scoped proposals), `gitPrCreatorService` (encrypted PATs + compensating branch rollback).
+- **Privacy, Retention & Governance**: `dataRetentionService` (blocks `audit_logs` hard deletion, real `archiveBeforeDelete` JSONL + SHA-256 export), `dataRetentionAutomation` (PostgreSQL-persisted GDPR Art. 15/17/20 DSAR export & erasure), `dataResidencyService` (org-scoped geographic enforcement), `retentionSchedulerService` (in-process re-entrancy + PostgreSQL advisory lock deduplication).
+- **Queue & Reliability**: `agentQueueService` (atomic `FOR UPDATE SKIP LOCKED` dequeue + stale-lock recovery + exponential backoff), `agentToolLoggerService` (tamper-evident HMAC ledger via `resolveAuditLogSecret()`), `alertingService` (deduplicated alerts + bounded `LRUCache`), `performanceService` (bounded `LRUCache` metrics), `resilientFetch` (shared keep-alive agents + `AbortSignal.timeout` + W3C trace propagation).
 
-### Error Boundaries
-- **Frontend**: React error boundaries with fallback UI
-- **Backend**: Global error handlers with structured logging
-- **Database**: Connection retry logic and transaction rollback
-- **AI Services**: Graceful degradation and fallback strategies
+---
 
-### Monitoring & Alerting
-- **Health Checks**: Continuous system and service monitoring
-- **Error Tracking**: Structured error logging with context
-- **Performance Monitoring**: Real-time metrics and alerting
-- **Audit Compliance**: Tamper-evident activity logging
+## Licensing
 
-## Model Context Protocol (MCP) Integration
-
-### MCP Architecture
-CyberDocGen implements the Model Context Protocol to enable programmatic access for Claude Code and other AI agents:
-
-**Components**:
-- **MCP Server** (`server/mcp/server.ts`): Protocol server implementation with authentication
-- **Agent Client** (`server/mcp/agentClient.ts`): Client for agent communication
-- **Tool Registry** (`server/mcp/toolRegistry.ts`): Registry of available tools and capabilities
-- **Tool Implementations**:
-  - Internal tools (`server/mcp/tools/internal.ts`): Core system operations
-  - External tools (`server/mcp/tools/external.ts`): External API integrations
-  - Advanced tools (`server/mcp/tools/advanced.ts`): Complex analysis operations
-
-**Security**:
-- All MCP endpoints require authentication (`isAuthenticated` middleware)
-- Organization context enforced for multi-tenant isolation
-- Comprehensive audit logging of all tool and agent executions
-- Rate limiting protection (inherits from general API limiter)
-
-**Capabilities Exposed via MCP**:
-- Document generation and analysis
-- Compliance gap analysis and reporting
-- Risk assessment and scoring
-- Quality scoring and recommendations
-- Compliance chatbot interactions
-- Framework-specific operations
-
-**Use Cases**:
-- Automated compliance workflows via Claude Code
-- Programmatic document generation
-- Batch compliance analysis
-- Integration with CI/CD pipelines
-- Agent-driven compliance testing
-
-### Enterprise Services Architecture
-
-**Next-Gen Compliance Engines**:
-- `oscalService`: Bidirectional NIST SP 800-53 & FedRAMP OSCAL 1.1 JSON/YAML System Security Plan synthesis and validation
-- `iacDriftService`: Terraform & CloudFormation static IaC and state file drift detection against live compliance baselines
-- `diagramArchitectureService`: Gemini 3.8 Flash Vision architecture diagram parsing, topology extraction, NIST Section 9/10 narratives
-- `policyAsCodeService`: Policy-to-OPA Rego, terraform test assert synthesis, and CI/CD PR compliance gating
-- `auditorVaultService`: Cryptographic SHA-256 evidence chain-of-custody, WebAuthn FIDO2 sign-offs, and self-contained `.cyberdoc` exports
-- `trustCenterService`: Gated public compliance portal with dynamic watermark injection, AES-256 document locks, and HMAC NDA signing
-- `digitalTwinService`: Multi-agent adversarial GRC simulation engine with Auditor Twin vs Admin Twin debates
-
-**Compliance Services**:
-- `complianceGapAnalysisService`: Framework-based gap analysis (ISO, SOC2, FedRAMP, NIST)
-- `documentAnalysis`: AI-powered document review and recommendations
-- `qualityScoring`: Comprehensive document quality assessment
-- `riskAssessment`: Automated risk identification and scoring
-- `frameworkSpreadsheetService`: Compliance framework mapping and tracking
-
-**Security Services**:
-- `auditService`: Immutable audit trail with tamper detection
-- `threatDetectionService`: Real-time threat pattern identification
-- `mfaService`: TOTP-based multi-factor authentication
-- `encryptionService`: AES-256 encryption for sensitive data
-- `sessionRiskScoringService`: Adaptive authentication based on session risk
-- `pdfSecurityService`: Secure PDF generation with watermarking
-
-**AI Services**:
-- `aiOrchestrator`: Multi-model coordination with intelligent routing
-- `openai`: GPT-5.4 integration and management
-- `anthropic`: Claude Sonnet 4.6 integration
-- `aiGuardrailsService`: Safety checks and PII protection
-- `aiFineTuningService`: Custom model training capabilities
-- `aiModels`: Model configuration and management
-
-**Enterprise Management**:
-- `enterpriseAuthService`: Enterprise SSO and authentication flows
-- `cloudIntegrationService`: Google Drive and OneDrive synchronization
-- `companyDataExtractionService`: AI-powered data extraction from websites
-- `objectStorageService`: Cloud storage abstraction layer
-- `chatbot`: Context-aware compliance Q&A assistant
-
-**Operational Services**:
-- `systemConfigService`: System-wide configuration management
-- `dataRetentionService`: Automated data lifecycle management
-- `dataResidencyService`: Geographic data residency controls
-- `keyRotationService`: Automated encryption key rotation
-- `modelTransparencyService`: AI model usage tracking and reporting
-- `performanceService`: Real-time performance metrics collection
-- `alertingService`: Multi-channel alerting and notifications
-- `chaosTestingService`: Resilience and fault injection testing
-
-## Scalability Considerations
-
-### Horizontal Scaling
-- **Stateless Design**: Session storage in database enables multi-instance deployment
-- **Load Balancing**: Ready for multi-instance deployment with shared session store
-- **Database Scaling**: Connection pooling, read replicas, and query optimization
-- **Caching Strategy**: Redis-ready for distributed caching layer
-- **API Gateway Ready**: Prepared for API gateway and service mesh integration
-
-### Vertical Scaling
-- **Resource Optimization**: Efficient memory and CPU usage with monitoring
-- **Database Optimization**: Indexed queries, materialized views, and query optimization
-- **Bundle Size**: Code splitting and tree shaking for optimal client bundles
-- **API Efficiency**: Minimal payload sizes with efficient serialization
-- **Compression**: Gzip/Brotli compression for all responses
+CyberDocGen is source-available software distributed under the **PolyForm Noncommercial License 1.0.0** (`PolyForm-Noncommercial-1.0.0`, see [LICENSE](../LICENSE)) for noncommercial use, with commercial licensing available under a separate Commercial License Agreement (see [COMMERCIAL_LICENSE.md](../COMMERCIAL_LICENSE.md)). Dependency license compliance is governed by [LICENSES_ALLOWED.md](../LICENSES_ALLOWED.md) and enforced in CI.

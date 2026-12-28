@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { aiOrchestrator } from '../../server/services/aiOrchestrator';
+import { modelRoutingPolicyService } from '../../server/services/modelRoutingPolicyService';
 import { aiGuardrailsService } from '../../server/services/aiGuardrailsService';
 import { circuitBreakers } from '../../server/utils/circuitBreaker';
 
@@ -146,17 +147,25 @@ describe('AIOrchestrator', () => {
         });
     });
 
-    describe('selectOptimalModel', () => {
+    describe('modelRoutingPolicyService.route (orchestrator routing)', () => {
         it('selects Claude for Policies', () => {
-            const mockTemplate = { category: 'Policy' } as any;
-            const model = (aiOrchestrator as any).selectOptimalModel(mockTemplate, 'SOC 2');
-            expect(model).toBe('claude-sonnet-4-6');
+            const decision = modelRoutingPolicyService.route({
+                operation: 'document_generation',
+                templateCategory: 'Policy',
+                framework: 'SOC 2',
+            });
+            expect(decision.selectedModel).toBe('claude-sonnet-4-6');
+            expect(decision.fallbackModel).toBe('gpt-5.4');
         });
 
         it('selects OpenAI for technical documents', () => {
-            const mockTemplate = { category: 'Technical Procedure' } as any;
-            const model = (aiOrchestrator as any).selectOptimalModel(mockTemplate, 'NIST');
-            expect(model).toBe('gpt-5.4');
+            const decision = modelRoutingPolicyService.route({
+                operation: 'document_generation',
+                templateCategory: 'Technical Procedure',
+                framework: 'NIST',
+            });
+            expect(decision.selectedModel).toBe('gpt-5.4');
+            expect(decision.fallbackModel).toBe('gemini-3.8-flash');
         });
     });
 

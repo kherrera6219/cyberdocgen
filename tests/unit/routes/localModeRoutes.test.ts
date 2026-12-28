@@ -323,7 +323,7 @@ describe("localMode routes", () => {
       .post("/api/local/backup")
       .send({ destinationPath: path.join(os.homedir(), "backup.txt") })
       .expect(400);
-    expect(invalidExt.body.error).toMatch(/must end with \.db/i);
+    expect(invalidExt.body.error).toMatch(/must end with \.tar\.gz, \.tgz, \.pgbackup, or \.db/i);
 
     vi.spyOn(fs, "existsSync").mockReturnValue(true);
     vi.spyOn(fs, "statSync").mockReturnValue({ isFile: () => false } as fs.Stats);

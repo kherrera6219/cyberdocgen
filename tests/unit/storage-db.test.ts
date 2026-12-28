@@ -16,6 +16,7 @@ vi.mock('../../server/db', () => {
     select: vi.fn(() => mockQuery),
     from: vi.fn(() => mockQuery),
     where: vi.fn(() => mockQuery),
+    groupBy: vi.fn(() => mockQuery),
     orderBy: vi.fn(() => mockQuery),
     limit: vi.fn(() => mockQuery),
     offset: vi.fn(() => mockQuery),
@@ -28,6 +29,8 @@ vi.mock('../../server/db', () => {
     set: vi.fn(() => mockQuery),
     delete: vi.fn(() => mockQuery),
     onConflictDoUpdate: vi.fn(() => mockQuery),
+    execute: vi.fn(() => Promise.resolve([])),
+    transaction: vi.fn(async (cb: (tx: any) => Promise<any>) => cb(mockQuery)),
     then: vi.fn(function(onFulfilled) {
       return Promise.resolve([]).then(onFulfilled);
     }),
@@ -127,11 +130,11 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
     });
 
     it('covers getDocuments without organization filter', async () => {
-        mockResolved([{ id: 'd2' }]);
+        mockResolved([{ document: { id: 'd2' }, organizationId: null }]);
         const docs = await storage.getDocuments();
 
-        expect(docs).toEqual([{ id: 'd2', version: 1, organizationId: undefined }]);
-        expect(db.innerJoin).not.toHaveBeenCalled();
+        expect(docs).toEqual([{ id: 'd2', version: 1, organizationId: null }]);
+        expect(db.leftJoin).toHaveBeenCalled();
     });
 
     it('covers document versions', async () => {
@@ -195,7 +198,9 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
         mockResolved([{ count: 1 }]); // total
         mockResolved([{ id: 'a1' }]); // data
         await storage.getAuditLogsDetailed('o1', {});
-        mockResolved([{ action: 'test' }]);
+        mockResolved([{ totalEvents: 1, highRiskEvents: 0, activeUsers: 1, recentCount: 1 }]);
+        mockResolved([{ action: 'test', count: 1 }]);
+        mockResolved([{ resourceType: 'document', count: 1 }]);
         await storage.getAuditStats('o1');
     });
 
@@ -241,8 +246,7 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
         expect(all).toEqual([{ id: 'approval-all' }]);
     });
 
-    it('updates existing framework control status with filtered values', async () => {
-        mockResolved([{ id: 'fcs-1' }]);
+    it('upserts framework control status via transaction and onConflictDoUpdate with filtered values', async () => {
         mockResolved([{ id: 'fcs-1', notes: 'updated' }]);
 
         const updated = await storage.updateFrameworkControlStatus(
@@ -257,15 +261,18 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
         );
 
         expect(updated).toEqual({ id: 'fcs-1', notes: 'updated' });
-        expect(db.update).toHaveBeenCalled();
-        const setArgs = vi.mocked(db.set).mock.calls.at(-1)?.[0] as Record<string, unknown>;
-        expect(setArgs.notes).toBe('updated');
-        expect(setArgs).not.toHaveProperty('status');
-        expect(setArgs).not.toHaveProperty('evidenceStatus');
+        expect((db as any).transaction).toHaveBeenCalled();
+        expect(db.insert).toHaveBeenCalled();
+        expect(db.onConflictDoUpdate).toHaveBeenCalled();
+        const conflictArg = vi.mocked(db.onConflictDoUpdate).mock.calls.at(-1)?.[0] as {
+          set: Record<string, unknown>;
+        };
+        expect(conflictArg.set.notes).toBe('updated');
+        expect(conflictArg.set).not.toHaveProperty('status');
+        expect(conflictArg.set).not.toHaveProperty('evidenceStatus');
     });
 
-    it('inserts framework control status when no existing row is found', async () => {
-        mockResolved([]);
+    it('inserts framework control status with defaults via atomic upsert', async () => {
         mockResolved([{ id: 'fcs-2' }]);
 
         const created = await storage.updateFrameworkControlStatus(
@@ -276,7 +283,9 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
         );
 
         expect(created).toEqual({ id: 'fcs-2' });
+        expect((db as any).transaction).toHaveBeenCalled();
         expect(db.insert).toHaveBeenCalled();
+        expect(db.onConflictDoUpdate).toHaveBeenCalled();
         const valuesArgs = vi.mocked(db.values).mock.calls.at(-1)?.[0] as Record<string, unknown>;
         expect(valuesArgs.status).toBe('not_started');
         expect(valuesArgs.evidenceStatus).toBe('none');
@@ -319,15 +328,21 @@ describe('DatabaseStorage Comprehensive Coverage', () => {
         expect(db.offset).toHaveBeenCalledWith(100);
     });
 
-    it('counts high and critical risk audit events', async () => {
+    it('counts high and critical risk audit events via SQL aggregation', async () => {
+        mockResolved([{ totalEvents: 3, highRiskEvents: 2, activeUsers: 2, recentCount: 3 }]);
         mockResolved([
-          { action: 'create', resourceType: 'document', riskLevel: 'low' },
-          { action: 'delete', resourceType: 'document', riskLevel: 'high' },
-          { action: null, resourceType: null, riskLevel: 'critical' },
+          { action: 'create', count: 1 },
+          { action: 'delete', count: 1 },
+          { action: null, count: 1 },
+        ]);
+        mockResolved([
+          { resourceType: 'document', count: 2 },
+          { resourceType: null, count: 1 },
         ]);
 
         const stats = await storage.getAuditStats('org-1');
 
+        expect((db as any).groupBy).toHaveBeenCalledTimes(2);
         expect(stats.totalEvents).toBe(3);
         expect(stats.highRiskEvents).toBe(2);
         expect(stats.actions.create).toBe(1);

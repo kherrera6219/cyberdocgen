@@ -6,10 +6,26 @@ import { registerGapAnalysisRoutes } from '../../server/routes/gapAnalysis';
 import { storage } from '../../server/storage';
 import { globalErrorHandler } from '../../server/utils/errorHandling';
 
+const mockTxInsert = vi.fn();
+const mockTxUpdate = vi.fn();
+
+vi.mock('../../server/db', () => ({
+    db: {
+        transaction: vi.fn(async (cb: any) => {
+            const tx = {
+                insert: mockTxInsert,
+                update: mockTxUpdate,
+            };
+            return await cb(tx);
+        }),
+    },
+}));
+
 // Mock Dependencies
 vi.mock('../../server/storage', () => ({
     storage: {
         getRemediationRecommendation: vi.fn(),
+        getRemediationRecommendationsByFindingIds: vi.fn(),
         getGapAnalysisFinding: vi.fn(),
         getGapAnalysisReport: vi.fn(),
         getGapAnalysisReports: vi.fn(),
@@ -24,6 +40,13 @@ vi.mock('../../server/storage', () => ({
         createComplianceMaturityAssessment: vi.fn(),
         getCompanyProfiles: vi.fn(),
     }
+}));
+
+vi.mock('../../server/services/auditService', () => ({
+    auditService: {
+        logAction: vi.fn().mockResolvedValue(undefined),
+        logAuditEvent: vi.fn().mockResolvedValue(undefined),
+    },
 }));
 
 vi.mock('../../server/replitAuth', () => ({
@@ -97,6 +120,18 @@ describe('Gap Analysis Routes', () => {
 
     beforeEach(async () => {
         vi.clearAllMocks();
+        mockTxInsert.mockImplementation(() => ({
+            values: vi.fn().mockImplementation((rows: any) => ({
+                returning: vi.fn().mockResolvedValue(
+                    Array.isArray(rows) ? rows.map((r: any, idx: number) => ({ id: `f-${idx + 1}`, ...r })) : [{ id: 'f-1' }]
+                ),
+            })),
+        }));
+        mockTxUpdate.mockImplementation(() => ({
+            set: vi.fn().mockReturnValue({
+                where: vi.fn().mockResolvedValue(undefined),
+            }),
+        }));
         app = express();
         app.use(express.json());
         const router = express.Router();
@@ -134,13 +169,21 @@ describe('Gap Analysis Routes', () => {
     });
 
     describe("POST /api/gap-analysis", () => {
-        it("returns 501 for the generic creation endpoint", async () => {
+        it("returns 202 Accepted for async gap analysis creation", async () => {
+            (storage.getCompanyProfiles as any).mockResolvedValue([{ id: "cp-1" }]);
+            (storage.createGapAnalysisReport as any).mockResolvedValue({
+                id: "rep-post-1",
+                status: "in_progress",
+                framework: "SOC2",
+            });
+
             const response = await request(app)
                 .post("/api/gap-analysis")
                 .send({ framework: "SOC2" });
 
-            expect(response.status).toBe(501);
-            expect(response.body.error.code).toBe("NOT_IMPLEMENTED");
+            expect(response.status).toBe(202);
+            expect(response.body.success).toBe(true);
+            expect(response.body.data.reportId).toBe("rep-post-1");
         });
 
         it("returns 400 if framework is missing", async () => {
@@ -169,8 +212,8 @@ describe('Gap Analysis Routes', () => {
             (storage.getGapAnalysisFindings as any).mockResolvedValue([
                 { id: "f-1", riskLevel: "critical", controlTitle: "Access Control" }
             ]);
-            (storage.getRemediationRecommendations as any).mockResolvedValue([
-                { id: "r-1", priority: 5 }
+            (storage.getRemediationRecommendationsByFindingIds as any).mockResolvedValue([
+                { id: "r-1", findingId: "f-1", priority: 5 }
             ]);
             (storage.getComplianceMaturityAssessment as any).mockResolvedValue({ level: 3 });
 
@@ -193,32 +236,22 @@ describe('Gap Analysis Routes', () => {
 
     describe("POST /api/gap-analysis/generate", () => {
         it("starts gap analysis generation and completes background processing", async () => {
-            vi.useFakeTimers();
             (storage.getCompanyProfiles as any).mockResolvedValue([{ id: "cp-1" }]);
             (storage.createGapAnalysisReport as any).mockResolvedValue({ id: "rep-1", status: "in_progress", framework: "SOC2" });
-            (storage.createGapAnalysisFinding as any).mockResolvedValue({ id: "f-1" });
 
             const response = await request(app)
                 .post("/api/gap-analysis/generate")
                 .send({ framework: "SOC2", includeMaturityAssessment: true });
 
-            expect(response.status).toBe(200);
+            expect(response.status).toBe(202);
             expect(response.body.data.message).toContain("started");
 
-            // Run timers to trigger background processing
-            await vi.advanceTimersByTimeAsync(2000);
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
-            
-            // Verify background calls were made
-            expect(storage.createGapAnalysisFinding).toHaveBeenCalled();
-            expect(storage.updateGapAnalysisReport).toHaveBeenCalledWith("rep-1", expect.objectContaining({
-                status: 'completed'
-            }));
-            
-            vi.useRealTimers();
+            // Allow background async transaction promise to settle
+            await new Promise((resolve) => setTimeout(resolve, 25));
+
+            expect(mockTxInsert).toHaveBeenCalled();
+            expect(mockTxUpdate).toHaveBeenCalled();
+            expect(storage.createComplianceMaturityAssessment).toHaveBeenCalled();
         });
 
         it("returns 400 if no company profile exists", async () => {

@@ -1,7 +1,7 @@
 import type { PropsWithChildren } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   useAnalysisStatus,
   useDeleteRepository,
@@ -24,6 +24,12 @@ function jsonResponse(data: unknown, status = 200) {
   });
 }
 
+function resolveUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
 function createWrapper() {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -44,17 +50,27 @@ function createWrapper() {
 }
 
 describe("useRepositoryAPI hooks", () => {
-  const fetchMock = vi.fn();
-
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.stubGlobal("fetch", fetchMock);
+    document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("fetches repositories and single repository details", async () => {
-    fetchMock
-      .mockResolvedValueOnce(jsonResponse({ data: { snapshots: [{ id: "repo-1", name: "Repo 1" }] } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { snapshot: { id: "repo-1", name: "Repo 1" } } }));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveUrl(input);
+      if (url === "/api/repository") {
+        return jsonResponse({ data: { snapshots: [{ id: "repo-1", name: "Repo 1" }] } });
+      }
+      if (url === "/api/repository/repo-1") {
+        return jsonResponse({ data: { snapshot: { id: "repo-1", name: "Repo 1" } } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const reposCtx = createWrapper();
     const repoList = renderHook(() => useRepositories(), { wrapper: reposCtx.wrapper });
@@ -81,8 +97,23 @@ describe("useRepositoryAPI hooks", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("uploads a repository and handles upload failures", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ data: { snapshotId: "snap-1" } }));
+  it("uploads a repository with CSRF token and handles upload failures", async () => {
+    let uploadAttempt = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "repo-csrf-token" });
+      }
+      if (url === "/api/repository/upload") {
+        uploadAttempt += 1;
+        if (uploadAttempt === 1) {
+          return jsonResponse({ data: { snapshotId: "snap-1" } });
+        }
+        return jsonResponse({ message: "Upload rejected" }, 400);
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const successCtx = createWrapper();
     const upload = renderHook(() => useUploadRepository(), { wrapper: successCtx.wrapper });
@@ -99,10 +130,10 @@ describe("useRepositoryAPI hooks", () => {
       expect.objectContaining({
         method: "POST",
         body: expect.any(FormData),
+        headers: expect.objectContaining({ "X-CSRF-Token": "repo-csrf-token" }),
       }),
     );
 
-    fetchMock.mockResolvedValueOnce(jsonResponse({ message: "Upload rejected" }, 500));
     const failCtx = createWrapper();
     const uploadFailure = renderHook(() => useUploadRepository(), { wrapper: failCtx.wrapper });
     await expect(
@@ -116,10 +147,16 @@ describe("useRepositoryAPI hooks", () => {
   });
 
   it("starts analysis and polls analysis status", async () => {
-    fetchMock
-      .mockResolvedValueOnce(jsonResponse({ data: { runId: "analysis-1" } }))
-      .mockResolvedValueOnce(
-        jsonResponse({
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "analysis-csrf-token" });
+      }
+      if (url === "/api/repository/snap-1/analyze") {
+        return jsonResponse({ data: { runId: "analysis-1" } });
+      }
+      if (url === "/api/repository/snap-1/analysis") {
+        return jsonResponse({
           data: {
             analysisRun: {
               phaseStatus: "running",
@@ -134,8 +171,11 @@ describe("useRepositoryAPI hooks", () => {
               id: "snap-1",
             },
           },
-        }),
-      );
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const mutationCtx = createWrapper();
     const start = renderHook(() => useStartAnalysis(), { wrapper: mutationCtx.wrapper });
@@ -154,35 +194,46 @@ describe("useRepositoryAPI hooks", () => {
     const disabledCtx = createWrapper();
     renderHook(() => useAnalysisStatus(""), { wrapper: disabledCtx.wrapper });
 
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
+    expect(fetchMock).toHaveBeenCalledWith(
       "/api/repository/snap-1/analyze",
       expect.objectContaining({
         method: "POST",
+        headers: expect.objectContaining({ "X-CSRF-Token": "analysis-csrf-token" }),
       }),
     );
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
+    expect(fetchMock).toHaveBeenCalledWith(
       "/api/repository/snap-1/analysis",
       expect.objectContaining({ credentials: "include" }),
     );
-    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("fetches findings/tasks and updates review/task states", async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        jsonResponse({
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "findings-csrf-token" });
+      }
+      if (url.includes("/api/repository/snap-1/findings?")) {
+        return jsonResponse({
           data: {
             findings: [{ id: "finding-1" }],
             total: 1,
             summary: {},
           },
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({ data: { tasks: [{ id: "task-1" }] } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { finding: { id: "finding-1", status: "pass" } } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { task: { id: "task-1", status: "completed" } } }));
+        });
+      }
+      if (url === "/api/repository/snap-1/tasks") {
+        return jsonResponse({ data: { tasks: [{ id: "task-1" }] } });
+      }
+      if (url === "/api/repository/snap-1/findings/finding-1") {
+        return jsonResponse({ data: { finding: { id: "finding-1", status: "pass" } } });
+      }
+      if (url === "/api/repository/snap-1/tasks/task-1") {
+        return jsonResponse({ data: { task: { id: "task-1", status: "completed" } } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const findingsCtx = createWrapper();
     const findings = renderHook(
@@ -222,16 +273,28 @@ describe("useRepositoryAPI hooks", () => {
     });
     expect(updated).toEqual({ id: "task-1", status: "completed" });
 
-    expect(fetchMock.mock.calls[0]?.[0]).toContain("/api/repository/snap-1/findings?");
-    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/repository/snap-1/tasks");
-    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/repository/snap-1/findings/finding-1");
-    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/repository/snap-1/tasks/task-1");
+    const calledUrls = fetchMock.mock.calls.map(([input]) => resolveUrl(input as RequestInfo | URL));
+    expect(calledUrls.some((url) => url.includes("/api/repository/snap-1/findings?"))).toBe(true);
+    expect(calledUrls).toContain("/api/repository/snap-1/tasks");
+    expect(calledUrls).toContain("/api/repository/snap-1/findings/finding-1");
+    expect(calledUrls).toContain("/api/repository/snap-1/tasks/task-1");
   });
 
-  it("deletes repositories and throws on failed responses", async () => {
-    fetchMock
-      .mockResolvedValueOnce(jsonResponse({}, 200))
-      .mockResolvedValueOnce(jsonResponse({}, 500));
+  it("deletes repositories and throws sanitized error on failed responses", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "delete-csrf-token" });
+      }
+      if (url === "/api/repository/snap-1") {
+        return jsonResponse({}, 200);
+      }
+      if (url === "/api/repository/snap-2") {
+        return jsonResponse({ error: "Database failure" }, 500);
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const successCtx = createWrapper();
     const removeSuccess = renderHook(() => useDeleteRepository(), { wrapper: successCtx.wrapper });
@@ -240,7 +303,7 @@ describe("useRepositoryAPI hooks", () => {
     const failureCtx = createWrapper();
     const removeFail = renderHook(() => useDeleteRepository(), { wrapper: failureCtx.wrapper });
     await expect(removeFail.result.current.mutateAsync("snap-2")).rejects.toThrow(
-      "Failed to delete repository",
+      /internal server error/i,
     );
   });
 });

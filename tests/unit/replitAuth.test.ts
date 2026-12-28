@@ -252,12 +252,12 @@ describe("replitAuth", () => {
 
     const next = vi.fn();
     app.routes["/api/login"](
-      { hostname: "tenant.example.com" } as any,
+      { hostname: "alpha.example.com" } as any,
       {} as any,
       next
     );
     expect(passportMock.authenticate).toHaveBeenCalledWith(
-      "replitauth:tenant.example.com",
+      "replitauth:alpha.example.com",
       expect.objectContaining({
         prompt: "login consent",
         scope: ["openid", "email", "profile", "offline_access"],
@@ -265,10 +265,24 @@ describe("replitAuth", () => {
     );
     expect(next).toHaveBeenCalled();
 
+    // Disallowed hostnames outside REPLIT_DOMAINS must be rejected with 403 (SEC-H13)
+    const disallowedNext = vi.fn();
+    app.routes["/api/login"](
+      { hostname: "evil.example.com" } as any,
+      {} as any,
+      disallowedNext
+    );
+    expect(disallowedNext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 403,
+        code: "INVALID_OIDC_HOST",
+      })
+    );
+
     const callbackRes = { redirect: vi.fn() };
     app.routes["/api/callback"](
       {
-        hostname: "tenant.example.com",
+        hostname: "alpha.example.com",
         query: { code: "abc" },
         logIn: (_user: unknown, cb: (err?: Error | null) => void) => cb(null),
       } as any,
@@ -277,19 +291,37 @@ describe("replitAuth", () => {
     );
     expect(callbackRes.redirect).toHaveBeenCalledWith("/dashboard");
 
+    const disallowedCallbackNext = vi.fn();
+    app.routes["/api/callback"](
+      {
+        hostname: "evil.example.com",
+        query: { code: "abc" },
+        logIn: vi.fn(),
+      } as any,
+      { redirect: vi.fn() } as any,
+      disallowedCallbackNext
+    );
+    expect(disallowedCallbackNext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 403,
+        code: "INVALID_OIDC_HOST",
+      })
+    );
+
     const logoutRes = { redirect: vi.fn() };
     app.routes["/api/logout"](
       {
-        hostname: "tenant.example.com",
+        hostname: "alpha.example.com",
         logout: (cb: () => void) => cb(),
       } as any,
-      logoutRes as any
+      logoutRes as any,
+      vi.fn()
     );
     expect(buildEndSessionUrlMock).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         client_id: "repl-123",
-        post_logout_redirect_uri: "https://tenant.example.com",
+        post_logout_redirect_uri: "https://alpha.example.com",
       })
     );
     expect(logoutRes.redirect).toHaveBeenCalledWith(
@@ -300,7 +332,7 @@ describe("replitAuth", () => {
   it("redirects callback to login on authentication error", async () => {
     process.env.NODE_ENV = "production";
     process.env.REPL_ID = "repl-123";
-    process.env.REPLIT_DOMAINS = "";
+    process.env.REPLIT_DOMAINS = "alpha.example.com";
 
     const { setupAuth } = await loadAuthModule();
     const app = createMockApp();
@@ -309,7 +341,7 @@ describe("replitAuth", () => {
     const callbackRes = { redirect: vi.fn() };
     app.routes["/api/callback"](
       {
-        hostname: "tenant.example.com",
+        hostname: "alpha.example.com",
         query: {},
         __authError: new Error("OIDC failed"),
         logIn: vi.fn(),

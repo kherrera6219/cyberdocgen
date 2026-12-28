@@ -1,16 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { PgliteDbProvider } from '../../../../server/providers/db/pglite';
 
-const TEST_DATA_DIR = path.resolve(`./.pgdata-unit-test-${Date.now()}`);
-const BACKUP_DIR = path.resolve(`./.pgdata-backup-test-${Date.now()}`);
-
 describe('PgliteDbProvider', () => {
   let provider: PgliteDbProvider;
+  let tempRoot: string;
+  let testDataDir: string;
+  let backupDir: string;
 
   beforeEach(async () => {
-    provider = new PgliteDbProvider(TEST_DATA_DIR);
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cyberdocgen-pglite-unit-'));
+    testDataDir = path.join(tempRoot, 'pgdata');
+    backupDir = path.join(tempRoot, 'backup');
+    provider = new PgliteDbProvider(testDataDir);
   });
 
   afterEach(async () => {
@@ -19,18 +23,15 @@ describe('PgliteDbProvider', () => {
     } catch {
       // ignore if already closed
     }
-    if (fs.existsSync(TEST_DATA_DIR)) {
-      fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
-    }
-    if (fs.existsSync(BACKUP_DIR)) {
-      fs.rmSync(BACKUP_DIR, { recursive: true, force: true });
+    if (tempRoot && fs.existsSync(tempRoot)) {
+      fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
   it('should connect and create data directory', async () => {
     const conn = await provider.connect();
     expect(conn).toBeDefined();
-    expect(fs.existsSync(TEST_DATA_DIR)).toBe(true);
+    expect(fs.existsSync(testDataDir)).toBe(true);
     expect(await provider.healthCheck()).toBe(true);
   }, 60000);
 
@@ -83,7 +84,7 @@ describe('PgliteDbProvider', () => {
   it('should report database stats', async () => {
     await provider.connect();
     const stats = await provider.getStats();
-    expect(stats.path).toBe(TEST_DATA_DIR);
+    expect(stats.path).toBe(testDataDir);
     expect(stats.connections).toBe(1);
     expect(typeof stats.size).toBe('number');
   });
@@ -95,8 +96,8 @@ describe('PgliteDbProvider', () => {
 
   it('should backup database to destination', async () => {
     await provider.connect();
-    const result = await provider.backup(BACKUP_DIR);
-    expect(result).toBe(BACKUP_DIR);
-    expect(fs.existsSync(BACKUP_DIR)).toBe(true);
+    const result = await provider.backup(backupDir);
+    expect(result).toBe(backupDir);
+    expect(fs.existsSync(backupDir)).toBe(true);
   });
 });

@@ -15,8 +15,10 @@ import {
 
 describe('Runtime Configuration', () => {
   const originalEnv = process.env.DEPLOYMENT_MODE;
+  const originalBaseUrl = process.env.BASE_URL;
 
   beforeEach(() => {
+    delete process.env.BASE_URL;
     _resetRuntimeConfig();
   });
 
@@ -25,6 +27,11 @@ describe('Runtime Configuration', () => {
       process.env.DEPLOYMENT_MODE = originalEnv;
     } else {
       delete process.env.DEPLOYMENT_MODE;
+    }
+    if (originalBaseUrl !== undefined) {
+      process.env.BASE_URL = originalBaseUrl;
+    } else {
+      delete process.env.BASE_URL;
     }
     delete process.env.HOST;
     delete process.env.LOCAL_PORT;

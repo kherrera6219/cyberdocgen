@@ -25,6 +25,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import '@testing-library/jest-dom/vitest';
 import { toHaveNoViolations } from 'jest-axe';
 import React from 'react';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 expect.extend(toHaveNoViolations);
 (globalThis as any).React = React;
@@ -38,8 +41,38 @@ process.env.NODE_ENV = 'test';
 process.env.REPLIT_DOMAINS = process.env.REPLIT_DOMAINS || 'localhost,test.local';
 process.env.REPL_ID = process.env.REPL_ID || 'test-repl-id';
 process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-key-for-testing-only';
-// Isolate PGlite data directory per test file to prevent corruption and state leakage
-process.env.LOCAL_DATA_PATH = `./.pgdata-test-${process.env.VITEST_POOL_ID || process.env.VITEST_WORKER_ID || '0'}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+// Isolate PGlite data directory per test file inside os.tmpdir() (NEVER repo root)
+const tempDataRoot = process.env.CYBERDOCGEN_TEST_TMP_ROOT || os.tmpdir();
+const workerId = process.env.VITEST_POOL_ID || process.env.VITEST_WORKER_ID || '0';
+const isolatedTestDataPath = path.join(
+  tempDataRoot,
+  `cyberdocgen-pgdata-test-${workerId}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+);
+process.env.LOCAL_DATA_PATH = isolatedTestDataPath;
+
+function cleanupIsolatedTestDataDir(): void {
+  try {
+    if (fs.existsSync(isolatedTestDataPath)) {
+      fs.rmSync(isolatedTestDataPath, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 50,
+      });
+    }
+  } catch {
+    // globalTeardown handles any remaining dirs once worker file handles close
+  }
+}
+
+afterAll(() => {
+  cleanupIsolatedTestDataDir();
+});
+
+process.once('exit', () => {
+  cleanupIsolatedTestDataDir();
+});
 
 // Mock @replit/object-storage to prevent connection errors in tests
 vi.mock('@replit/object-storage', () => {
