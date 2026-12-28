@@ -1,4 +1,6 @@
 import path from "path";
+import { EventEmitter } from "events";
+import { PassThrough, Readable } from "stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { repositoryFiles, repositorySnapshots } from "@shared/schema";
 import { AppError, ValidationError } from "../../server/utils/errorHandling";
@@ -8,13 +10,25 @@ const writeFileMock = vi.hoisted(() => vi.fn());
 const chmodMock = vi.hoisted(() => vi.fn());
 const readdirMock = vi.hoisted(() => vi.fn());
 const statMock = vi.hoisted(() => vi.fn());
+const lstatMock = vi.hoisted(() => vi.fn());
+const rmMock = vi.hoisted(() => vi.fn());
 const readFileMock = vi.hoisted(() => vi.fn());
+const createWriteStreamMock = vi.hoisted(() => vi.fn());
+const createReadStreamMock = vi.hoisted(() => vi.fn());
 
 const zipState = vi.hoisted(() => ({
   throwOnConstruct: null as Error | null,
-  entries: [] as any[],
+  entries: [] as Array<{
+    fileName: string;
+    uncompressedSize: number;
+    compressedSize: number;
+    data: Buffer;
+  }>,
+  entryCountOverride: null as number | null,
 }));
-const admZipConstructorMock = vi.hoisted(() => vi.fn());
+
+const yauzlFromBufferMock = vi.hoisted(() => vi.fn());
+const yauzlOpenMock = vi.hoisted(() => vi.fn());
 
 const insertMock = vi.hoisted(() => vi.fn());
 const updateMock = vi.hoisted(() => vi.fn());
@@ -37,6 +51,8 @@ vi.mock("fs/promises", () => ({
     chmod: chmodMock,
     readdir: readdirMock,
     stat: statMock,
+    lstat: lstatMock,
+    rm: rmMock,
     readFile: readFileMock,
   },
   mkdir: mkdirMock,
@@ -44,11 +60,27 @@ vi.mock("fs/promises", () => ({
   chmod: chmodMock,
   readdir: readdirMock,
   stat: statMock,
+  lstat: lstatMock,
+  rm: rmMock,
   readFile: readFileMock,
 }));
 
-vi.mock("adm-zip", () => ({
-  default: admZipConstructorMock,
+vi.mock("fs", () => ({
+  default: {
+    createWriteStream: createWriteStreamMock,
+    createReadStream: createReadStreamMock,
+  },
+  createWriteStream: createWriteStreamMock,
+  createReadStream: createReadStreamMock,
+}));
+
+vi.mock("yauzl", () => ({
+  default: {
+    fromBuffer: yauzlFromBufferMock,
+    open: yauzlOpenMock,
+  },
+  fromBuffer: yauzlFromBufferMock,
+  open: yauzlOpenMock,
 }));
 
 vi.mock("../../server/db", () => ({
@@ -76,16 +108,47 @@ import { RepoParserService } from "../../server/services/repoParserService";
 
 function createZipEntry(
   entryName: string,
-  opts: { isDirectory?: boolean; size?: number; data?: Buffer } = {},
+  opts: { isDirectory?: boolean; size?: number; compressedSize?: number; data?: Buffer } = {},
 ) {
+  const fileName = opts.isDirectory && !entryName.endsWith("/") ? `${entryName}/` : entryName;
+  const data = opts.data ?? Buffer.from(`content:${entryName}`);
+  const uncompressedSize = opts.size ?? data.length;
+  const compressedSize = opts.compressedSize ?? Math.max(1, uncompressedSize);
   return {
-    entryName,
-    isDirectory: !!opts.isDirectory,
-    header: {
-      size: opts.size ?? (opts.data?.length ?? 32),
-    },
-    getData: () => opts.data ?? Buffer.from(`content:${entryName}`),
+    fileName,
+    uncompressedSize,
+    compressedSize,
+    data,
   };
+}
+
+function createMockYauzlZipFile() {
+  const emitter = new EventEmitter() as any;
+  let index = 0;
+  let closed = false;
+  const entries = zipState.entries;
+
+  emitter.entryCount = zipState.entryCountOverride ?? entries.length;
+  emitter.close = vi.fn(() => {
+    closed = true;
+  });
+  emitter.readEntry = vi.fn(() => {
+    if (closed) return;
+    setImmediate(() => {
+      if (closed) return;
+      if (index < entries.length) {
+        const entry = entries[index++];
+        emitter.emit("entry", entry);
+      } else {
+        emitter.emit("end");
+      }
+    });
+  });
+  emitter.openReadStream = vi.fn((entry: any, cb: (err: Error | null, stream?: Readable) => void) => {
+    const stream = Readable.from([entry.data]);
+    cb(null, stream);
+  });
+  return emitter;
 }
 
 function direntDirectory(name: string) {
@@ -113,6 +176,7 @@ describe("RepoParserService", () => {
 
     zipState.throwOnConstruct = null;
     zipState.entries = [];
+    zipState.entryCountOverride = null;
 
     dbState.snapshotRows = [{ id: "snapshot-1" }];
     dbState.fileInsertError = null;
@@ -122,16 +186,27 @@ describe("RepoParserService", () => {
     chmodMock.mockResolvedValue(undefined);
     readdirMock.mockResolvedValue([]);
     statMock.mockResolvedValue({ size: 16 });
+    lstatMock.mockRejectedValue(Object.assign(new Error("ENOENT"), { code: "ENOENT" }));
+    rmMock.mockResolvedValue(undefined);
     readFileMock.mockResolvedValue(Buffer.from("file-body"));
-
-    admZipConstructorMock.mockImplementation(function() {
-      if (zipState.throwOnConstruct) {
-        throw zipState.throwOnConstruct;
-      }
-      return {
-        getEntries: () => zipState.entries,
-      };
+    createWriteStreamMock.mockImplementation(() => {
+      const stream = new PassThrough();
+      stream.resume();
+      return stream;
     });
+    createReadStreamMock.mockImplementation((filePath: string) =>
+      Readable.from([Buffer.from(`body:${filePath}`)])
+    );
+
+    const openMockZip = (_input: any, _opts: any, cb: (err: Error | null, zipfile?: any) => void) => {
+      if (zipState.throwOnConstruct) {
+        cb(zipState.throwOnConstruct);
+        return;
+      }
+      cb(null, createMockYauzlZipFile());
+    };
+    yauzlFromBufferMock.mockImplementation(openMockZip);
+    yauzlOpenMock.mockImplementation(openMockZip);
 
     snapshotInsertReturningMock.mockImplementation(() => Promise.resolve(dbState.snapshotRows));
     snapshotInsertValuesMock.mockImplementation(() => ({
@@ -212,9 +287,11 @@ describe("RepoParserService", () => {
       createZipEntry("src/", { isDirectory: true }),
       createZipEntry("../evil.ts"),
       createZipEntry("bin/malware.exe"),
+      createZipEntry(".env"),
+      createZipEntry("keys/id_rsa"),
       createZipEntry("notes.weird"),
       createZipEntry(`${"a".repeat(4100)}.ts`),
-      createZipEntry("src/app.ts", { size: 128 }),
+      createZipEntry("src/app.ts", { size: 128, compressedSize: 128, data: Buffer.alloc(128, "a") }),
     ];
 
     const result = await service.uploadAndExtract(
@@ -229,7 +306,7 @@ describe("RepoParserService", () => {
     expect(result.snapshotId).toBe("snapshot-1");
     expect(result.fileCount).toBe(1);
     expect(result.extractedPath).toContain(path.join("org-1", "snapshot-1"));
-    expect(writeFileMock).toHaveBeenCalledTimes(1);
+    expect(createWriteStreamMock).toHaveBeenCalledTimes(1);
     expect(auditLogActionMock).toHaveBeenCalledWith(
       expect.objectContaining({
         action: "create",
@@ -260,7 +337,7 @@ describe("RepoParserService", () => {
   });
 
   it("rejects zip files with too many entries", async () => {
-    zipState.entries = Array.from({ length: 50001 }, (_, idx) => createZipEntry(`src/file-${idx}.ts`));
+    zipState.entryCountOverride = 50001;
 
     await expect(
       (service as any).extractZipSecurely(Buffer.alloc(100, 1), "snapshot-1", "org-1"),
@@ -268,12 +345,14 @@ describe("RepoParserService", () => {
   });
 
   it("rejects suspicious compression ratios and excessive uncompressed sizes", async () => {
-    zipState.entries = [createZipEntry("src/app.ts", { size: 50_000 })];
+    zipState.entries = [createZipEntry("src/app.ts", { size: 50_000, compressedSize: 100 })];
     await expect(
       (service as any).extractZipSecurely(Buffer.alloc(100, 1), "snapshot-1", "org-1"),
     ).rejects.toBeInstanceOf(ValidationError);
 
-    zipState.entries = [createZipEntry("src/big.ts", { size: 2 * 1024 * 1024 * 1024 + 1 })];
+    zipState.entries = [
+      createZipEntry("src/big.ts", { size: 2 * 1024 * 1024 * 1024 + 1, compressedSize: 30_000_000 }),
+    ];
     await expect(
       (service as any).extractZipSecurely({ filePath: "C:/tmp/repo.zip", fileSize: 30_000_000 } as any, "snapshot-1", "org-1"),
     ).rejects.toBeInstanceOf(ValidationError);

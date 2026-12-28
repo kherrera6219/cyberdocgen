@@ -468,7 +468,11 @@ export function ComplianceFrameworkPage({
                 value={selectedCompanyProfileId || ""}
                 onValueChange={(v) => setSelectedCompanyProfileId(v || null)}
               >
-                <SelectTrigger className="w-[200px]" data-testid="select-company-profile">
+                <SelectTrigger
+                  className="w-[200px]"
+                  aria-label="Select company profile"
+                  data-testid="select-company-profile"
+                >
                   <SelectValue placeholder="Select profile..." />
                 </SelectTrigger>
                 <SelectContent>
@@ -527,6 +531,7 @@ export function ComplianceFrameworkPage({
                       <Progress
                         value={stats.score}
                         className="h-3"
+                        aria-label={`${spreadsheetFramework} overall compliance progress`}
                         data-testid="progress-compliance"
                       />
                     </div>
@@ -612,7 +617,10 @@ export function ComplianceFrameworkPage({
                     />
                   </div>
                   <Select value={statusFilter} onValueChange={setStatusFilter}>
-                    <SelectTrigger data-testid="select-status-filter">
+                    <SelectTrigger
+                      aria-label="Filter controls by status"
+                      data-testid="select-status-filter"
+                    >
                       <SelectValue placeholder="Filter by status" />
                     </SelectTrigger>
                     <SelectContent>
@@ -624,7 +632,10 @@ export function ComplianceFrameworkPage({
                     </SelectContent>
                   </Select>
                   <Select value={groupFilter} onValueChange={setGroupFilter}>
-                    <SelectTrigger data-testid={filterTestId}>
+                    <SelectTrigger
+                      aria-label={`Filter controls by ${groupLabel.toLowerCase()}`}
+                      data-testid={filterTestId}
+                    >
                       <SelectValue placeholder={`Filter by ${groupLabel.toLowerCase()}`} />
                     </SelectTrigger>
                     <SelectContent>
@@ -638,7 +649,10 @@ export function ComplianceFrameworkPage({
                   </Select>
                   {showBaselineFilter && (
                     <Select value={baselineFilter} onValueChange={setBaselineFilter}>
-                      <SelectTrigger data-testid="select-baseline-filter">
+                      <SelectTrigger
+                        aria-label="Filter controls by baseline"
+                        data-testid="select-baseline-filter"
+                      >
                         <SelectValue placeholder="Filter by baseline" />
                       </SelectTrigger>
                       <SelectContent>
@@ -717,6 +731,7 @@ export function ComplianceFrameworkPage({
                                 ? (implementedInGroup / totalInGroup) * 100
                                 : 0
                             }
+                            aria-label={`${group.name} implementation progress`}
                             className="w-20 h-2 hidden sm:block"
                           />
                         </div>

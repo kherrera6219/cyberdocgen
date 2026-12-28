@@ -1,11 +1,10 @@
 import { Readable } from "stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const configState = vi.hoisted(() => ({
-  storage: {
-    provider: "gcs",
-    bucket: "unit-test-bucket",
-  },
+const runtimeStorageState = vi.hoisted(() => ({
+  type: "cloud" as "cloud" | "local",
+  bucket: "unit-test-bucket",
+  basePath: "./local-storage",
 }));
 
 const bucketExistsMock = vi.hoisted(() => vi.fn());
@@ -22,8 +21,11 @@ vi.mock("@google-cloud/storage", () => ({
   Storage: storageConstructorMock,
 }));
 
-vi.mock("../../server/config", () => ({
-  config: configState,
+vi.mock("../../server/config/runtime", () => ({
+  isLocalMode: () => false,
+  getRuntimeConfig: () => ({
+    storage: runtimeStorageState,
+  }),
 }));
 
 vi.mock("../../server/utils/logger", () => ({
@@ -40,8 +42,8 @@ describe("objectStorageService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
-    configState.storage.provider = "gcs";
-    configState.storage.bucket = "unit-test-bucket";
+    runtimeStorageState.type = "cloud";
+    runtimeStorageState.bucket = "unit-test-bucket";
 
     bucketExistsMock.mockResolvedValue([true]);
     fileSaveMock.mockResolvedValue(undefined);
@@ -75,12 +77,14 @@ describe("objectStorageService", () => {
 
     const serviceState = objectStorageService as any;
     serviceState.initialized = false;
+    serviceState.initPromise = null;
+    serviceState.retryAfter = 0;
     serviceState.storage = null;
     serviceState.bucket = null;
   });
 
   it("returns unavailable when provider is not GCS", async () => {
-    configState.storage.provider = "local";
+    runtimeStorageState.type = "local";
 
     const result = await objectStorageService.uploadDocument("doc-1", { hello: "world" });
 
@@ -92,7 +96,7 @@ describe("objectStorageService", () => {
   });
 
   it("returns unavailable when bucket config is missing", async () => {
-    configState.storage.bucket = "";
+    runtimeStorageState.bucket = "";
 
     const result = await objectStorageService.uploadDocument("doc-1", { hello: "world" });
 
@@ -137,7 +141,7 @@ describe("objectStorageService", () => {
       success: true,
       files: ["files/a.txt", "files/b.txt"],
     });
-    expect(bucketGetFilesMock).toHaveBeenCalledWith({ prefix: "files/" });
+    expect(bucketGetFilesMock).toHaveBeenCalledWith({ prefix: "files/", maxResults: 1000 });
   });
 
   it("handles stream downloads and delete failures", async () => {
@@ -190,6 +194,8 @@ describe("objectStorageService", () => {
 
     const serviceState = objectStorageService as any;
     serviceState.initialized = false;
+    serviceState.initPromise = null;
+    serviceState.retryAfter = 0;
     serviceState.storage = null;
     serviceState.bucket = null;
     bucketExistsMock.mockResolvedValue([true]);

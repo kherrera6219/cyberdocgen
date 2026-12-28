@@ -36,12 +36,16 @@ function jsonResponse(data: unknown, status = 200) {
   });
 }
 
-describe("MFA setup page flows", () => {
-  const fetchMock = vi.fn();
+function resolveUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
 
+describe("MFA setup page flows", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.stubGlobal("fetch", fetchMock);
+    document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
     clipboardWriteMock.mockResolvedValue(undefined);
     Object.defineProperty(globalThis.navigator, "clipboard", {
       value: {
@@ -55,34 +59,37 @@ describe("MFA setup page flows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("configures and verifies authenticator app (TOTP)", async () => {
+  it("configures and verifies authenticator app (TOTP) via apiRequest with CSRF token", async () => {
     const user = userEvent.setup();
+    let totpEnabled = false;
 
-    fetchMock
-      .mockResolvedValueOnce(
-        jsonResponse({
-          enabled: false,
-          totpEnabled: false,
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "mfa-csrf-token" });
+      }
+      if (url.includes("/api/auth/mfa/status")) {
+        return jsonResponse({
+          enabled: totpEnabled,
+          totpEnabled,
           smsEnabled: false,
           backupCodesGenerated: false,
-        }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
+        });
+      }
+      if (url.includes("/api/auth/mfa/setup/totp") && init?.method === "POST") {
+        return jsonResponse({
           secret: "totp-secret",
           qrCode: "data:image/png;base64,AAA",
           manualEntryKey: "ABCDEF123456",
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({}))
-      .mockResolvedValueOnce(
-        jsonResponse({
-          enabled: true,
-          totpEnabled: true,
-          smsEnabled: false,
-          backupCodesGenerated: false,
-        }),
-      );
+        });
+      }
+      if (url.includes("/api/auth/mfa/verify/totp") && init?.method === "POST") {
+        totpEnabled = true;
+        return jsonResponse({ verified: true });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     renderWithProviders(<MFASetupPage />);
 
@@ -96,9 +103,25 @@ describe("MFA setup page flows", () => {
     await waitFor(() =>
       expect(screen.getByText(/totp authentication enabled successfully/i)).toBeInTheDocument(),
     );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/csrf-token",
+      expect.objectContaining({ credentials: "include" }),
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/auth/mfa/verify/totp",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          "Content-Type": "application/json",
+          "X-CSRF-Token": "mfa-csrf-token",
+        }),
+        body: JSON.stringify({ token: "123456" }),
+      }),
+    );
   });
 
-  it("configures SMS and generates backup codes", async () => {
+  it("configures SMS and generates backup codes via apiRequest with CSRF token", async () => {
     const user = userEvent.setup();
     const createObjectURLMock = vi.fn(() => "blob:test-url");
     const revokeObjectURLMock = vi.fn();
@@ -121,34 +144,36 @@ describe("MFA setup page flows", () => {
       return originalCreateElement(tagName);
     });
 
-    fetchMock
-      .mockResolvedValueOnce(
-        jsonResponse({
-          enabled: false,
+    let smsEnabled = false;
+    let backupCodesGenerated = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "mfa-sms-csrf" });
+      }
+      if (url.includes("/api/auth/mfa/status")) {
+        return jsonResponse({
+          enabled: smsEnabled && backupCodesGenerated,
           totpEnabled: false,
-          smsEnabled: false,
-          backupCodesGenerated: false,
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({}))
-      .mockResolvedValueOnce(jsonResponse({}))
-      .mockResolvedValueOnce(
-        jsonResponse({
-          enabled: false,
-          totpEnabled: false,
-          smsEnabled: true,
-          backupCodesGenerated: false,
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({ codes: ["CODE-1", "CODE-2", "CODE-3", "CODE-4"] }))
-      .mockResolvedValueOnce(
-        jsonResponse({
-          enabled: true,
-          totpEnabled: false,
-          smsEnabled: true,
-          backupCodesGenerated: true,
-        }),
-      );
+          smsEnabled,
+          backupCodesGenerated,
+        });
+      }
+      if (url.includes("/api/auth/mfa/setup/sms") && init?.method === "POST") {
+        return jsonResponse({ sent: true });
+      }
+      if (url.includes("/api/auth/mfa/verify/sms") && init?.method === "POST") {
+        smsEnabled = true;
+        return jsonResponse({ verified: true });
+      }
+      if (url.includes("/api/auth/mfa/backup-codes") && init?.method === "POST") {
+        backupCodesGenerated = true;
+        return jsonResponse({ codes: ["CODE-1", "CODE-2", "CODE-3", "CODE-4"] });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     renderWithProviders(<MFASetupPage />);
     expect(await screen.findByText(/multi-factor authentication/i)).toBeInTheDocument();

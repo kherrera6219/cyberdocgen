@@ -142,7 +142,7 @@ describe('MultiTenant Middleware', () => {
       expect(mockNext).toHaveBeenCalledWith();
     });
 
-    it('should not set organizationId if requested org is not in user organizations', async () => {
+    it('should return 403 ORG_ACCESS_DENIED if requested org is not in user organizations', async () => {
       getUserId.mockReturnValue('user-123');
       const userOrgs = [
         { organizationId: 'org-1', role: 'admin' }
@@ -154,19 +154,22 @@ describe('MultiTenant Middleware', () => {
 
       expect(mockReq.organizationId).toBeUndefined();
       expect(mockReq.organizationRole).toBeUndefined();
-      expect(mockNext).toHaveBeenCalledWith();
+      expect(mockNext).toHaveBeenCalledWith(expect.any(ForbiddenError));
+      const error = (mockNext as any).mock.calls[0][0];
+      expect(error.code).toBe('ORG_ACCESS_DENIED');
     });
 
-    it('should handle errors gracefully and call next()', async () => {
+    it('should fail closed and propagate errors to next(error)', async () => {
       getUserId.mockReturnValue('user-123');
-      storage.getUserOrganizations.mockRejectedValue(new Error('Database error'));
+      const dbError = new Error('Database error');
+      storage.getUserOrganizations.mockRejectedValue(dbError);
 
       await extractOrganizationContext(mockReq as MultiTenantRequest, mockRes as Response, mockNext);
 
       expect(logger.error).toHaveBeenCalledWith('Failed to extract organization context', expect.objectContaining({
         error: 'Database error'
       }));
-      expect(mockNext).toHaveBeenCalledWith();
+      expect(mockNext).toHaveBeenCalledWith(dbError);
     });
 
     it('should map organizations correctly with multiple orgs', async () => {

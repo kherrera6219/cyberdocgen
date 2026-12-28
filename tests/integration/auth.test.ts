@@ -2,57 +2,62 @@ import { describe, it, expect, beforeAll, afterAll } from '../setup';
 import request from 'supertest';
 import express from 'express';
 import { registerRoutes } from '../../server/routes';
+import { healthCheckHandler, livenessCheckHandler, readinessCheckHandler } from '../../server/utils/health';
+import { globalErrorHandler } from '../../server/utils/errorHandling';
 
 describe('Authentication Integration Tests', () => {
-  let app: any;
+  let app: express.Express;
   let server: any;
 
   beforeAll(async () => {
     app = express();
     app.use(express.json());
-    server = await registerRoutes(app as express.Express);
+    // Match server/app.ts canonical probe & error handler wiring
+    app.get('/health', healthCheckHandler);
+    app.get('/ready', readinessCheckHandler);
+    app.get('/live', livenessCheckHandler);
+    server = await registerRoutes(app);
+    app.use(globalErrorHandler);
   });
 
   afterAll(async () => {
-    if (server) {
+    if (server && typeof server.close === 'function') {
       server.close();
     }
   });
 
   describe('Public Endpoints', () => {
-    it('should allow access to health check (may be degraded)', async () => {
+    it('should allow access to health check (may be degraded without DB init)', async () => {
       const response = await request(app).get('/health');
-      
-      // In test environment without DB, health may return 503
+
       expect([200, 503]).toContain(response.status);
       expect(response.body).toHaveProperty('status');
     });
 
-    it('should allow access to AI health endpoint', async () => {
-      const response = await request(app)
-        .get('/api/ai/health')
-        .expect(200);
+    it('should allow access to liveness check', async () => {
+      const response = await request(app).get('/live').expect(200);
+      expect(response.body).toHaveProperty('status', 'alive');
+    });
 
-      expect(response.body).toHaveProperty('status');
+    it('should require authentication for /api/ai/health (SEC-H02)', async () => {
+      const response = await request(app).get('/api/ai/health');
+      expect([401, 403]).toContain(response.status);
     });
   });
 
   describe('Protected Endpoints', () => {
-    it('should require authentication for /api/auth/user', async () => {
+    it('should require authentication for /api/auth/user (never 500)', async () => {
       const response = await request(app).get('/api/auth/user');
-      // App may return 401/403 for unauthenticated or 500 for db errors in test env
-      expect([401, 403, 500]).toContain(response.status);
+      expect([401, 403]).toContain(response.status);
     });
 
     it('should require authentication for /api/company-profiles', async () => {
       const response = await request(app).get('/api/company-profiles');
-      // App may return 401 (Unauthorized) or 403 (Forbidden) for unauthenticated requests
       expect([401, 403]).toContain(response.status);
     });
 
     it('should require authentication for /api/documents', async () => {
       const response = await request(app).get('/api/documents');
-      // App may return 401 (Unauthorized) or 403 (Forbidden) for unauthenticated requests
       expect([401, 403]).toContain(response.status);
     });
   });
@@ -60,9 +65,7 @@ describe('Authentication Integration Tests', () => {
   describe('API Security', () => {
     it('should reject requests with invalid methods', async () => {
       const response = await request(app).put('/health');
-      
-      // May return 400 (Bad Request) or 404 (Not Found)
-      expect([400, 404]).toContain(response.status);
+      expect([400, 404, 405]).toContain(response.status);
     });
   });
 });

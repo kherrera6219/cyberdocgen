@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { repoAnalysisService, type AnalysisContext } from "../../server/services/repoAnalysisService";
-import { AppError } from "../../server/utils/errorHandling";
+import { AppError, ConflictError } from "../../server/utils/errorHandling";
 
 const dbMocks = vi.hoisted(() => {
   const whereResults: any[] = [];
   const limitResults: any[] = [];
+  const updateReturningResults: any[] = [];
 
   const whereMock = vi.fn(() => Promise.resolve(whereResults.shift() ?? []));
   const limitMock = vi.fn(() => Promise.resolve(limitResults.shift() ?? []));
@@ -17,13 +18,19 @@ const dbMocks = vi.hoisted(() => {
   const insertValuesMock = vi.fn(() => ({ returning: insertReturningMock }));
   const insertMock = vi.fn(() => ({ values: insertValuesMock }));
 
-  const updateWhereMock = vi.fn(() => Promise.resolve(undefined));
+  const updateReturningMock = vi.fn(() => Promise.resolve(updateReturningResults.shift() ?? []));
+  const updateWhereMock = vi.fn(() => ({
+    returning: updateReturningMock,
+    then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+      Promise.resolve(undefined).then(resolve, reject),
+  }));
   const updateSetMock = vi.fn(() => ({ where: updateWhereMock }));
   const updateMock = vi.fn(() => ({ set: updateSetMock }));
 
   return {
     whereResults,
     limitResults,
+    updateReturningResults,
     whereMock,
     limitMock,
     orderByMock,
@@ -33,6 +40,7 @@ const dbMocks = vi.hoisted(() => {
     insertReturningMock,
     insertValuesMock,
     insertMock,
+    updateReturningMock,
     updateWhereMock,
     updateSetMock,
     updateMock,
@@ -133,6 +141,7 @@ describe("repoAnalysisService", () => {
     vi.clearAllMocks();
     dbMocks.whereResults.length = 0;
     dbMocks.limitResults.length = 0;
+    dbMocks.updateReturningResults.length = 0;
 
     logActionMock.mockResolvedValue(undefined);
     scanForCICDMock.mockResolvedValue([]);
@@ -146,10 +155,10 @@ describe("repoAnalysisService", () => {
   });
 
   it("starts analysis for indexed snapshots", async () => {
-    dbMocks.whereResults.push(
-      [{ id: "snapshot-1", status: "indexed", organizationId: "org-1", extractedPath: "C:/repos/snapshot-1" }],
-      [],
-    );
+    dbMocks.whereResults.push([
+      { id: "snapshot-1", status: "indexed", organizationId: "org-1", extractedPath: "C:/repos/snapshot-1" },
+    ]);
+    dbMocks.updateReturningResults.push([{ id: "snapshot-1" }]);
     dbMocks.insertReturningMock.mockResolvedValueOnce([
       { id: "run-1", snapshotId: "snapshot-1", frameworks: ["SOC2"], analysisDepth: "security_relevant" },
     ]);
@@ -164,6 +173,9 @@ describe("repoAnalysisService", () => {
       "user-1",
     );
 
+    // Wait a tick for p-limit scheduled background task to invoke executeAnalysis
+    await new Promise((resolve) => setImmediate(resolve));
+
     expect(result).toEqual({ runId: "run-1" });
     expect(dbMocks.insertMock).toHaveBeenCalledTimes(1);
     expect(dbMocks.updateSetMock).toHaveBeenCalledWith(
@@ -171,6 +183,7 @@ describe("repoAnalysisService", () => {
         status: "analyzing",
       }),
     );
+    expect(dbMocks.updateReturningMock).toHaveBeenCalledTimes(1);
     expect(logActionMock).toHaveBeenCalledTimes(1);
     expect(executeSpy).toHaveBeenCalledWith("run-1", "C:/repos/snapshot-1", "org-1", "user-1");
     executeSpy.mockRestore();
@@ -187,13 +200,14 @@ describe("repoAnalysisService", () => {
       repoAnalysisService.startAnalysis("snapshot-1", ["SOC2"], "security_relevant", "org-1", "user-1"),
     ).rejects.toThrow(/must be indexed/i);
 
-    dbMocks.whereResults.push(
-      [{ id: "snapshot-1", status: "indexed", organizationId: "org-1", extractedPath: "C:/repos/snapshot-1" }],
-      [{ id: "existing-run", snapshotId: "snapshot-1" }],
-    );
+    // Atomic conditional UPDATE returning 0 rows raises ConflictError
+    dbMocks.whereResults.push([
+      { id: "snapshot-1", status: "indexed", organizationId: "org-1", extractedPath: "C:/repos/snapshot-1" },
+    ]);
+    dbMocks.updateReturningResults.push([]);
     await expect(
       repoAnalysisService.startAnalysis("snapshot-1", ["SOC2"], "security_relevant", "org-1", "user-1"),
-    ).rejects.toThrow(/already running/i);
+    ).rejects.toThrow(ConflictError);
   });
 
   it("executes phase helpers and updates context metrics", async () => {

@@ -13,6 +13,13 @@ const mockedDbFns = vi.hoisted(() => {
   };
 });
 
+const safeFetchMock = vi.hoisted(() => vi.fn());
+
+vi.mock("../../server/middleware/egressControl", () => ({
+  safeFetch: safeFetchMock,
+  SSRFError: class SSRFError extends Error {},
+}));
+
 vi.mock("../../server/db", () => ({
   db: {
     select: mockedDbFns.selectMock,
@@ -80,31 +87,28 @@ describe("Connector adapters", () => {
 
     it("lists only file entries and normalizes folder paths", async () => {
       const adapter = connectorService.getAdapter("sharepoint");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            json: async () => ({
-              value: [
-                {
-                  id: "file-1",
-                  name: "evidence.pdf",
-                  file: { mimeType: "application/pdf" },
-                  webUrl: "https://sharepoint.example/file-1",
-                  lastModifiedDateTime: new Date("2026-01-01").toISOString(),
-                  "@microsoft.graph.downloadUrl":
-                    "https://sharepoint.example/download/file-1",
-                },
-                {
-                  id: "folder-1",
-                  name: "Folder",
-                  folder: { childCount: 3 },
-                },
-              ],
-            }),
-          }) as any
-        )
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            value: [
+              {
+                id: "file-1",
+                name: "evidence.pdf",
+                file: { mimeType: "application/pdf" },
+                webUrl: "https://sharepoint.example/file-1",
+                lastModifiedDateTime: new Date("2026-01-01").toISOString(),
+                "@microsoft.graph.downloadUrl":
+                  "https://sharepoint.example/download/file-1",
+              },
+              {
+                id: "folder-1",
+                name: "Folder",
+                folder: { childCount: 3 },
+              },
+            ],
+          }),
+        }) as any
       );
 
       const items = await adapter.listItems({
@@ -127,14 +131,11 @@ describe("Connector adapters", () => {
 
     it("downloads item bytes from direct download URL", async () => {
       const adapter = connectorService.getAdapter("sharepoint");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            arrayBuffer: async () => new TextEncoder().encode("pdf-bytes").buffer,
-          }) as any
-        )
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          arrayBuffer: async () => new TextEncoder().encode("pdf-bytes").buffer,
+        }) as any
       );
 
       const bytes = await adapter.fetchItem({
@@ -151,14 +152,11 @@ describe("Connector adapters", () => {
 
     it("fetches item content through Graph when no direct download URL exists", async () => {
       const adapter = connectorService.getAdapter("sharepoint");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            arrayBuffer: async () => new TextEncoder().encode("graph-bytes").buffer,
-          }) as any
-        )
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          arrayBuffer: async () => new TextEncoder().encode("graph-bytes").buffer,
+        }) as any
       );
 
       const bytes = await adapter.fetchItem(
@@ -205,34 +203,31 @@ describe("Connector adapters", () => {
 
     it("maps Jira issues into connector items and reuses embedded content", async () => {
       const adapter = connectorService.getAdapter("jira");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            json: async () => ({
-              issues: [
-                {
-                  id: "1001",
-                  key: "SEC-100",
-                  fields: {
-                    summary: "Rotate keys",
-                    updated: new Date("2026-01-02").toISOString(),
-                    description: {
-                      type: "doc",
-                      content: [
-                        {
-                          type: "paragraph",
-                          content: [{ type: "text", text: "Rotation runbook." }],
-                        },
-                      ],
-                    },
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            issues: [
+              {
+                id: "1001",
+                key: "SEC-100",
+                fields: {
+                  summary: "Rotate keys",
+                  updated: new Date("2026-01-02").toISOString(),
+                  description: {
+                    type: "doc",
+                    content: [
+                      {
+                        type: "paragraph",
+                        content: [{ type: "text", text: "Rotation runbook." }],
+                      },
+                    ],
                   },
                 },
-              ],
-            }),
-          }) as any
-        )
+              },
+            ],
+          }),
+        }) as any
       );
 
       const items = await adapter.listItems({
@@ -253,16 +248,13 @@ describe("Connector adapters", () => {
 
     it("rejects Jira responses that fail runtime schema validation", async () => {
       const adapter = connectorService.getAdapter("jira");
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            json: async () => ({
-              issues: [{ key: "SEC-200" }],
-            }),
-          }) as any
-        )
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            issues: [{ key: "SEC-200" }],
+          }),
+        }) as any
       );
 
       await expect(
@@ -302,44 +294,41 @@ describe("Connector adapters", () => {
     it("lists pages by explicit pageIds and fetches page block content", async () => {
       const adapter = connectorService.getAdapter("notion");
 
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (url: string) => {
-          if (url.includes("/v1/pages/")) {
-            return {
-              ok: true,
-              json: async () => ({
-                object: "page",
-                id: "page-1",
-                url: "https://notion.so/page-1",
-                last_edited_time: new Date("2026-01-05").toISOString(),
-                properties: {
-                  Title: {
-                    type: "title",
-                    title: [{ plain_text: "Policy Page" }],
-                  },
-                },
-              }),
-            } as any;
-          }
-
+      safeFetchMock.mockImplementation(async (url: string) => {
+        if (url.includes("/v1/pages/")) {
           return {
             ok: true,
             json: async () => ({
-              results: [
-                {
-                  type: "paragraph",
-                  paragraph: {
-                    rich_text: [{ plain_text: "Notion control text" }],
-                  },
+              object: "page",
+              id: "page-1",
+              url: "https://notion.so/page-1",
+              last_edited_time: new Date("2026-01-05").toISOString(),
+              properties: {
+                Title: {
+                  type: "title",
+                  title: [{ plain_text: "Policy Page" }],
                 },
-              ],
-              has_more: false,
-              next_cursor: null,
+              },
             }),
           } as any;
-        })
-      );
+        }
+
+        return {
+          ok: true,
+          json: async () => ({
+            results: [
+              {
+                type: "paragraph",
+                paragraph: {
+                  rich_text: [{ plain_text: "Notion control text" }],
+                },
+              },
+            ],
+            has_more: false,
+            next_cursor: null,
+          }),
+        } as any;
+      });
 
       const items = await adapter.listItems({
         apiToken: "notion-token",
@@ -355,30 +344,27 @@ describe("Connector adapters", () => {
     it("uses search endpoint and filters non-page objects", async () => {
       const adapter = connectorService.getAdapter("notion");
 
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            json: async () => ({
-              results: [
-                {
-                  object: "page",
-                  id: "page-2",
-                  url: "https://notion.so/page-2",
-                  last_edited_time: new Date("2026-01-07").toISOString(),
-                  properties: {
-                    Name: {
-                      type: "title",
-                      title: [{ plain_text: "Search Result Page" }],
-                    },
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            results: [
+              {
+                object: "page",
+                id: "page-2",
+                url: "https://notion.so/page-2",
+                last_edited_time: new Date("2026-01-07").toISOString(),
+                properties: {
+                  Name: {
+                    type: "title",
+                    title: [{ plain_text: "Search Result Page" }],
                   },
                 },
-                { object: "database", id: "db-1" },
-              ],
-            }),
-          }) as any
-        )
+              },
+              { object: "database", id: "db-1" },
+            ],
+          }),
+        }) as any
       );
 
       const items = await adapter.listItems({
@@ -393,16 +379,13 @@ describe("Connector adapters", () => {
     it("rejects Notion search responses that fail runtime schema validation", async () => {
       const adapter = connectorService.getAdapter("notion");
 
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () =>
-          ({
-            ok: true,
-            json: async () => ({
-              results: "invalid",
-            }),
-          }) as any
-        )
+      safeFetchMock.mockImplementation(async () =>
+        ({
+          ok: true,
+          json: async () => ({
+            results: "invalid",
+          }),
+        }) as any
       );
 
       await expect(

@@ -1,11 +1,20 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { useEffect } from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ErrorBoundary } from "../../client/src/components/ErrorBoundary";
 
+const captureExceptionMock = vi.hoisted(() => vi.fn());
+const resetQueriesMock = vi.hoisted(() => vi.fn());
+const apiRequestMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+
 vi.mock("@/lib/queryClient", () => ({
-  apiRequest: vi.fn().mockResolvedValue(undefined),
-  queryClient: { resetQueries: vi.fn() },
+  apiRequest: (...args: unknown[]) => apiRequestMock(...args),
+  queryClient: { resetQueries: (...args: unknown[]) => resetQueriesMock(...args) },
+}));
+
+vi.mock("@/lib/sentry", () => ({
+  captureException: (...args: unknown[]) => captureExceptionMock(...args),
 }));
 
 // Component that throws an error for testing
@@ -26,12 +35,13 @@ describe("ErrorBoundary", () => {
   const originalConsoleError = console.error;
 
   beforeEach(() => {
-    // Suppress console.error during tests
+    vi.clearAllMocks();
     console.error = vi.fn();
     window.addEventListener("error", suppressExpectedRenderError);
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     window.removeEventListener("error", suppressExpectedRenderError);
   });
 
@@ -49,47 +59,64 @@ describe("ErrorBoundary", () => {
     expect(screen.getByText("No error")).toBeInTheDocument();
   });
 
-  it("should render error UI when there is an error", () => {
+  it("should render error UI with alert semantics and report to Sentry when there is an error", () => {
     render(
       <ErrorBoundary>
         <ThrowError shouldThrow={true} />
       </ErrorBoundary>
     );
 
+    const container = screen.getByTestId("error-boundary-container");
+    expect(container).toHaveAttribute("role", "alert");
+    expect(container).toHaveAttribute("aria-live", "assertive");
     expect(screen.getByText("Something went wrong")).toBeInTheDocument();
     expect(
       screen.getByText("An unexpected error occurred. Please try again or reload the page.")
     ).toBeInTheDocument();
+
+    expect(captureExceptionMock).toHaveBeenCalledTimes(1);
+    expect(captureExceptionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Test error" }),
+      expect.objectContaining({
+        componentStack: expect.any(String),
+        errorId: expect.stringMatching(/^error_/),
+      })
+    );
   });
 
   it("should display error message in development mode", () => {
-    const originalEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = "development";
-
     render(
       <ErrorBoundary>
         <ThrowError shouldThrow={true} />
       </ErrorBoundary>
     );
 
-    expect(screen.getByText("Test error")).toBeInTheDocument();
-
-    process.env.NODE_ENV = originalEnv;
+    expect(screen.getByTestId("text-error-message")).toHaveTextContent("Test error");
   });
 
-  it("should hide error message in production mode", () => {
-    const originalEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = "production";
+  it("should hide error message and report client error in production mode", () => {
+    const originalProd = import.meta.env.PROD;
+    (import.meta.env as Record<string, unknown>).PROD = true;
 
-    render(
-      <ErrorBoundary>
-        <ThrowError shouldThrow={true} />
-      </ErrorBoundary>
-    );
+    try {
+      render(
+        <ErrorBoundary>
+          <ThrowError shouldThrow={true} />
+        </ErrorBoundary>
+      );
 
-    expect(screen.queryByText("Test error")).not.toBeInTheDocument();
-
-    process.env.NODE_ENV = originalEnv;
+      expect(screen.queryByTestId("text-error-message")).not.toBeInTheDocument();
+      expect(screen.queryByText("Test error")).not.toBeInTheDocument();
+      expect(apiRequestMock).toHaveBeenCalledWith(
+        "/api/client-errors",
+        expect.objectContaining({
+          method: "POST",
+          body: expect.objectContaining({ message: "Test error" }),
+        })
+      );
+    } finally {
+      (import.meta.env as Record<string, unknown>).PROD = originalProd;
+    }
   });
 
   it("should call onError callback when error occurs", () => {
@@ -122,28 +149,72 @@ describe("ErrorBoundary", () => {
     expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
   });
 
-  it("should reset error state when Try Again is clicked", async () => {
+  it("should genuinely remount children without rendering a blank screen when Try Again is clicked (UX-C2)", async () => {
     const user = userEvent.setup();
+    const onRetrySpy = vi.fn();
+    let shouldFail = true;
+    let mountCount = 0;
+
+    function RecoverableChild() {
+      useEffect(() => {
+        mountCount += 1;
+      }, []);
+
+      if (shouldFail) {
+        throw new Error("Test error");
+      }
+      return <div data-testid="recovered-child">Recovered content</div>;
+    }
+
+    const { container } = render(
+      <ErrorBoundary onRetry={onRetrySpy}>
+        <RecoverableChild />
+      </ErrorBoundary>
+    );
+
+    expect(screen.getByText("Something went wrong")).toBeInTheDocument();
+    expect(mountCount).toBe(0);
+
+    // Fix the underlying failure condition WITHOUT triggering any parent rerender
+    shouldFail = false;
+
+    await user.click(screen.getByTestId("button-error-retry"));
+
+    // Must immediately remount children (never returning a blank null screen)
+    expect(container.innerHTML).not.toBe("");
+    expect(screen.getByTestId("recovered-child")).toHaveTextContent("Recovered content");
+    expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
+    expect(mountCount).toBe(1);
+    expect(resetQueriesMock).toHaveBeenCalledTimes(1);
+    expect(onRetrySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("should auto-reset error boundary when resetTrigger changes", () => {
+    let shouldFail = true;
+
+    function RouteChild() {
+      if (shouldFail) {
+        throw new Error("Test error");
+      }
+      return <div>New route content</div>;
+    }
 
     const { rerender } = render(
-      <ErrorBoundary>
-        <ThrowError shouldThrow={true} />
+      <ErrorBoundary resetTrigger="/broken">
+        <RouteChild />
       </ErrorBoundary>
     );
 
     expect(screen.getByText("Something went wrong")).toBeInTheDocument();
 
-    const tryAgainButton = screen.getByText("Try Again");
-    await user.click(tryAgainButton);
-
-    // Rerender with non-throwing component
+    shouldFail = false;
     rerender(
-      <ErrorBoundary>
-        <ThrowError shouldThrow={false} />
+      <ErrorBoundary resetTrigger="/healthy">
+        <RouteChild />
       </ErrorBoundary>
     );
 
-    expect(screen.getByText("No error")).toBeInTheDocument();
+    expect(screen.getByText("New route content")).toBeInTheDocument();
   });
 
   it("should display error ID", () => {
@@ -153,7 +224,7 @@ describe("ErrorBoundary", () => {
       </ErrorBoundary>
     );
 
-    expect(screen.getByText(/Error ID:/)).toBeInTheDocument();
+    expect(screen.getByTestId("text-error-id")).toHaveTextContent(/Error ID:/);
   });
 
   it("should have Reload Page button", () => {
@@ -163,6 +234,6 @@ describe("ErrorBoundary", () => {
       </ErrorBoundary>
     );
 
-    expect(screen.getByText("Reload Page")).toBeInTheDocument();
+    expect(screen.getByTestId("button-error-reload")).toHaveTextContent("Reload Page");
   });
 });

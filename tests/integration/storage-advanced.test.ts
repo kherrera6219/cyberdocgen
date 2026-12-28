@@ -142,6 +142,8 @@ describe('Advanced Storage Integration', () => {
     it('manages user invitations', async () => {
         const inv = await storage.createInvitation({
             email: 'invite@ex.com',
+            organizationId: orgId,
+            invitedBy: userId,
             token: 'toke123',
             expiresAt: new Date(Date.now() + 86400000)
         });
@@ -277,6 +279,8 @@ describe('Advanced Storage Integration', () => {
         const job = await storage.createGenerationJob({
             companyProfileId,
             organizationId: orgId,
+            createdBy: userId,
+            framework: 'SOC2',
             status: 'pending',
             type: 'compliance_package'
         } as any);

@@ -45,6 +45,7 @@ describe('Workflow Integration Tests', () => {
     it('should complete full document generation from profile to export', async () => {
       // Step 1: Create company profile
       const companyProfile: Omit<CompanyProfile, 'id' | 'createdAt' | 'updatedAt'> = {
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'Acme Corp',
         industry: 'Technology',
@@ -63,13 +64,15 @@ describe('Workflow Integration Tests', () => {
 
       // Step 2: Generate documents
       const doc1 = await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Information Security Policy',
         framework: 'ISO27001',
         category: 'policy',
         status: 'draft',
         content: 'Policy content...',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
         description: 'Main security policy',
@@ -78,13 +81,15 @@ describe('Workflow Integration Tests', () => {
       });
 
       const doc2 = await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Access Control Procedure',
         framework: 'SOC2',
         category: 'procedure',
         status: 'draft',
         content: 'Procedure content...',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
         description: 'Access control procedures',
@@ -105,11 +110,11 @@ describe('Workflow Integration Tests', () => {
       // Step 4: Complete document review
       const completedDoc1 = await storage.updateDocument(doc1.id, {
         status: 'complete',
-        version: '1.1',
+        version: 2,
       });
 
       expect(completedDoc1.status).toBe('complete');
-      expect(completedDoc1.version).toBe('1.1');
+      expect(completedDoc1.version).toBe(2);
 
       // Step 5: Query completed documents
       const allStorageDocs = await storage.getDocuments();
@@ -129,38 +134,40 @@ describe('Workflow Integration Tests', () => {
     it('should handle document lifecycle with multiple versions', async () => {
       // Create initial document
       const doc = await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Risk Assessment Procedure',
         framework: 'ISO27001',
         category: 'procedure',
         status: 'draft',
         content: 'Version 1.0 content',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
-      expect(doc.version).toBe('1.0');
+      expect(doc.version).toBe(1);
       expect(doc.status).toBe('draft');
 
       // Update to version 1.1
       const v11 = await storage.updateDocument(doc.id, {
         content: 'Version 1.1 content',
-        version: '1.1',
+        version: 2,
         status: 'in_progress',
       });
 
-      expect(v11.version).toBe('1.1');
+      expect(v11.version).toBe(2);
       expect(v11.status).toBe('in_progress');
 
       // Finalize to version 2.0
       const v20 = await storage.updateDocument(doc.id, {
         content: 'Version 2.0 content',
-        version: '2.0',
+        version: 3,
         status: 'complete',
       });
 
-      expect(v20.version).toBe('2.0');
+      expect(v20.version).toBe(3);
       expect(v20.status).toBe('complete');
     });
   });
@@ -169,6 +176,7 @@ describe('Workflow Integration Tests', () => {
     it('should perform gap analysis after document generation', async () => {
       // Create company profile with selected frameworks
       const profile = await storage.createCompanyProfile({
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'Tech Startup',
         industry: 'Technology',
@@ -183,24 +191,28 @@ describe('Workflow Integration Tests', () => {
       // Generate documents for ISO27001 (out of 114 controls)
       const iso27001Docs = await Promise.all([
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO 27001 Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO 27001 Policy 2',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
@@ -208,13 +220,15 @@ describe('Workflow Integration Tests', () => {
 
       // Generate documents for SOC2
       const soc2Doc = await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'SOC2 Security Controls',
         framework: 'SOC2',
         category: 'control',
         status: 'draft',
         content: 'Content',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -250,13 +264,15 @@ describe('Workflow Integration Tests', () => {
     it('should identify gaps in document coverage', async () => {
       // Create documents for only some frameworks
       await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'ISO 27001 Policy',
         framework: 'ISO27001',
         category: 'policy',
         status: 'complete',
         content: 'Content',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -287,24 +303,28 @@ describe('Workflow Integration Tests', () => {
       for (const framework of frameworks) {
         const docs = await Promise.all([
           storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
             organizationId: testOrg.id,
             title: `${framework} Policy`,
             framework,
             category: 'policy',
             status: 'draft',
             content: 'Policy content',
-            version: '1.0',
+            version: 1,
             createdAt: new Date(),
             updatedAt: new Date(),
           }),
           storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
             organizationId: testOrg.id,
             title: `${framework} Procedure`,
             framework,
             category: 'procedure',
             status: 'draft',
             content: 'Procedure content',
-            version: '1.0',
+            version: 1,
             createdAt: new Date(),
             updatedAt: new Date(),
           }),
@@ -334,35 +354,41 @@ describe('Workflow Integration Tests', () => {
       // Create various documents
       await Promise.all([
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO Policy 2',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'SOC2 Control',
           framework: 'SOC2',
           category: 'control',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
@@ -394,26 +420,30 @@ describe('Workflow Integration Tests', () => {
       // Create AI-generated documents
       await Promise.all([
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'AI Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'AI generated content',
-          version: '1.0',
+          version: 1,
           aiGenerated: true,
           aiModel: 'claude-sonnet-4-6',
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Manual Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Manually created content',
-          version: '1.0',
+          version: 1,
           aiGenerated: false,
           createdAt: new Date(),
           updatedAt: new Date(),
@@ -451,25 +481,29 @@ describe('Workflow Integration Tests', () => {
 
       // Create documents from different users
       await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Policy from User 1',
         framework: 'ISO27001',
         category: 'policy',
         status: 'draft',
         content: 'Content',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
       await storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Policy from User 2',
         framework: 'SOC2',
         category: 'policy',
         status: 'draft',
         content: 'Content',
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -487,6 +521,8 @@ describe('Workflow Integration Tests', () => {
       // Create a variety of documents for testing
       await Promise.all([
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Information Security Policy',
           description: 'Main security policy document',
@@ -494,11 +530,13 @@ describe('Workflow Integration Tests', () => {
           category: 'policy',
           status: 'complete',
           content: 'Security policy content',
-          version: '2.0',
+          version: 3,
           createdAt: new Date('2024-01-01'),
           updatedAt: new Date('2024-01-15'),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Access Control Procedure',
           description: 'Detailed access control procedures',
@@ -511,6 +549,8 @@ describe('Workflow Integration Tests', () => {
           updatedAt: new Date('2024-01-20'),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Incident Response Plan',
           description: 'Security incident response plan',
@@ -572,13 +612,13 @@ describe('Workflow Integration Tests', () => {
         category: 'policy' as const,
         status: 'draft' as const,
         content: `Content ${i + 1}`,
-        version: '1.0',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       }));
 
       const createdDocs = await Promise.all(
-        documentsToCreate.map(doc => storage.createDocument(doc))
+        documentsToCreate.map(doc => storage.createDocument({ companyProfileId: 'cp-1', createdBy: testUser.id, ...doc }))
       );
 
       expect(createdDocs.length).toBe(10);
@@ -595,24 +635,28 @@ describe('Workflow Integration Tests', () => {
       // Create multiple draft documents
       const draftDocs = await Promise.all([
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Draft 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: 'cp-1',
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Draft 2',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Content',
-          version: '1.0',
+          version: 1,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),

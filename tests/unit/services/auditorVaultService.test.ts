@@ -123,10 +123,24 @@ describe("AuditorVault & WebAuthn Sign-Off Service", () => {
 
     expect(html).toContain("<!DOCTYPE html>");
     expect(html).toContain("SOC 2 Type II System Security Plan");
-    expect(html).toContain("Cryptographically Sealed");
+    expect(html).toContain("Self-Contained Auditor Review Package");
+    expect(html).not.toContain("Cryptographically Sealed");
+    expect(html).toMatch(/http-equiv="Content-Security-Policy"[^>]*script-src 'nonce-[A-Za-z0-9+/=]+'/);
     expect(html).toContain("CC6.1");
     expect(html).toContain("aws-iam-mfa-report.csv");
     expect(html).toContain("ciso@cyberdocgen.dev");
-    expect(html).toContain("exportFindings");
+    expect(html).toContain("export-findings-btn");
+    expect(html).not.toContain("onclick=");
+    expect(html).not.toContain("innerHTML");
+
+    // Verify XSS escaping for untrusted fields (SEC-C12)
+    const xssHtml = auditorVaultService.generateStandaloneVaultHtml({
+      ...vaultData,
+      documentTitle: '<script>alert("xss")</script>',
+      organizationName: 'Acme <img src=x onerror=alert(1)>',
+    });
+    expect(xssHtml).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+    expect(xssHtml).not.toContain('<script>alert("xss")</script>');
+    expect(xssHtml).not.toContain("<img src=x onerror=alert(1)>");
   });
 });

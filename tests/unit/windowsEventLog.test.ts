@@ -1,10 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { WindowsEventLogService } from "../../server/services/windowsEventLogService";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { logger } from "../../server/utils/logger";
 
 vi.mock("child_process", () => ({
-  exec: vi.fn((cmd, cb) => cb(null, "success", ""))
+  execFile: vi.fn((_file, _args, _opts, cb) => {
+    const callback = typeof _opts === "function" ? _opts : cb;
+    callback(null, "success", "");
+  })
 }));
 
 vi.mock("../../server/utils/logger", () => ({
@@ -16,9 +19,19 @@ vi.mock("../../server/utils/logger", () => ({
   }
 }));
 
+function decodeEncodedCommand(args: string[]): string {
+  const idx = args.indexOf("-EncodedCommand");
+  if (idx === -1 || !args[idx + 1]) return "";
+  return Buffer.from(args[idx + 1], "base64").toString("utf16le");
+}
+
 describe("WindowsEventLogService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    (execFile as any).mockImplementation((_file: string, _args: string[], _opts: any, cb?: any) => {
+      const callback = typeof _opts === "function" ? _opts : cb;
+      callback(null, "success", "");
+    });
   });
 
   it("gracefully runs logger on non-Windows platform without executing powershell", async () => {
@@ -30,46 +43,61 @@ describe("WindowsEventLogService", () => {
 
     expect(result).toBe(false);
     expect(logger.info).toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(execFile).not.toHaveBeenCalled();
 
     Object.defineProperty(process, 'platform', { value: originalPlatform });
   });
 
-  it("calls powershell event logging on Windows platform", async () => {
+  it("calls powershell event logging via execFile with -EncodedCommand on Windows platform", async () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32' });
 
     const service = new WindowsEventLogService();
-    // Simulate active source
     (service as any).isWindows = true;
 
     const result = await service.logEvent(2001, "Warning", "Compliance Warning Test", { rule: "SOC2" });
 
-    expect(exec).toHaveBeenCalled();
+    expect(result).toBe(true);
+    expect(execFile).toHaveBeenCalledWith(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", expect.any(String)],
+      expect.objectContaining({ windowsHide: true }),
+      expect.any(Function)
+    );
     expect(logger.warn).toHaveBeenCalled();
 
     Object.defineProperty(process, 'platform', { value: originalPlatform });
   });
 
-  it("escapes double quotes in formatted message and metadata for PowerShell", async () => {
+  it("base64-encodes message and metadata safely without PowerShell interpolation", async () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32' });
+
+    let capturedPsScript = "";
+    (execFile as any).mockImplementation((_file: string, args: string[], _opts: any, cb?: any) => {
+      const callback = typeof _opts === "function" ? _opts : cb;
+      const decoded = decodeEncodedCommand(args);
+      if (decoded.includes("Write-EventLog")) {
+        capturedPsScript = decoded;
+      }
+      callback(null, "success", "");
+    });
 
     const service = new WindowsEventLogService();
     (service as any).isWindows = true;
 
-    let executedCommand = "";
-    (exec as any).mockImplementation((cmd, cb) => {
-      executedCommand = cmd;
-      cb(null, "success", "");
-    });
-
-    const result = await service.logEvent(2002, "Information", 'Testing "double" quotes', { key: "value" });
+    const result = await service.logEvent(2002, "Information", 'Testing "double" quotes; $(whoami)', { key: "value" });
 
     expect(result).toBe(true);
-    expect(exec).toHaveBeenCalled();
-    expect(executedCommand).toContain('\\"double\\"');
-    expect(executedCommand).toContain('\\"key\\":\\"value\\"');
+    expect(execFile).toHaveBeenCalled();
+    expect(capturedPsScript).toContain("Write-EventLog");
+    expect(capturedPsScript).not.toContain("$(whoami)");
+
+    const match = capturedPsScript.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/);
+    expect(match).not.toBeNull();
+    const decodedMessage = Buffer.from(match![1], "base64").toString("utf8");
+    expect(decodedMessage).toContain('Testing "double" quotes; $(whoami)');
+    expect(decodedMessage).toContain('"key":"value"');
 
     Object.defineProperty(process, 'platform', { value: originalPlatform });
   });
@@ -78,11 +106,13 @@ describe("WindowsEventLogService", () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32' });
 
-    (exec as any).mockImplementation((cmd, cb) => {
-      if (cmd.includes("Write-EventLog")) {
-        cb(new Error("Access Denied"), "", "error details");
+    (execFile as any).mockImplementation((_file: string, args: string[], _opts: any, cb?: any) => {
+      const callback = typeof _opts === "function" ? _opts : cb;
+      const decoded = decodeEncodedCommand(args);
+      if (decoded.includes("Write-EventLog")) {
+        callback(new Error("Access Denied"), "", "error details");
       } else {
-        cb(null, "success", "");
+        callback(null, "success", "");
       }
     });
 

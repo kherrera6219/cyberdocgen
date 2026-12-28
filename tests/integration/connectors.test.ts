@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { connectorRouter } from "../../server/routes/connectors";
+import { globalErrorHandler, UnauthorizedError } from "../../server/utils/errorHandling";
+import { clearIdempotencyStore } from "../../server/middleware/idempotency";
 
-const { authState, mockConnectorService, rateLimitState } = vi.hoisted(() => ({
+const { authState, mockConnectorService, mockSnapshotService, rateLimitState } = vi.hoisted(() => ({
   authState: {
     userId: "test-user-id",
     organizationId: "test-org-id",
@@ -13,6 +15,9 @@ const { authState, mockConnectorService, rateLimitState } = vi.hoisted(() => ({
     createConfig: vi.fn(),
     runImport: vi.fn(),
   },
+  mockSnapshotService: {
+    getSnapshots: vi.fn(),
+  },
   rateLimitState: {
     block: false,
   },
@@ -20,6 +25,10 @@ const { authState, mockConnectorService, rateLimitState } = vi.hoisted(() => ({
 
 vi.mock("../../server/services/connectorService", () => ({
   connectorService: mockConnectorService,
+}));
+
+vi.mock("../../server/services/snapshotService", () => ({
+  snapshotService: mockSnapshotService,
 }));
 
 vi.mock("../../server/replitAuth", () => ({
@@ -40,13 +49,22 @@ vi.mock("../../server/replitAuth", () => ({
     }
     next();
   },
+  getRequiredUserId: (req: any) => {
+    const id = req.user?.id || req.session?.user?.id;
+    if (!id) {
+      throw new UnauthorizedError("Authentication required");
+    }
+    return id;
+  },
+  getUserId: (req: any) => req.user?.id || req.session?.user?.id,
 }));
 
 vi.mock("../../server/middleware/multiTenant", () => ({
-  requireOrganization: (req: any, _res: any, next: any) => {
-    if (authState.organizationId) {
-      req.organizationId = authState.organizationId;
+  requireOrganization: (req: any, res: any, next: any) => {
+    if (!authState.organizationId) {
+      return res.status(400).json({ message: "Organization context required" });
     }
+    req.organizationId = authState.organizationId;
     next();
   },
 }));
@@ -79,11 +97,15 @@ describe("Connector Routes Integration", () => {
     authState.userId = "test-user-id";
     authState.organizationId = "test-org-id";
     rateLimitState.block = false;
+    clearIdempotencyStore();
     vi.clearAllMocks();
+
+    mockSnapshotService.getSnapshots.mockResolvedValue([{ id: "snapshot-1", name: "Q1" }]);
 
     app = express();
     app.use(express.json());
     app.use("/api/connectors", connectorRouter);
+    app.use(globalErrorHandler);
   });
 
   it("returns connector configs for active organization", async () => {
@@ -113,7 +135,6 @@ describe("Connector Routes Integration", () => {
       scopeConfig: {
         pageIds: ["page-1"],
       },
-      organizationId: "attempted-override",
     });
 
     expect(response.status).toBe(201);
@@ -131,6 +152,20 @@ describe("Connector Routes Integration", () => {
     );
   });
 
+  it("rejects mass-assignment organizationId override via strict schema", async () => {
+    const response = await request(app).post("/api/connectors").send({
+      integrationId: "integration-1",
+      name: "Confluence Pages",
+      connectorType: "notion",
+      scopeConfig: { pageIds: ["page-1"] },
+      organizationId: "attempted-override",
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+    expect(mockConnectorService.createConfig).not.toHaveBeenCalled();
+  });
+
   it("returns validation error when create payload is invalid", async () => {
     const response = await request(app).post("/api/connectors").send({
       integrationId: "integration-1",
@@ -139,11 +174,11 @@ describe("Connector Routes Integration", () => {
     });
 
     expect(response.status).toBe(400);
-    expect(response.body.message).toBe("Validation error");
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
     expect(mockConnectorService.createConfig).not.toHaveBeenCalled();
   });
 
-  it("runs connector import with snapshot context", async () => {
+  it("runs connector import with verified organization snapshot context", async () => {
     mockConnectorService.runImport.mockResolvedValueOnce(undefined);
 
     const response = await request(app)
@@ -152,6 +187,7 @@ describe("Connector Routes Integration", () => {
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ message: "Import completed successfully" });
+    expect(mockSnapshotService.getSnapshots).toHaveBeenCalledWith("test-org-id");
     expect(mockConnectorService.runImport).toHaveBeenCalledWith(
       "test-user-id",
       "test-org-id",
@@ -161,11 +197,20 @@ describe("Connector Routes Integration", () => {
     );
   });
 
+  it("returns 404 when snapshotId does not belong to active organization", async () => {
+    const response = await request(app)
+      .post("/api/connectors/connector-1/import")
+      .send({ snapshotId: "other-org-snapshot" });
+
+    expect(response.status).toBe(404);
+    expect(mockConnectorService.runImport).not.toHaveBeenCalled();
+  });
+
   it("returns 400 when import request is missing snapshotId", async () => {
     const response = await request(app).post("/api/connectors/connector-1/import").send({});
 
     expect(response.status).toBe(400);
-    expect(response.body.message).toBe("Validation error");
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
     expect(mockConnectorService.runImport).not.toHaveBeenCalled();
   });
 

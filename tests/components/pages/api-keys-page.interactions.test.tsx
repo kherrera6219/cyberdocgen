@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ApiKeysPage from "../../../client/src/pages/api-keys";
 import { renderWithProviders } from "../utils/renderWithProviders";
@@ -10,6 +10,25 @@ vi.mock("@/hooks/use-toast", () => ({
   toast: toastMock,
   useToast: () => ({ toast: toastMock }),
 }));
+
+// Bypass module-level singleton promise cache in runtimeConfig.ts so each test
+// cleanly reads its own mocked /api/config response.
+vi.mock("@/lib/runtimeConfig", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/runtimeConfig")>("@/lib/runtimeConfig");
+  return {
+    ...actual,
+    fetchRuntimeConfig: async () => {
+      try {
+        const res = await fetch(actual.resolveApiUrl("/api/config"), { credentials: "include" });
+        if (!res.ok) return actual.normalizeRuntimeConfig();
+        const payload = await res.json();
+        return actual.normalizeRuntimeConfig(payload);
+      } catch {
+        return actual.normalizeRuntimeConfig();
+      }
+    },
+  };
+});
 
 function jsonResponse(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -29,6 +48,11 @@ function resolveUrl(input: RequestInfo | URL): string {
 describe("ApiKeysPage interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    document.cookie = "csrf-token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("shows local-mode warning when app is running in cloud mode", async () => {
@@ -43,13 +67,14 @@ describe("ApiKeysPage interactions", () => {
 
     renderWithProviders(<ApiKeysPage />);
     expect(await screen.findByText(/only available in local desktop mode/i)).toBeInTheDocument();
-
-    vi.unstubAllGlobals();
   });
 
   it("tests, saves, and deletes OPENAI keys in local mode", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = resolveUrl(input);
+      if (url.includes("/api/csrf-token")) {
+        return jsonResponse({ csrfToken: "apikeys-csrf-token" });
+      }
       if (url.includes("/api/config")) {
         return jsonResponse({ deploymentMode: "local", isProduction: false });
       }
@@ -85,25 +110,35 @@ describe("ApiKeysPage interactions", () => {
     await user.click(screen.getAllByRole("button", { name: /^save$/i })[0]!);
     await user.click(screen.getByRole("button", { name: /remove key/i }));
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/local/api-keys/test",
-      expect.objectContaining({ method: "POST" }),
-    );
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/local/api-keys/OPENAI",
-      expect.objectContaining({ method: "POST" }),
-    );
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/local/api-keys/OPENAI",
-      expect.objectContaining({ method: "DELETE" }),
-    );
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/local/api-keys/test",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({ "X-CSRF-Token": "apikeys-csrf-token" }),
+        }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/local/api-keys/OPENAI",
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({ "X-CSRF-Token": "apikeys-csrf-token" }),
+        }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/local/api-keys/OPENAI",
+        expect.objectContaining({
+          method: "DELETE",
+          headers: expect.objectContaining({ "X-CSRF-Token": "apikeys-csrf-token" }),
+        }),
+      );
+    });
+
     expect(toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Success",
       }),
     );
-
-    vi.unstubAllGlobals();
   });
 
   it("shows configured-provider query error and disables actions", async () => {
@@ -130,7 +165,5 @@ describe("ApiKeysPage interactions", () => {
     const testButtons = screen.getAllByRole("button", { name: /^test$/i });
     expect(saveButtons.every(button => button.hasAttribute("disabled"))).toBe(true);
     expect(testButtons.every(button => button.hasAttribute("disabled"))).toBe(true);
-
-    vi.unstubAllGlobals();
   });
 });

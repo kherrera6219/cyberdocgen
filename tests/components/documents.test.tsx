@@ -227,8 +227,10 @@ describe('Documents Page', () => {
       renderDocuments();
 
       await waitFor(() => {
-        // Check that dates are formatted (e.g., "1/20/2024")
-        const dateElements = screen.getAllByText(/\d+\/\d+\/\d+/);
+        // formatLocalDate uses Intl.DateTimeFormat (e.g., "Jan 20, 2024")
+        const dateElements = screen.getAllByText(
+          /(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}|\d+\/\d+\/\d+/i
+        );
         expect(dateElements.length).toBeGreaterThan(0);
       });
     });

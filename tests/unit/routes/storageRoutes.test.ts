@@ -143,7 +143,8 @@ describe("storage routes", () => {
     );
 
     const fileDownload = await request(app).get("/api/storage/files/reports/report.pdf").expect(200);
-    expect(fileDownload.header["content-type"]).toContain("application/pdf");
+    expect(fileDownload.header["content-type"]).toContain("application/octet-stream");
+    expect(fileDownload.header["x-content-type-options"]).toBe("nosniff");
     expect(fileDownload.header["content-disposition"]).toContain("report.pdf");
     expect(downloadFileAsBytesMock).toHaveBeenCalledWith("organizations/org-1/reports/report.pdf");
   });

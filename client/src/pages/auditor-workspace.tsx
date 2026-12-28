@@ -416,7 +416,11 @@ export default function AuditorWorkspace() {
                     />
                   </div>
                   <Select value={selectedFramework} onValueChange={setSelectedFramework}>
-                    <SelectTrigger className="w-40" data-testid="select-framework-filter">
+                    <SelectTrigger
+                      className="w-40"
+                      aria-label="Filter by framework"
+                      data-testid="select-framework-filter"
+                    >
                       <SelectValue placeholder="Framework" />
                     </SelectTrigger>
                     <SelectContent>

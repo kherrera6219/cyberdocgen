@@ -13,12 +13,17 @@ const verifyTOTPMock = vi.hoisted(() => vi.fn());
 const markTOTPVerifiedMock = vi.hoisted(() => vi.fn());
 const setupSMSMock = vi.hoisted(() => vi.fn());
 const verifySMSMock = vi.hoisted(() => vi.fn());
+const replaceBackupCodesMock = vi.hoisted(() => vi.fn());
+const disableMFAMock = vi.hoisted(() => vi.fn());
+const getAllMFASettingsMock = vi.hoisted(() => vi.fn());
+const getPasskeyCountMock = vi.hoisted(() => vi.fn());
 
 const logAuditEventMock = vi.hoisted(() => vi.fn());
 const encryptSensitiveFieldMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../../../server/replitAuth", () => ({
   getRequiredUserId: getRequiredUserIdMock,
+  getUserId: getRequiredUserIdMock,
 }));
 
 vi.mock("../../../server/services/mfaService", () => ({
@@ -32,6 +37,10 @@ vi.mock("../../../server/services/mfaService", () => ({
     markTOTPVerified: markTOTPVerifiedMock,
     setupSMS: setupSMSMock,
     verifySMS: verifySMSMock,
+    replaceBackupCodes: replaceBackupCodesMock,
+    disableMFA: disableMFAMock,
+    getAllMFASettings: getAllMFASettingsMock,
+    getPasskeyCount: getPasskeyCountMock,
   },
 }));
 
@@ -104,8 +113,16 @@ describe("mfa routes", () => {
     updateBackupCodesMock.mockResolvedValue(undefined);
     verifyTOTPMock.mockResolvedValue({ verified: true });
     markTOTPVerifiedMock.mockResolvedValue(undefined);
-    setupSMSMock.mockResolvedValue({ verificationCode: "654321" });
+    setupSMSMock.mockResolvedValue({
+      phoneNumber: "+15551234567",
+      verificationCode: "654321",
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    });
     verifySMSMock.mockResolvedValue(true);
+    replaceBackupCodesMock.mockResolvedValue(["backup-a", "backup-b"]);
+    disableMFAMock.mockResolvedValue(undefined);
+    getAllMFASettingsMock.mockResolvedValue([]);
+    getPasskeyCountMock.mockResolvedValue(0);
 
     logAuditEventMock.mockResolvedValue(undefined);
     encryptSensitiveFieldMock.mockResolvedValue("encrypted-value");
@@ -182,8 +199,24 @@ describe("mfa routes", () => {
     expect(setupSms.body.data.phoneNumber).toMatch(/4567$/);
     expect(setupSms.body.data.devCode).toBe("654321");
 
+    // Fail-closed when pendingSmsMfa challenge is missing from session (SEC-C09)
+    const missingChallenge = await request(app)
+      .post("/api/auth/mfa/verify/sms")
+      .send({ code: "123456" })
+      .expect(400);
+    expect(missingChallenge.body.error.code).toBe("VALIDATION_ERROR");
+
+    // Populate pendingSmsMfa in session for verification
+    sessionTemplateRef.value = {
+      pendingSmsMfa: {
+        phoneNumber: "+15551234567",
+        verificationCode: "654321",
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      },
+    };
+
     verifySMSMock.mockResolvedValueOnce(true);
-    const verified = await request(app).post("/api/auth/mfa/verify/sms").send({ code: "123456" }).expect(200);
+    const verified = await request(app).post("/api/auth/mfa/verify/sms").send({ code: "654321" }).expect(200);
     expect(verified.body.data.verified).toBe(true);
 
     verifySMSMock.mockResolvedValueOnce(false);
@@ -194,10 +227,7 @@ describe("mfa routes", () => {
   it("generates backup codes and protects MFA disable endpoint", async () => {
     const backupCodes = await request(app).post("/api/auth/mfa/backup-codes").send({}).expect(200);
     expect(backupCodes.body.data.backupCodes).toEqual(["backup-a", "backup-b"]);
-    expect(encryptSensitiveFieldMock).toHaveBeenCalledWith(
-      JSON.stringify(["backup-a", "backup-b"]),
-      "restricted",
-    );
+    expect(replaceBackupCodesMock).toHaveBeenCalledWith("user-1", expect.anything());
 
     const forbiddenDisable = await request(app).delete("/api/auth/mfa/disable").expect(403);
     expect(forbiddenDisable.body.error.code).toBe("FORBIDDEN");
@@ -206,6 +236,6 @@ describe("mfa routes", () => {
     const disabled = await request(app).delete("/api/auth/mfa/disable").expect(200);
     expect(disabled.body.success).toBe(true);
     expect(disabled.body.data.mfaEnabled).toBe(false);
-    expect(logAuditEventMock).toHaveBeenCalled();
+    expect(disableMFAMock).toHaveBeenCalledWith("user-1", expect.anything());
   });
 });

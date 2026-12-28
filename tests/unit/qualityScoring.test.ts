@@ -92,15 +92,17 @@ describe('QualityScoringService', () => {
     });
 
     describe('benchmarkDocument', () => {
-        it('calculates benchmarks', async () => {
-             const result = await qualityScoringService.benchmarkDocument(90, 'ISO', 'Tech', 'Policy');
-             expect(result.percentile).toBeDefined();
-             expect(result.comparison).toBeDefined();
-             // Top quartile logic check (mocked random values make exact assert hard, but logic is deterministic given benchmarks)
-             // However benchmarks are random in implementation...
-             // Wait, the implementation uses Math.random() ??
-             // Yes: Math.floor(Math.random() * 20) + 65
-             // I should mock Math.random to make it deterministic or just check definition
+        it('calculates deterministic industry benchmarks', async () => {
+             const first = await qualityScoringService.benchmarkDocument(90, 'ISO', 'Tech', 'Policy');
+             const second = await qualityScoringService.benchmarkDocument(90, 'ISO', 'Tech', 'Policy');
+
+             expect(first).toEqual(second);
+             expect(first.industryAverage).toBe(75);
+             expect(first.topQuartile).toBe(90);
+             expect(first.bottomQuartile).toBe(55);
+             expect(first.percentile).toBe(85);
+             expect(first.comparison).toBe('Excellent - performing in top quartile');
+             expect(first.improvementPotential).toBe(0);
         });
     });
     

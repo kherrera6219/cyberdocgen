@@ -135,7 +135,7 @@ export class AgentQueueService {
             WHEN jsonb_typeof(payload) = 'object' THEN
               payload || jsonb_build_object(
                 'lastError', 'Lease expired while processing',
-                '_recoveredAt', ${new Date().toISOString()}
+                '_recoveredAt', ${new Date().toISOString()}::text
               )
             ELSE payload
           END

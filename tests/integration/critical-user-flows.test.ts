@@ -6,6 +6,7 @@ describe('Critical User Flows E2E Tests', () => {
   let storage: MemStorage;
   let testUser: User;
   let testOrg: Organization;
+  let defaultProfile: CompanyProfile;
 
   beforeEach(async () => {
     storage = new MemStorage();
@@ -24,6 +25,17 @@ describe('Critical User Flows E2E Tests', () => {
       organizationId: testOrg.id,
       createdAt: new Date(),
     });
+
+    defaultProfile = await storage.createCompanyProfile({
+      organizationId: testOrg.id,
+      createdBy: testUser.id,
+      companyName: 'Default Test Corp',
+      industry: 'Technology',
+      companySize: '50-200',
+      headquarters: 'Austin, TX',
+      dataClassification: 'Confidential',
+      businessApplications: 'Core Platform',
+    });
   });
 
   describe('Flow 1: New User Onboarding to First Document', () => {
@@ -41,6 +53,7 @@ describe('Critical User Flows E2E Tests', () => {
 
       // Step 2: Create company profile
       const companyProfile = await storage.createCompanyProfile({
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'New Startup Inc',
         industry: 'Technology',
@@ -58,6 +71,8 @@ describe('Critical User Flows E2E Tests', () => {
 
       // Step 3: Generate first compliance document
       const firstDocument = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Information Security Policy',
         description: 'Main security policy for the organization',
@@ -65,7 +80,7 @@ describe('Critical User Flows E2E Tests', () => {
         category: 'policy',
         status: 'draft',
         content: 'This policy establishes the framework for information security...',
-        version: '1.0',
+        version: 4,
         aiGenerated: true,
         aiModel: 'claude-sonnet-4-6',
         createdAt: new Date(),
@@ -99,6 +114,7 @@ describe('Critical User Flows E2E Tests', () => {
     it('should generate multiple documents for selected frameworks', async () => {
       // Step 1: Setup company profile with multiple frameworks
       const profile = await storage.createCompanyProfile({
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'Multi-Framework Corp',
         industry: 'Healthcare',
@@ -153,13 +169,15 @@ describe('Critical User Flows E2E Tests', () => {
       const generatedDocs = await Promise.all(
         documentsToGenerate.map(doc =>
           storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
             organizationId: testOrg.id,
             title: doc.title,
             framework: doc.framework,
             category: doc.category,
             status: 'draft',
             content: `AI-generated content for ${doc.title}`,
-            version: '1.0',
+            version: 4,
             aiGenerated: true,
             aiModel: 'claude-sonnet-4-6',
             createdAt: new Date(),
@@ -198,13 +216,15 @@ describe('Critical User Flows E2E Tests', () => {
     it('should complete document review lifecycle from draft to approved', async () => {
       // Step 1: Create draft document
       const draftDoc = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Data Protection Policy',
         framework: 'ISO27001',
         category: 'policy',
         status: 'draft',
         content: 'Initial draft content',
-        version: '0.1',
+        version: 1,
         aiGenerated: true,
         aiModel: 'claude-sonnet-4-6',
         createdAt: new Date(),
@@ -212,52 +232,54 @@ describe('Critical User Flows E2E Tests', () => {
       });
 
       expect(draftDoc.status).toBe('draft');
-      expect(draftDoc.version).toBe('0.1');
+      expect(draftDoc.version).toBe(1);
 
       // Step 2: Reviewer marks as in_progress
       const inProgressDoc = await storage.updateDocument(draftDoc.id, {
         status: 'in_progress',
         content: 'Updated content after initial review',
-        version: '0.2',
+        version: 2,
       });
 
       expect(inProgressDoc.status).toBe('in_progress');
-      expect(inProgressDoc.version).toBe('0.2');
+      expect(inProgressDoc.version).toBe(2);
 
       // Step 3: Further revisions
       const revisedDoc = await storage.updateDocument(draftDoc.id, {
         content: 'Content after stakeholder feedback',
-        version: '0.5',
+        version: 3,
       });
 
-      expect(revisedDoc.version).toBe('0.5');
+      expect(revisedDoc.version).toBe(3);
 
       // Step 4: Final approval
       const approvedDoc = await storage.updateDocument(draftDoc.id, {
         status: 'complete',
         content: 'Final approved content',
-        version: '1.0',
+        version: 4,
       });
 
       expect(approvedDoc.status).toBe('complete');
-      expect(approvedDoc.version).toBe('1.0');
+      expect(approvedDoc.version).toBe(4);
 
       // Step 5: Verify document history
       const finalDoc = await storage.getDocument(draftDoc.id);
       expect(finalDoc?.status).toBe('complete');
-      expect(finalDoc?.version).toBe('1.0');
+      expect(finalDoc?.version).toBe(4);
     });
 
     it('should handle document rejection and revision flow', async () => {
       // Create document
       const doc = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Access Control Policy',
         framework: 'SOC2',
         category: 'policy',
         status: 'draft',
         content: 'Initial content',
-        version: '1.0',
+        version: 4,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -271,11 +293,11 @@ describe('Critical User Flows E2E Tests', () => {
       const rejectedDoc = await storage.updateDocument(doc.id, {
         status: 'draft',
         content: 'Revised content addressing feedback',
-        version: '1.1',
+        version: 2,
       });
 
       expect(rejectedDoc.status).toBe('draft');
-      expect(rejectedDoc.version).toBe('1.1');
+      expect(rejectedDoc.version).toBe(2);
 
       // Re-review and approve
       await storage.updateDocument(doc.id, {
@@ -284,11 +306,11 @@ describe('Critical User Flows E2E Tests', () => {
 
       const finalDoc = await storage.updateDocument(doc.id, {
         status: 'complete',
-        version: '2.0',
+        version: 3,
       });
 
       expect(finalDoc.status).toBe('complete');
-      expect(finalDoc.version).toBe('2.0');
+      expect(finalDoc.version).toBe(3);
     });
   });
 
@@ -297,24 +319,28 @@ describe('Critical User Flows E2E Tests', () => {
       // Step 1: Create initial documents (partial coverage)
       await Promise.all([
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 4,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO Policy 2',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 4,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
@@ -338,13 +364,15 @@ describe('Critical User Flows E2E Tests', () => {
       const newDocs = await Promise.all(
         Array.from({ length: 10 }, (_, i) =>
           storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
             organizationId: testOrg.id,
             title: `ISO Control ${i + 3}`,
             framework: 'ISO27001',
             category: 'control',
             status: 'complete',
             content: 'Control content',
-            version: '1.0',
+            version: 4,
             createdAt: new Date(),
             updatedAt: new Date(),
           })
@@ -389,13 +417,15 @@ describe('Critical User Flows E2E Tests', () => {
 
       // User 1 creates document
       const doc = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Shared Security Policy',
         framework: 'ISO27001',
         category: 'policy',
         status: 'draft',
         content: 'Initial content by user 1',
-        version: '0.1',
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -404,7 +434,7 @@ describe('Critical User Flows E2E Tests', () => {
       const reviewedDoc = await storage.updateDocument(doc.id, {
         status: 'in_progress',
         content: 'Content updated by reviewer',
-        version: '0.5',
+        version: 3,
       });
 
       expect(reviewedDoc.status).toBe('in_progress');
@@ -412,7 +442,7 @@ describe('Critical User Flows E2E Tests', () => {
       // User 3 approves (simulated)
       const approvedDoc = await storage.updateDocument(doc.id, {
         status: 'complete',
-        version: '1.0',
+        version: 4,
       });
 
       expect(approvedDoc.status).toBe('complete');
@@ -428,6 +458,7 @@ describe('Critical User Flows E2E Tests', () => {
     it('should support adding new frameworks and generating documents', async () => {
       // Step 1: Initial setup with ISO27001
       const initialProfile = await storage.createCompanyProfile({
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'Growing Company',
         industry: 'Finance',
@@ -442,13 +473,15 @@ describe('Critical User Flows E2E Tests', () => {
       // Create ISO27001 documents
       await Promise.all([
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'ISO Security Policy',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Content',
-          version: '1.0',
+          version: 4,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
@@ -464,24 +497,28 @@ describe('Critical User Flows E2E Tests', () => {
       // Step 3: Generate SOC2 documents
       await Promise.all([
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'SOC2 Security Controls',
           framework: 'SOC2',
           category: 'control',
           status: 'draft',
           content: 'Content',
-          version: '1.0',
+          version: 4,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'SOC2 Availability Controls',
           framework: 'SOC2',
           category: 'control',
           status: 'draft',
           content: 'Content',
-          version: '1.0',
+          version: 4,
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
@@ -507,17 +544,21 @@ describe('Critical User Flows E2E Tests', () => {
       // Create various documents
       const docs = await Promise.all([
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Complete Policy 1',
           framework: 'ISO27001',
           category: 'policy',
           status: 'complete',
           content: 'Complete policy content',
-          version: '2.0',
+          version: 3,
           createdAt: new Date('2024-01-01'),
           updatedAt: new Date('2024-02-01'),
         }),
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Complete Policy 2',
           framework: 'ISO27001',
@@ -529,13 +570,15 @@ describe('Critical User Flows E2E Tests', () => {
           updatedAt: new Date('2024-02-05'),
         }),
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Draft Policy',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Draft content',
-          version: '0.1',
+          version: 1,
           createdAt: new Date('2024-02-10'),
           updatedAt: new Date('2024-02-10'),
         }),
@@ -574,13 +617,15 @@ describe('Critical User Flows E2E Tests', () => {
 
       // Create and complete documents progressively
       const doc1 = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Doc 1',
         framework: 'ISO27001',
         category: 'policy',
         status: 'draft',
         content: 'Content',
-        version: '1.0',
+        version: 4,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -596,13 +641,15 @@ describe('Critical User Flows E2E Tests', () => {
 
       // Add more documents
       const doc2 = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Doc 2',
         framework: 'ISO27001',
         category: 'policy',
         status: 'complete',
         content: 'Content',
-        version: '1.0',
+        version: 4,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -626,13 +673,15 @@ describe('Critical User Flows E2E Tests', () => {
     it('should handle errors gracefully and maintain data integrity', async () => {
       // Create a document successfully
       const doc = await storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         title: 'Important Policy',
         framework: 'ISO27001',
         category: 'policy',
         status: 'complete',
         content: 'Critical content',
-        version: '1.0',
+        version: 4,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -648,10 +697,10 @@ describe('Critical User Flows E2E Tests', () => {
 
       // Try to update with invalid data (should still work in memory storage)
       const updated = await storage.updateDocument(doc.id, {
-        version: '2.0',
+        version: 3,
       });
 
-      expect(updated.version).toBe('2.0');
+      expect(updated.version).toBe(3);
       expect(updated.title).toBe('Important Policy'); // Other fields preserved
     });
   });
@@ -660,6 +709,7 @@ describe('Critical User Flows E2E Tests', () => {
     it('should track complete journey from onboarding to audit-ready', async () => {
       // Phase 1: Onboarding
       const profile = await storage.createCompanyProfile({
+        createdBy: testUser.id,
         organizationId: testOrg.id,
         companyName: 'Startup XYZ',
         industry: 'Technology',
@@ -676,26 +726,30 @@ describe('Critical User Flows E2E Tests', () => {
       // Phase 2: Initial document generation
       const initialDocs = await Promise.all([
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Information Security Policy',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Policy content',
-          version: '1.0',
+          version: 4,
           aiGenerated: true,
           aiModel: 'claude-sonnet-4-6',
           createdAt: new Date(),
           updatedAt: new Date(),
         }),
         storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
           organizationId: testOrg.id,
           title: 'Access Control Policy',
           framework: 'ISO27001',
           category: 'policy',
           status: 'draft',
           content: 'Policy content',
-          version: '1.0',
+          version: 4,
           aiGenerated: true,
           aiModel: 'claude-sonnet-4-6',
           createdAt: new Date(),
@@ -735,13 +789,15 @@ describe('Critical User Flows E2E Tests', () => {
       await Promise.all(
         Array.from({ length: 20 }, (_, i) =>
           storage.createDocument({
+        companyProfileId: defaultProfile.id,
+        createdBy: testUser.id,
             organizationId: testOrg.id,
             title: `Additional Control ${i + 1}`,
             framework: 'ISO27001',
             category: 'control',
             status: 'complete',
             content: 'Control content',
-            version: '1.0',
+            version: 4,
             createdAt: new Date(),
             updatedAt: new Date(),
           })

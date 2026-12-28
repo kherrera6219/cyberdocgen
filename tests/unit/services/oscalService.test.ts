@@ -39,7 +39,7 @@ describe("OscalService", () => {
     expect(sspDoc).toHaveProperty("system-security-plan");
     const plan = sspDoc["system-security-plan"];
 
-    expect(plan.id).toMatch(/^ssp-cdg-cloud-\d+/);
+    expect(plan).not.toHaveProperty("id");
     expect(plan.uuid).toBeDefined();
     expect(plan.metadata["oscal-version"]).toBe("1.1.0");
     expect(plan.metadata.title).toContain("CyberDocGen Cloud");

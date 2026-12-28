@@ -51,22 +51,41 @@ vi.mock("../../server/services/objectStorageService", () => ({
   }
 }));
 
+const drawTextMock = vi.hoisted(() => vi.fn());
+const pdfLoadMock = vi.hoisted(() =>
+  vi.fn(() =>
+    Promise.resolve({
+      embedFont: vi.fn(() => Promise.resolve({ widthOfTextAtSize: () => 50 })),
+      getPages: vi.fn(() => [
+        {
+          getSize: vi.fn(() => ({ width: 612, height: 792 })),
+          drawText: drawTextMock,
+        },
+      ]),
+      save: vi.fn(() => Promise.resolve(new Uint8Array([37, 80, 68, 70]))),
+    })
+  )
+);
+
 // Mock pdf-lib
 vi.mock("pdf-lib", () => ({
   PDFDocument: {
     create: vi.fn(() => Promise.resolve({
       addPage: vi.fn(() => ({
         getSize: vi.fn(() => ({ width: 500, height: 800 })),
-        drawText: vi.fn()
+        drawText: drawTextMock
       })),
       embedFont: vi.fn(() => Promise.resolve({ widthOfTextAtSize: () => 50 })),
       save: vi.fn(() => Promise.resolve(new Uint8Array([1, 2, 3])))
-    }))
+    })),
+    load: pdfLoadMock,
   },
   StandardFonts: {
     Helvetica: "Helvetica",
     HelveticaBold: "Helvetica-Bold"
-  }
+  },
+  rgb: vi.fn((r: number, g: number, b: number) => ({ r, g, b })),
+  degrees: vi.fn((angle: number) => ({ angle })),
 }));
 
 describe("TrustCenterService", () => {
@@ -119,7 +138,7 @@ describe("TrustCenterService", () => {
   });
 
   describe("secureAndDownloadFile", () => {
-    it("validates NDA, applies customized watermarking, locks password and logs download catalogs", async () => {
+    it("validates NDA, applies ephemeral in-memory watermarking with cleanup, and logs download catalogs", async () => {
       (storage.getTrustCenterNda as any).mockResolvedValueOnce({
         id: "nda-123",
         organizationId: "org-1",
@@ -144,29 +163,26 @@ describe("TrustCenterService", () => {
         ipAddress: "192.168.1.100"
       });
 
-      expect(result).toEqual({
-        filePath: "secured_path.pdf",
-        fileName: "soc2_report.pdf"
-      });
+      expect(result.fileName).toBe("soc2_report.pdf");
+      expect(result.filePath).toMatch(/\.pdf$/);
+      expect(Buffer.isBuffer(result.buffer)).toBe(true);
+      expect(result.buffer).toEqual(Buffer.from([37, 80, 68, 70]));
+      expect(typeof result.cleanup).toBe("function");
 
-      expect(pdfSecurityService.securePDF).toHaveBeenCalledWith(
-        expect.any(Buffer),
-        expect.objectContaining({
-          fileId: "file-789",
-          createdBy: "Jane Doe",
-          userPassword: "CyberDocGenSecurePassword2026",
-          watermark: expect.objectContaining({
-            enabled: true,
-            text: expect.stringContaining("BUYERCORP")
-          })
-        })
+      expect(pdfLoadMock).toHaveBeenCalledWith(expect.any(Buffer), { ignoreEncryption: true });
+      expect(drawTextMock).toHaveBeenCalledWith(
+        expect.stringContaining("BUYERCORP"),
+        expect.any(Object)
       );
+      expect(pdfSecurityService.securePDF).not.toHaveBeenCalled();
 
       expect(storage.createTrustCenterDownload).toHaveBeenCalledWith({
         ndaId: "nda-123",
         fileId: "file-789",
         ipAddress: "192.168.1.100"
       });
+
+      await expect(result.cleanup()).resolves.toBeUndefined();
     });
 
     it("throws error if buyer does not have active NDA", async () => {

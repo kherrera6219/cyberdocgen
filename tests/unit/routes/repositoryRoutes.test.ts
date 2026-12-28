@@ -12,7 +12,15 @@ function createSelectChain() {
   const chain: any = {
     where: vi.fn(() => chain),
     orderBy: vi.fn(() => chain),
-    limit: vi.fn(() => Promise.resolve(limitResults.shift() ?? [])),
+    limit: vi.fn(() => {
+      const limitChain: any = {
+        offset: vi.fn(() => Promise.resolve(limitResults.shift() ?? [])),
+        then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+          Promise.resolve(limitResults.shift() ?? []).then(resolve, reject),
+      };
+      return limitChain;
+    }),
+    offset: vi.fn(() => Promise.resolve(limitResults.shift() ?? [])),
     then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
       Promise.resolve(selectResults.shift() ?? []).then(resolve, reject),
   };
@@ -39,8 +47,23 @@ const getFindingsSummaryMock = vi.hoisted(() => vi.fn());
 const reviewFindingMock = vi.hoisted(() => vi.fn());
 const deleteSnapshotFindingsMock = vi.hoisted(() => vi.fn());
 
+const cleanupSnapshotFilesMock = vi.hoisted(() => vi.fn());
+
 vi.mock("../../../server/replitAuth", () => ({
+  isAuthenticated: (_req: any, _res: any, next: any) => next(),
   getUserId: getUserIdMock,
+}));
+
+vi.mock("../../../server/middleware/multiTenant", () => ({
+  requireOrganization: (req: any, res: any, next: any) => {
+    if (!req.organizationId) {
+      return res.status(403).json({
+        success: false,
+        error: { code: "ORG_CONTEXT_REQUIRED", message: "Organization context required" },
+      });
+    }
+    next();
+  },
 }));
 
 vi.mock("../../../server/db", () => ({
@@ -57,6 +80,7 @@ vi.mock("../../../server/services/repoParserService", () => ({
     generateManifest: generateManifestMock,
     detectTechnologies: detectTechnologiesMock,
     indexFiles: indexFilesMock,
+    cleanupSnapshotFiles: cleanupSnapshotFilesMock,
   },
 }));
 
@@ -224,10 +248,8 @@ describe("repository routes", () => {
     expect(review.body.data.finding.status).toBe("pass");
     expect(reviewFindingMock).toHaveBeenCalledWith(findingId, orgId, "user-1", { status: "pass" });
 
-    selectResults.push(
-      [{ id: snapshotId, organizationId: orgId }],
-      [{ id: taskId, snapshotId, status: "open" }],
-    );
+    selectResults.push([{ id: snapshotId, organizationId: orgId }]);
+    limitResults.push([{ id: taskId, snapshotId, status: "open" }]);
     const tasks = await request(app).get(`/api/repository/${snapshotId}/tasks`).expect(200);
     expect(tasks.body.data.tasks[0].id).toBe(taskId);
 
