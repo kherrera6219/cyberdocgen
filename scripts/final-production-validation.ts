@@ -5,9 +5,11 @@
  * Validates all enterprise requirements for SOC 2 compliant production deployment
  */
 
+import path from 'path';
+import { pathToFileURL } from 'url';
+import { sql } from 'drizzle-orm';
 import { generateComplianceReport } from './validate-compliance';
 import { validateEncryption } from './encrypt-existing-data';
-import { logger } from '../server/utils/logger';
 
 interface ValidationResult {
   category: string;
@@ -104,7 +106,7 @@ async function validateDatabase(): Promise<ValidationResult> {
     const { db } = await import('../server/db');
     
     // Basic connection test
-    await db.execute('SELECT 1');
+    await db.execute(sql`SELECT 1`);
     checks.push({
       name: 'Database Connection',
       status: 'pass',
@@ -114,14 +116,14 @@ async function validateDatabase(): Promise<ValidationResult> {
 
     // Check audit_logs table
     try {
-      await db.execute('SELECT COUNT(*) FROM audit_logs LIMIT 1');
+      await db.execute(sql`SELECT COUNT(*) FROM audit_logs LIMIT 1`);
       checks.push({
         name: 'Audit Logs Table',
         status: 'pass',
         message: 'Audit logging table exists and accessible',
         critical: true
       });
-    } catch (err) {
+    } catch {
       checks.push({
         name: 'Audit Logs Table',
         status: 'fail',
@@ -132,14 +134,14 @@ async function validateDatabase(): Promise<ValidationResult> {
 
     // Check mfa_settings table
     try {
-      await db.execute('SELECT COUNT(*) FROM mfa_settings LIMIT 1');
+      await db.execute(sql`SELECT COUNT(*) FROM mfa_settings LIMIT 1`);
       checks.push({
         name: 'MFA Settings Table',
         status: 'pass',
         message: 'MFA settings table exists and accessible',
         critical: false
       });
-    } catch (err) {
+    } catch {
       checks.push({
         name: 'MFA Settings Table',
         status: 'warning',
@@ -165,7 +167,6 @@ async function validateSecurity(): Promise<ValidationResult> {
 
   // Encryption service validation
   try {
-    const { validateEncryption } = await import('./encrypt-existing-data');
     const encryptionResult = await validateEncryption();
     
     if (encryptionResult) {
@@ -248,7 +249,7 @@ async function validateCompliance(): Promise<ValidationResult> {
       'accessControl': 'Access Control System'
     };
     
-    for (const [key, checkName] of Object.entries(criticalControlsMap)) {
+    for (const checkName of Object.values(criticalControlsMap)) {
       const controlResult = complianceReport.checks.find(c => c.name === checkName);
       
       if (controlResult?.status === 'pass' || controlResult?.status === 'warning') { // Warning is acceptable for some controls in dev but let's be strict or mirror the result
@@ -286,6 +287,9 @@ async function validateMFA(): Promise<ValidationResult> {
   try {
     // Test MFA service
     const { MFAService } = await import('../server/services/mfaService');
+    if (typeof MFAService !== 'function') {
+      throw new Error('MFAService export not available');
+    }
     
     checks.push({
       name: 'MFA Service',
@@ -440,7 +444,7 @@ async function main() {
   }
 }
 
-if (require.main === module) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   main();
 }
 

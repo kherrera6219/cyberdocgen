@@ -7,28 +7,20 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form";
 import { useToast } from "@/hooks/use-toast";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { apiRequest } from "@/lib/queryClient";
-import { 
-  FileText, 
-  Plus, 
-  Edit3, 
-  Eye, 
-  Copy, 
-  Trash2,
+import {
+  FileText,
+  Plus,
+  Edit3,
+  Eye,
+  Copy,
   Star,
-  Download,
-  Upload,
   Search,
-  Filter,
-  Book,
-  Building,
-  Settings
 } from "lucide-react";
 
 interface DocumentTemplate {
@@ -80,7 +72,7 @@ export function DocumentTemplates({
   const [selectedCategory, setSelectedCategory] = useState(category || "all");
   const [showFavorites, setShowFavorites] = useState(false);
   const [isCreateDialogOpen, setIsCreateDialogOpen] = useState(false);
-  const [editingTemplate, setEditingTemplate] = useState<DocumentTemplate | null>(null);
+  const [_editingTemplate, setEditingTemplate] = useState<DocumentTemplate | null>(null);
 
   const form = useForm<TemplateFormData>({
     resolver: zodResolver(templateSchema),

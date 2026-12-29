@@ -14,8 +14,8 @@ Legacy route aliases (`/api/enterprise-auth/*` and `/api/audit-logs/*`) remain a
 ## Request & Response Conventions
 
 ### Authentication & Required Headers
-- **Session Cookie (`connect.sid`)**: Obtained via `GET /api/login`, `POST /api/auth/enterprise/login` (followed by `POST /api/auth/enterprise/verify-mfa-login` when `requiresMFA: true`), `GET /api/auth/microsoft/login`, or (local desktop / non-prod opt-in only) `POST /api/auth/temp-login`.
-- **CSRF Token (`X-CSRF-Token`)**: Required on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`). Fetch from `GET /api/csrf-token`.
+- **Session Cookie (`connect.sid`)**: Issued with `httpOnly: true`, `sameSite: 'lax'` (preserving OAuth/OIDC redirects), and `secure: true` in cloud production. Obtained via `GET /api/login`, `POST /api/auth/enterprise/login` (which stores only `pendingMfaUserId` and returns `requiresMFA: true` + a refreshed `csrfToken` when TOTP MFA is enabled, followed by `POST /api/auth/enterprise/verify-mfa-login`), `GET /api/auth/microsoft/login`, or (local desktop / non-prod opt-in only) `POST /api/auth/temp-login`.
+- **CSRF Token (`X-CSRF-Token`)**: Required on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`). Fetch from `GET /api/csrf-token`. Public rate-limited forms/beacons (`/api/contact-messages`, `/api/telemetry/web-vitals`, `/api/health/metrics`, `/api/client-errors`) and pre-auth/pre-MFA endpoints (`/api/auth/enterprise/login`, `/api/auth/enterprise/verify-mfa-login`, etc.) are explicitly CSRF-exempt; authenticated logout routes remain CSRF-protected.
 - **Tenant Context (`X-Organization-Id`)**: Optional header selecting an active organization when a user belongs to multiple organizations. Supplying an organization the caller does not belong to fails closed with `403 ORG_ACCESS_DENIED`.
 - **Idempotency (`Idempotency-Key`)**: Supported on mutating and job-creation `POST` endpoints (e.g., document creation, generation jobs, gap analysis, company profiles, risks, vendors, connectors, repository/web imports, Git PR creation). Keyed by `(organizationId, userId, method, path, key)` with SHA-256 request-body conflict detection (`409 Conflict` on payload mismatch).
 - **Trace Correlation**: `X-Request-ID` and W3C `traceparent` headers are accepted and propagated across logs and outbound calls.
@@ -54,12 +54,14 @@ Collection endpoints accept Zod-validated query parameters:
 | GET | `/metrics` | Yes / Key | — | Prometheus text exposition metrics by default (`?format=json` or `Accept: application/json` for JSON). Auth via session or constant-time `METRICS_API_KEY` (`x-metrics-key` or `Authorization: Bearer`) |
 | GET | `/api/config` | No | — | Non-secret runtime configuration (`deploymentMode`, `environment`, `appVersion`, `sentryDsn`, `databaseEngine`, `airGapMode`, `egressGated`, `features`, `auth`) |
 | GET | `/api/csrf-token` | No | — | Issue session-bound CSRF token for `X-CSRF-Token` |
-| POST | `/api/telemetry/web-vitals` | No | — | Rate-limited public Core Web Vitals RUM beacon (`CLS`, `FID`, `FCP`, `INP`, `LCP`, `TTFB`) (`204`) |
-| POST | `/api/client-errors` | No | — | Rate-limited frontend error ingestion forwarded to server Sentry/logs |
+| POST | `/api/telemetry/web-vitals` | No (CSRF-exempt) | — | Rate-limited public Core Web Vitals RUM beacon (`CLS`, `FID`, `FCP`, `INP`, `LCP`, `TTFB`) (`204`) |
+| POST | `/api/contact-messages` | No (CSRF-exempt) | — | Public contact form submission (`201 Created`) |
+| POST | `/api/client-errors` | No (CSRF-exempt) | — | Rate-limited frontend error ingestion forwarded to server Sentry/logs |
+| POST | `/api/local/shutdown` | Loopback + `LOCAL_IPC_TOKEN` | — | Local-mode-only graceful shutdown trigger (`202 Accepted`; verifies `isLocalMode()`, loopback IP, non-cross-site origin, and `X-Local-IPC-Token` when configured) |
 | GET | `/api/health/database` | Yes | system admin | Database health, connection pool metrics, and latency |
 | GET | `/api/health/database/stats` | Yes | system admin | Table row counts and database size |
 | POST | `/api/health/database/verify` | Yes | system admin | Execute database integrity checks |
-| POST | `/api/health/metrics` | Yes | — | Log a usage metric event |
+| POST | `/api/health/metrics` | Yes (CSRF-exempt) | — | Log allowlisted client telemetry metric (`eventType` must match prefix `web_vital`, `ui_perf`, `client_metric`, `page_load`, `page.`, `interaction`, or `ai:`; internal types such as `auditor_comment` and `dsar_deletion_request` are rejected with `400`) |
 | GET | `/api/health/retention` | Yes | system admin | Retention scheduler status |
 | POST | `/api/health/retention/run` | Yes | system admin | Trigger retention enforcement run immediately |
 
@@ -147,11 +149,11 @@ Collection endpoints accept Zod-validated query parameters:
 | PUT | `/api/documents/:id` | Yes (org) | Update document (emits `oldValues`/`newValues` audit diff) |
 | DELETE | `/api/documents/:id` | Yes (org: `owner`/`admin`/`editor`) | Delete document (`204 No Content`) |
 | POST | `/api/documents/:id/export` | Yes (org) | Export document as PDF/DOCX |
-| POST | `/api/documents/upload-and-extract` | Yes (org) | Extract company profile data via `companyDataExtractionService` (returns `501` if no extractable text is supplied) |
+| POST | `/api/documents/upload-and-extract` | Yes (org) | Extract company profile data from uploaded multipart file (`PDF`/`DOCX`/`TXT`, auth before Multer) or JSON `{ content }` via `companyDataExtractionService` |
 | GET | `/api/documents/acknowledgments` | Yes (org) | List policy acknowledgment histories |
 | POST | `/api/documents/:id/acknowledge` | Yes (org) | Cryptographically sign and seal policy acknowledgment envelope |
-| POST | `/api/export-document` | Yes | Export sanitized HTML/document download (CSP-hardened, `nosniff`) |
-| POST | `/api/generate-document` | Yes | Guardrail-enforced AI document synthesis |
+| POST | `/api/export-document` | Yes | Export document as real binary PDF (`pdf-lib`), sanitized CSP-hardened HTML, Markdown, JSON, or plain text (`X-Content-Type-Options: nosniff`; unsupported binary formats rejected with `400`) |
+| POST | `/api/generate-document` | Yes (org) | Guardrail-enforced AI document synthesis respecting caller-validated `selectedModel` |
 
 ---
 
@@ -197,6 +199,7 @@ Collection endpoints accept Zod-validated query parameters:
 |--------|------|------|-------------|
 | GET | `/api/ai/health` | Yes | Cached circuit-breaker and provider key availability status (60s TTL; does not trigger live LLM probes) |
 | GET | `/api/ai/models` | Yes | List configured AI models (`OPENAI`, `ANTHROPIC`, `GOOGLE`) and routing strategy |
+| GET | `/api/ai/hub-insights` | Yes (org) | Aggregated org-scoped AI Hub stats, actionable insights, and prioritized compliance risks |
 | POST | `/api/ai/generate-compliance-docs` | Yes (org) | Generate compliance documents (guardrail & residency enforced) |
 | POST | `/api/ai/chat` | Yes (org) | Compliance chatbot (PII/secret redacted) |
 | POST | `/api/ai/multimodal-chat` | Yes (org) | Multimodal vision + text chat (guardrail enforced) |
@@ -255,6 +258,17 @@ All `/api/mcp/*` routes require `isAuthenticated` + `extractOrganizationContext`
 | GET / POST / PATCH / DELETE | `/api/risks/*` | Yes (org) | Org-scoped risk register & policy-sync proposals (Zod-validated, paginated) |
 | GET / POST / PATCH / DELETE | `/api/vendors/*` | Yes (org) | Org-scoped vendor GRC & vendor questionnaires (Zod-validated, paginated) |
 | GET / POST / DELETE | `/api/questionnaire-solver/*` | Yes (org) | AI spreadsheet questionnaire solver (`ExcelJS`/CSV, CSV-injection-neutralized downloads) |
+
+### Framework Templates, Spreadsheets & Control Statuses (`/api/frameworks/*`)
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/api/frameworks/spreadsheet-templates` | Yes (org) | List framework spreadsheet templates with saved field overrides (`?framework=...&companyProfileId=...`; also available at `/:framework/spreadsheet-templates` and `/:framework/spreadsheet-templates/:companyProfileId`) |
+| POST | `/api/frameworks/autofill` | Yes (org) | AI-autofill empty spreadsheet template fields from company profile (also available at `/:framework/autofill`) |
+| POST / PATCH | `/api/frameworks/template-data` | Yes (org) | Persist manual spreadsheet template field updates (also available at `/:framework/template-data`) |
+| GET | `/api/frameworks/:framework/control-statuses` | Yes (org) | Paginated framework control statuses (`limit` up to `500`; case-insensitive framework normalization) |
+| PUT | `/api/frameworks/:framework/control-statuses/:controlId` | Yes (org) | Atomic upsert of a single control status |
+| POST | `/api/frameworks/:framework/control-statuses/bulk` | Yes (org) | Atomic bulk upsert of framework control statuses |
 
 ---
 
@@ -329,6 +343,7 @@ All Trust Center endpoints enforce `isAuthenticated` + `requireOrganization`:
 |--------|------|------|------|-------------|
 | GET / POST | `/api/admin/oauth-settings` | Yes | system admin | Platform OAuth configuration |
 | GET / POST | `/api/admin/pdf-defaults` | Yes | system admin | Platform PDF export defaults |
+| GET / PUT | `/api/admin/feature-flags` / `/:key` | Yes | admin | Inspect and update runtime feature flags (`ai.generation`, `connectors.sync`, `maintenance.readOnly`, `webCrawler`) |
 | GET | `/api/admin/monitoring` | Yes | system admin | Platform monitoring telemetry |
 | GET / POST / DELETE | `/api/admin/ldap/*` | Yes | system admin | LDAP / Active Directory settings (encrypted `bindPassword`, masked on GET) |
 | GET / POST | `/api/admin/network-settings/*` | Yes | system admin | Network/TLS settings and org-scoped scrubbed diagnostic bundles |

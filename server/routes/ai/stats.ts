@@ -1,16 +1,7 @@
 // AI Statistics Routes
 // Usage statistics and monitoring
 import { Router, Response, NextFunction } from 'express';
-import { db } from '../../db';
-import {
-  aiGuardrailsLogs,
-  aiUsageDisclosures,
-  documents,
-  companyProfiles,
-  frameworkControlStatuses,
-  gapAnalysisReports,
-} from '@shared/schema';
-import { count, sql, eq, and, gte, isNull, desc } from 'drizzle-orm';
+import { aiStatsRepository } from '../../repositories/aiStatsRepository';
 import {
   isAuthenticated,
   secureHandler,
@@ -45,62 +36,15 @@ export function registerStatsRoutes(router: Router) {
       }
 
       // Get guardrail statistics
-      const guardrailsStats = await db
-        .select({
-          action: aiGuardrailsLogs.action,
-          severity: aiGuardrailsLogs.severity,
-          count: count(),
-        })
-        .from(aiGuardrailsLogs)
-        .where(
-          and(
-            eq(aiGuardrailsLogs.organizationId, organizationId),
-            gte(aiGuardrailsLogs.createdAt, startDate)
-          )
-        )
-        .groupBy(aiGuardrailsLogs.action, aiGuardrailsLogs.severity);
+      const guardrailsStats = await aiStatsRepository.getGuardrailStats(organizationId, startDate);
 
       // Get efficiency stats (documents generated vs manual)
-      const efficiencyStats = await db
-        .select({
-          aiGenerated: documents.aiGenerated,
-          count: count(),
-        })
-        .from(documents)
-        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(
-          and(
-            eq(companyProfiles.organizationId, organizationId),
-            isNull(documents.deletedAt),
-            gte(documents.createdAt, startDate)
-          )
-        )
-        .groupBy(documents.aiGenerated);
+      const efficiencyStats = await aiStatsRepository.getDocumentEfficiencyStats(organizationId, startDate);
 
       // Get cost estimates
-      const costStats = await db
-        .select({
-          estimatedCost: sql<number>`sum(${aiUsageDisclosures.costEstimate})`,
-        })
-        .from(aiUsageDisclosures)
-        .where(
-          and(
-            eq(aiUsageDisclosures.organizationId, organizationId),
-            gte(aiUsageDisclosures.createdAt, startDate)
-          )
-        );
+      const costStats = await aiStatsRepository.getCostStats(organizationId, startDate);
 
-      const tokenStats = await db
-        .select({
-          totalTokens: sql<number>`coalesce(sum(${aiUsageDisclosures.tokensUsed}), 0)`,
-        })
-        .from(aiUsageDisclosures)
-        .where(
-          and(
-            eq(aiUsageDisclosures.organizationId, organizationId),
-            gte(aiUsageDisclosures.createdAt, startDate)
-          )
-        );
+      const tokenStats = await aiStatsRepository.getTokenStats(organizationId, startDate);
 
       res.json({
         success: true,
@@ -132,32 +76,9 @@ export function registerStatsRoutes(router: Router) {
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
       const organizationId = req.organizationId!;
 
-      const [docRows, controlRows, recentGapReports] = await Promise.all([
-        db
-          .select({
-            aiGenerated: documents.aiGenerated,
-            count: count(),
-          })
-          .from(documents)
-          .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-          .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
-          .groupBy(documents.aiGenerated),
-        db
-          .select({
-            framework: frameworkControlStatuses.framework,
-            status: frameworkControlStatuses.status,
-            count: count(),
-          })
-          .from(frameworkControlStatuses)
-          .where(eq(frameworkControlStatuses.organizationId, organizationId))
-          .groupBy(frameworkControlStatuses.framework, frameworkControlStatuses.status),
-        db
-          .select()
-          .from(gapAnalysisReports)
-          .where(eq(gapAnalysisReports.organizationId, organizationId))
-          .orderBy(desc(gapAnalysisReports.createdAt))
-          .limit(5),
-      ]);
+      const [docRows, controlRows, recentGapReports] = await aiStatsRepository.getHubInsightsData(
+        organizationId
+      );
 
       const totalDocuments = docRows.reduce((sum, r) => sum + Number(r.count), 0);
       const documentsGenerated = docRows

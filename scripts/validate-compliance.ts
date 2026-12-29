@@ -10,10 +10,10 @@ import { db } from '../server/db';
 import { auditLogs, companyProfiles } from '../shared/schema';
 import { encryptionService, DataClassification } from '../server/services/encryption';
 import { auditService, AuditAction, RiskLevel } from '../server/services/auditService';
-import { logger } from '../server/utils/logger';
 import { sql } from 'drizzle-orm';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'url';
 
 interface ComplianceCheck {
   name: string;
@@ -94,7 +94,7 @@ async function validateAuditLogging(): Promise<ComplianceCheck> {
     check.details.push(`✅ Audit logs table accessible (${auditCount[0].count} records)`);
 
     // Test audit logging functionality
-    const testAudit = await auditService.logAuditEvent({
+    await auditService.logAuditEvent({
       action: AuditAction.READ,
       resourceType: 'compliance_validation',
       resourceId: 'test_' + Date.now(),
@@ -413,7 +413,7 @@ async function main() {
 }
 
 // Run validation if called directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   main();
 }
 

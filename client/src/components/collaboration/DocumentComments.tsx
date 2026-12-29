@@ -5,38 +5,54 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Textarea } from "@/components/ui/textarea";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
-import { useAuth } from "@/hooks/useAuth";
 import { apiRequest } from "@/lib/queryClient";
-import { 
-  MessageSquare, 
-  Plus, 
-  MoreHorizontal, 
-  Edit3, 
-  Trash2, 
+import { getUserFriendlyErrorMessage } from "@/lib/errorFormatter";
+import {
+  MessageSquare,
+  Plus,
+  MoreHorizontal,
   Reply,
   Check,
-  AlertCircle,
-  Clock
+  Info,
+  Clock,
+  RefreshCw,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
-interface Comment {
+export interface AuditorComment {
   id: string;
-  documentId: string;
-  userId: string;
-  userName: string;
-  userEmail: string;
+  organizationId: string;
+  documentId?: string;
+  controlId?: string;
+  parentCommentId?: string;
+  authorId: string;
+  authorName: string;
+  authorRole: string;
   content: string;
-  type: 'comment' | 'suggestion' | 'approval' | 'issue';
-  status: 'open' | 'resolved' | 'rejected';
-  section?: string;
-  lineNumber?: number;
-  parentId?: string;
-  createdAt: Date;
-  updatedAt: Date;
+  status: "open" | "resolved" | "info";
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuditorCommentsApiResponse {
+  success?: boolean;
+  data?: {
+    comments?: AuditorComment[];
+    pagination?: {
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    };
+  };
+  comments?: AuditorComment[];
 }
 
 interface DocumentCommentsProps {
@@ -46,77 +62,108 @@ interface DocumentCommentsProps {
   className?: string;
 }
 
-export function DocumentComments({ documentId, section, lineNumber, className }: DocumentCommentsProps) {
-  const { user } = useAuth();
+function normalizeCommentsResponse(payload: unknown): AuditorComment[] {
+  if (Array.isArray(payload)) {
+    return payload as AuditorComment[];
+  }
+  if (payload && typeof payload === "object") {
+    const typed = payload as AuditorCommentsApiResponse;
+    if (Array.isArray(typed.data?.comments)) {
+      return typed.data.comments;
+    }
+    if (Array.isArray(typed.comments)) {
+      return typed.comments;
+    }
+  }
+  return [];
+}
+
+function formatCommentTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return "Just now";
+  }
+  return formatDistanceToNow(parsed, { addSuffix: true });
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  return parts
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() ?? "")
+    .join("");
+}
+
+export function DocumentComments({
+  documentId,
+  section,
+  className,
+}: DocumentCommentsProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [newComment, setNewComment] = useState("");
-  const [commentType, setCommentType] = useState<Comment['type']>('comment');
+  const [commentStatus, setCommentStatus] = useState<AuditorComment["status"]>("open");
   const [isAddingComment, setIsAddingComment] = useState(false);
   const [replyingTo, setReplyingTo] = useState<string | null>(null);
+  const [replyContent, setReplyContent] = useState("");
 
-  // Fetch comments for this document
-  const { data: comments = [], isLoading } = useQuery<Comment[]>({
-    queryKey: ["/api/documents", documentId, "comments"],
-    queryFn: () => {
-      // Mock data - replace with actual API call
-      return [
-        {
-          id: "comment-1",
-          documentId,
-          userId: "user-1",
-          userName: "John Doe",
-          userEmail: "john@company.com",
-          content: "This section needs more detail about encryption standards. Consider adding specific cipher suites and key lengths.",
-          type: "suggestion",
-          status: "open",
-          section: "Data Protection",
-          lineNumber: 42,
-          createdAt: new Date(Date.now() - 1000 * 60 * 60 * 2), // 2 hours ago
-          updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 2)
-        },
-        {
-          id: "comment-2",
-          documentId,
-          userId: "user-2", 
-          userName: "Sarah Smith",
-          userEmail: "sarah@company.com",
-          content: "Approved. This section meets all ISO 27001 requirements.",
-          type: "approval",
-          status: "resolved",
-          section: "Access Control",
-          createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24), // 1 day ago
-          updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 24)
-        }
-      ];
-    }
+  const queryKey = ["/api/auditor/comments", documentId] as const;
+
+  // Fetch comments for this document from the real backend endpoint
+  const {
+    data: comments = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery<AuditorComment[]>({
+    queryKey,
+    enabled: Boolean(documentId),
+    queryFn: async () => {
+      const response = await apiRequest(
+        "GET",
+        `/api/auditor/comments?documentId=${encodeURIComponent(documentId)}`
+      );
+      return normalizeCommentsResponse(response);
+    },
   });
 
-  // Add comment mutation
+  // Add comment / reply mutation
   const addCommentMutation = useMutation({
     mutationFn: async (data: {
       content: string;
-      type: Comment['type'];
-      section?: string;
-      lineNumber?: number;
-      parentId?: string;
+      status?: AuditorComment["status"];
+      parentCommentId?: string;
     }) => {
-      return apiRequest(`/api/documents/${documentId}/comments`, "POST", data);
+      return apiRequest("/api/auditor/comments", "POST", {
+        content: data.content,
+        documentId,
+        ...(data.parentCommentId ? { parentCommentId: data.parentCommentId } : {}),
+        ...(data.status ? { status: data.status } : {}),
+      });
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       toast({
         title: "Comment Added",
-        description: "Your comment has been added successfully.",
+        description: variables.parentCommentId
+          ? "Your reply has been added successfully."
+          : "Your comment has been added successfully.",
       });
-      queryClient.invalidateQueries({ queryKey: ["/api/documents", documentId, "comments"] });
-      setNewComment("");
-      setIsAddingComment(false);
-      setReplyingTo(null);
+      queryClient.invalidateQueries({ queryKey });
+      if (variables.parentCommentId) {
+        setReplyContent("");
+        setReplyingTo(null);
+      } else {
+        setNewComment("");
+        setCommentStatus("open");
+        setIsAddingComment(false);
+      }
     },
-    onError: (error: Error) => {
+    onError: (err: unknown) => {
       toast({
         title: "Error",
-        description: error.message,
+        description: getUserFriendlyErrorMessage(err, "Failed to add comment."),
         variant: "destructive",
       });
     },
@@ -124,64 +171,86 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
 
   // Update comment status mutation
   const updateCommentMutation = useMutation({
-    mutationFn: async (data: { commentId: string; status: Comment['status'] }) => {
-      return apiRequest(`/api/comments/${data.commentId}`, "PATCH", { status: data.status });
+    mutationFn: async (data: { commentId: string; status: AuditorComment["status"] }) => {
+      return apiRequest(
+        `/api/auditor/comments/${encodeURIComponent(data.commentId)}`,
+        "PATCH",
+        { status: data.status }
+      );
     },
     onSuccess: () => {
       toast({
         title: "Comment Updated",
         description: "Comment status has been updated.",
       });
-      queryClient.invalidateQueries({ queryKey: ["/api/documents", documentId, "comments"] });
+      queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (err: unknown) => {
+      toast({
+        title: "Error",
+        description: getUserFriendlyErrorMessage(err, "Failed to update comment status."),
+        variant: "destructive",
+      });
     },
   });
 
   const handleAddComment = () => {
-    if (!newComment.trim()) return;
+    const trimmed = newComment.trim();
+    if (!trimmed) return;
 
     addCommentMutation.mutate({
-      content: newComment,
-      type: commentType,
-      section,
-      lineNumber,
-      parentId: replyingTo || undefined
+      content: trimmed,
+      status: commentStatus,
     });
   };
 
-  const handleStatusChange = (commentId: string, status: Comment['status']) => {
+  const handleAddReply = (parentCommentId: string) => {
+    const trimmed = replyContent.trim();
+    if (!trimmed) return;
+
+    addCommentMutation.mutate({
+      content: trimmed,
+      parentCommentId,
+      status: "open",
+    });
+  };
+
+  const handleStatusChange = (commentId: string, status: AuditorComment["status"]) => {
     updateCommentMutation.mutate({ commentId, status });
   };
 
-  const getCommentIcon = (type: Comment['type']) => {
-    switch (type) {
-      case 'suggestion':
-        return <Edit3 className="h-4 w-4 text-blue-500" />;
-      case 'approval':
+  const getStatusIcon = (status: AuditorComment["status"]) => {
+    switch (status) {
+      case "resolved":
         return <Check className="h-4 w-4 text-green-500" />;
-      case 'issue':
-        return <AlertCircle className="h-4 w-4 text-red-500" />;
+      case "info":
+        return <Info className="h-4 w-4 text-blue-500" />;
       default:
         return <MessageSquare className="h-4 w-4 text-gray-500" />;
     }
   };
 
-  const getStatusBadge = (status: Comment['status']) => {
+  const getStatusBadge = (status: AuditorComment["status"]) => {
     switch (status) {
-      case 'resolved':
-        return <Badge variant="default" className="bg-green-100 text-green-800">Resolved</Badge>;
-      case 'rejected':
-        return <Badge variant="destructive">Rejected</Badge>;
+      case "resolved":
+        return (
+          <Badge variant="default" className="bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-200">
+            Resolved
+          </Badge>
+        );
+      case "info":
+        return (
+          <Badge variant="secondary" className="bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-200">
+            Info
+          </Badge>
+        );
       default:
         return <Badge variant="outline">Open</Badge>;
     }
   };
 
-  const filteredComments = comments.filter(comment => 
-    !section || comment.section === section
-  );
-
-  const parentComments = filteredComments.filter(comment => !comment.parentId);
-  const replyComments = filteredComments.filter(comment => comment.parentId);
+  const parentComments = comments.filter((comment) => !comment.parentCommentId);
+  const replyComments = comments.filter((comment) => Boolean(comment.parentCommentId));
 
   return (
     <div className={className}>
@@ -217,14 +286,16 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                 <div className="space-y-3">
                   <div className="flex space-x-2">
                     <select
-                      value={commentType}
-                      onChange={(e) => setCommentType(e.target.value as Comment['type'])}
-                      className="px-3 py-1 border rounded text-sm"
+                      aria-label="Comment status"
+                      value={commentStatus}
+                      onChange={(e) =>
+                        setCommentStatus(e.target.value as AuditorComment["status"])
+                      }
+                      className="px-3 py-1 border rounded text-sm bg-background"
                     >
-                      <option value="comment">Comment</option>
-                      <option value="suggestion">Suggestion</option>
-                      <option value="approval">Approval</option>
-                      <option value="issue">Issue</option>
+                      <option value="open">Open</option>
+                      <option value="info">Info</option>
+                      <option value="resolved">Resolved</option>
                     </select>
                   </div>
                   <Textarea
@@ -232,6 +303,7 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                     value={newComment}
                     onChange={(e) => setNewComment(e.target.value)}
                     className="min-h-[80px]"
+                    maxLength={4000}
                   />
                   <div className="flex justify-end space-x-2">
                     <Button
@@ -240,7 +312,7 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                       onClick={() => {
                         setIsAddingComment(false);
                         setNewComment("");
-                        setReplyingTo(null);
+                        setCommentStatus("open");
                       }}
                     >
                       Cancel
@@ -259,7 +331,17 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
           )}
 
           {/* Comments List */}
-          {isLoading ? (
+          {isError ? (
+            <div className="text-center py-8 space-y-3">
+              <p className="text-sm text-destructive">
+                {getUserFriendlyErrorMessage(error, "Unable to load comments.")}
+              </p>
+              <Button variant="outline" size="sm" onClick={() => refetch()}>
+                <RefreshCw className="h-4 w-4 mr-2" />
+                Retry
+              </Button>
+            </div>
+          ) : isLoading ? (
             <div className="text-center py-8">
               <Clock className="h-8 w-8 mx-auto text-gray-400 mb-2" />
               <p className="text-gray-500">Loading comments...</p>
@@ -277,82 +359,89 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                   <CardContent className="pt-4">
                     <div className="flex items-start space-x-3">
                       <Avatar className="h-8 w-8">
-                        <AvatarFallback>
-                          {comment.userName.split(' ').map(n => n[0]).join('')}
-                        </AvatarFallback>
+                        <AvatarFallback>{getInitials(comment.authorName)}</AvatarFallback>
                       </Avatar>
-                      
+
                       <div className="flex-1 space-y-2">
                         <div className="flex items-center justify-between">
-                          <div className="flex items-center space-x-2">
-                            <span className="font-medium text-sm">{comment.userName}</span>
-                            {getCommentIcon(comment.type)}
+                          <div className="flex items-center flex-wrap gap-2">
+                            <span className="font-medium text-sm">{comment.authorName}</span>
+                            {comment.authorRole && (
+                              <Badge variant="outline" className="text-xs capitalize">
+                                {comment.authorRole}
+                              </Badge>
+                            )}
+                            {getStatusIcon(comment.status)}
                             {getStatusBadge(comment.status)}
                             <span className="text-xs text-gray-500">
-                              {formatDistanceToNow(comment.createdAt, { addSuffix: true })}
+                              {formatCommentTimestamp(comment.createdAt)}
                             </span>
                           </div>
-                          
+
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
-                              <Button variant="ghost" size="sm">
+                              <Button variant="ghost" size="sm" aria-label="Comment actions">
                                 <MoreHorizontal className="h-4 w-4" />
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => setReplyingTo(comment.id)}>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setReplyingTo(comment.id);
+                                  setReplyContent("");
+                                }}
+                              >
                                 <Reply className="h-4 w-4 mr-2" />
                                 Reply
                               </DropdownMenuItem>
-                              {comment.status === 'open' && (
-                                <>
-                                  <DropdownMenuItem 
-                                    onClick={() => handleStatusChange(comment.id, 'resolved')}
-                                  >
-                                    <Check className="h-4 w-4 mr-2" />
-                                    Mark Resolved
-                                  </DropdownMenuItem>
-                                </>
-                              )}
-                              {comment.userId === (user?.id) && (
-                                <DropdownMenuItem className="text-red-600">
-                                  <Trash2 className="h-4 w-4 mr-2" />
-                                  Delete
+                              {comment.status !== "resolved" ? (
+                                <DropdownMenuItem
+                                  onClick={() => handleStatusChange(comment.id, "resolved")}
+                                >
+                                  <Check className="h-4 w-4 mr-2" />
+                                  Mark Resolved
+                                </DropdownMenuItem>
+                              ) : (
+                                <DropdownMenuItem
+                                  onClick={() => handleStatusChange(comment.id, "open")}
+                                >
+                                  <MessageSquare className="h-4 w-4 mr-2" />
+                                  Reopen
                                 </DropdownMenuItem>
                               )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </div>
-                        
-                        <p className="text-sm text-gray-700 dark:text-gray-300">{comment.content}</p>
-                        
-                        {comment.section && (
-                          <div className="flex items-center space-x-2 text-xs text-gray-500">
-                            <span>Section: {comment.section}</span>
-                            {comment.lineNumber && <span>Line: {comment.lineNumber}</span>}
-                          </div>
-                        )}
+
+                        <p className="text-sm text-gray-700 dark:text-gray-300 whitespace-pre-wrap">
+                          {comment.content}
+                        </p>
 
                         {/* Replies */}
                         {replyComments
-                          .filter(reply => reply.parentId === comment.id)
-                          .map(reply => (
-                            <Card key={reply.id} className="ml-4 mt-3 bg-gray-50 dark:bg-gray-800/50">
+                          .filter((reply) => reply.parentCommentId === comment.id)
+                          .map((reply) => (
+                            <Card
+                              key={reply.id}
+                              className="ml-4 mt-3 bg-gray-50 dark:bg-gray-800/50"
+                            >
                               <CardContent className="pt-3">
                                 <div className="flex items-start space-x-2">
                                   <Avatar className="h-6 w-6">
                                     <AvatarFallback className="text-xs">
-                                      {reply.userName.split(' ').map(n => n[0]).join('')}
+                                      {getInitials(reply.authorName)}
                                     </AvatarFallback>
                                   </Avatar>
                                   <div className="flex-1">
                                     <div className="flex items-center space-x-2">
-                                      <span className="font-medium text-xs">{reply.userName}</span>
+                                      <span className="font-medium text-xs">
+                                        {reply.authorName}
+                                      </span>
                                       <span className="text-xs text-gray-500">
-                                        {formatDistanceToNow(reply.createdAt, { addSuffix: true })}
+                                        {formatCommentTimestamp(reply.createdAt)}
                                       </span>
                                     </div>
-                                    <p className="text-xs text-gray-600 dark:text-gray-400 mt-1">
+                                    <p className="text-xs text-gray-600 dark:text-gray-400 mt-1 whitespace-pre-wrap">
                                       {reply.content}
                                     </p>
                                   </div>
@@ -368,9 +457,10 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                               <div className="space-y-2">
                                 <Textarea
                                   placeholder="Write a reply..."
-                                  value={newComment}
-                                  onChange={(e) => setNewComment(e.target.value)}
+                                  value={replyContent}
+                                  onChange={(e) => setReplyContent(e.target.value)}
                                   className="min-h-[60px] text-sm"
+                                  maxLength={4000}
                                 />
                                 <div className="flex justify-end space-x-2">
                                   <Button
@@ -378,17 +468,17 @@ export function DocumentComments({ documentId, section, lineNumber, className }:
                                     size="sm"
                                     onClick={() => {
                                       setReplyingTo(null);
-                                      setNewComment("");
+                                      setReplyContent("");
                                     }}
                                   >
                                     Cancel
                                   </Button>
                                   <Button
                                     size="sm"
-                                    onClick={handleAddComment}
-                                    disabled={!newComment.trim()}
+                                    onClick={() => handleAddReply(comment.id)}
+                                    disabled={!replyContent.trim() || addCommentMutation.isPending}
                                   >
-                                    Reply
+                                    {addCommentMutation.isPending ? "Replying..." : "Reply"}
                                   </Button>
                                 </div>
                               </div>

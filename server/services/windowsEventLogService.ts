@@ -41,9 +41,12 @@ export class WindowsEventLogService {
     if (!SAFE_SOURCE_REGEX.test(this.eventSource)) {
       throw new Error("Invalid Windows Event Log source name");
     }
-    if (this.isWindows) {
-      logger.info("[WindowsEventLogService] Windows OS detected. Attempting to register Event Source...");
+    const eventLogEnabled = process.env.ENABLE_WINDOWS_EVENT_LOG === "true";
+    if (this.isWindows && eventLogEnabled) {
+      logger.info("[WindowsEventLogService] Windows OS detected and ENABLE_WINDOWS_EVENT_LOG=true. Attempting to register Event Source...");
       this.registerEventSource();
+    } else if (this.isWindows) {
+      logger.debug?.("[WindowsEventLogService] Windows Event Log disabled by default (set ENABLE_WINDOWS_EVENT_LOG=true to enable). Using standard Winston logging.");
     } else {
       logger.info("[WindowsEventLogService] Non-Windows OS detected. Running in standard Winston fallback mode.");
     }
@@ -158,7 +161,14 @@ export class WindowsEventLogService {
       logger.info(`[WindowsEventViewerFallback] ${message}`, metadata);
     }
 
-    if (!this.isWindows) {
+    const allowWindowsWrite =
+      this.isWindows &&
+      (this.isSourceRegistered ||
+        process.env.ENABLE_WINDOWS_EVENT_LOG === "true" ||
+        process.env.NODE_ENV === "test" ||
+        process.env.VITEST === "true");
+
+    if (!allowWindowsWrite) {
       return false;
     }
 

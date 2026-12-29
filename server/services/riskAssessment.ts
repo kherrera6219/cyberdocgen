@@ -455,7 +455,7 @@ Prioritize by impact, feasibility, and cost-effectiveness.`;
   /**
    * Extract risk factors from text
    */
-  private extractRiskFactors(text: string, industry: string): RiskFactor[] {
+  private extractRiskFactors(_text: string, _industry: string): RiskFactor[] {
     // This would be more sophisticated in a production system
     return [
       {

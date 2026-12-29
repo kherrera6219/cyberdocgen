@@ -19,9 +19,9 @@ This guide provides detailed instructions for setting up your development enviro
 
 ### Required Software
 
-1. **Node.js** (v20 or higher)
+1. **Node.js** (v22.12+ LTS)
    ```bash
-   node --version  # Should be 20.x or higher
+   node --version  # Should be 22.12.0 or higher
    ```
    Download from [nodejs.org](https://nodejs.org/)
 
@@ -127,7 +127,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 **⚠️ IMPORTANT:** Keep this key secure and never commit it to version control.
 
 Desktop packaging note:
-- Installed Windows desktop builds auto-provision and persist local `ENCRYPTION_KEY` + `DATA_INTEGRITY_SECRET` in `%APPDATA%\Roaming\rest-express\security\backend-secrets.json` when these values are not provided.
+- Installed Windows desktop builds auto-provision and encrypt local `ENCRYPTION_KEY`, `DATA_INTEGRITY_SECRET`, `AUDIT_LOG_SECRET`, and `SESSION_SECRET` via OS `safeStorage` (Windows DPAPI) in `%APPDATA%\cyberdocgen\security\backend-secrets.json` (automatically migrating legacy `%APPDATA%\rest-express\` data on first launch).
 - Cloud deployments and non-desktop production server runs must still provide both values explicitly.
 
 #### AI Service Keys
@@ -139,7 +139,7 @@ OPENAI_API_KEY=sk-proj-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 # Anthropic API key for Claude Sonnet 4.6
 ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
-# Google AI API key for Gemini 3.1 Pro Preview
+# Google AI API key for Gemini 2.5 Pro / Gemini 2.5 Flash
 GOOGLE_GENERATIVE_AI_KEY=AIzaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 # Optional fallback alias if you already use the legacy variable name
 GEMINI_API_KEY=AIzaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

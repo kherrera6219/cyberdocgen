@@ -1,10 +1,9 @@
 import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { eq, and, desc } from 'drizzle-orm';
-import { db } from '../db';
-import { cloudIntegrations, cloudFiles, users, userOrganizations, auditLogs } from '@shared/schema';
+import { adminRepository } from '../repositories/adminRepository';
 import { auditService, AuditAction, RiskLevel } from '../services/auditService';
 import { systemConfigService } from '../services/systemConfigService';
+import { featureFlags } from '../config/featureFlags';
 import {
   isAuthenticated,
   getRequiredUserId,
@@ -41,11 +40,26 @@ const pdfDefaultsSchema = z.object({
   defaultWatermarkOpacity: z.number().min(0).max(1).default(0.3),
 });
 
-async function isPlatformSuperadmin(userId: string): Promise<boolean> {
-  const user = await db.query.users.findFirst({
-    where: eq(users.id, userId),
+const featureFlagKeySchema = z
+  .string()
+  .trim()
+  .min(1, 'Feature flag key is required')
+  .max(128, 'Feature flag key too long')
+  .regex(/^[a-zA-Z0-9._-]+$/, 'Invalid feature flag key format');
+
+const updateFeatureFlagSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    clear: z.boolean().optional().default(false),
+    organizationId: z.string().trim().min(1).max(128).optional(),
+  })
+  .refine((data) => data.clear || typeof data.enabled === 'boolean', {
+    message: 'Either enabled (boolean) or clear: true must be provided',
   });
-  const role = (user?.role || '').toLowerCase();
+
+async function isPlatformSuperadmin(userId: string): Promise<boolean> {
+  const userRole = await adminRepository.getUserRoleById(userId);
+  const role = (userRole || '').toLowerCase();
   return role === 'superadmin' || role === 'platform_admin' || role === 'platform_superadmin';
 }
 
@@ -196,33 +210,7 @@ router.get(
     const includeAllTenants =
       req.query.scope === 'all' && (await isPlatformSuperadmin(userId));
 
-    const baseQuery = db
-      .select({
-        id: cloudIntegrations.id,
-        organizationId: cloudIntegrations.organizationId,
-        provider: cloudIntegrations.provider,
-        displayName: cloudIntegrations.displayName,
-        email: cloudIntegrations.email,
-        isActive: cloudIntegrations.isActive,
-        lastSyncAt: cloudIntegrations.lastSyncAt,
-        syncStatus: cloudIntegrations.syncStatus,
-        createdAt: cloudIntegrations.createdAt,
-        userId: cloudIntegrations.userId,
-        user: {
-          id: users.id,
-          email: users.email,
-          firstName: users.firstName,
-          lastName: users.lastName,
-        },
-      })
-      .from(cloudIntegrations)
-      .innerJoin(users, eq(cloudIntegrations.userId, users.id));
-
-    const data = includeAllTenants
-      ? await baseQuery.orderBy(desc(cloudIntegrations.createdAt))
-      : await baseQuery
-          .where(eq(cloudIntegrations.organizationId, organizationId))
-          .orderBy(desc(cloudIntegrations.createdAt));
+    const data = await adminRepository.listCloudIntegrations(organizationId, includeAllTenants);
 
     res.json({
       success: true,
@@ -245,29 +233,17 @@ router.delete(
     const organizationId = req.organizationId!;
     const superadmin = await isPlatformSuperadmin(userId);
 
-    const integration = await db.query.cloudIntegrations.findFirst({
-      where: superadmin
-        ? eq(cloudIntegrations.id, integrationId)
-        : and(
-            eq(cloudIntegrations.id, integrationId),
-            eq(cloudIntegrations.organizationId, organizationId)
-          ),
-    });
+    const integration = await adminRepository.findCloudIntegration(
+      integrationId,
+      organizationId,
+      superadmin
+    );
 
     if (!integration) {
       throw new NotFoundError('Integration not found');
     }
 
-    await db
-      .delete(cloudIntegrations)
-      .where(
-        superadmin
-          ? eq(cloudIntegrations.id, integrationId)
-          : and(
-              eq(cloudIntegrations.id, integrationId),
-              eq(cloudIntegrations.organizationId, organizationId)
-            )
-      );
+    await adminRepository.deleteCloudIntegration(integrationId, organizationId, superadmin);
 
     await auditService.logAuditEvent({
       userId,
@@ -347,49 +323,8 @@ router.get(
     const includeAllTenants =
       req.query.scope === 'all' && (await isPlatformSuperadmin(userId));
 
-    const [orgUsers, activeIntegrations, orgCloudFiles, recentAudits] = await Promise.all([
-      includeAllTenants
-        ? db
-            .select({
-              id: users.id,
-              role: users.role,
-              isActive: users.isActive,
-              twoFactorEnabled: users.twoFactorEnabled,
-            })
-            .from(users)
-        : db
-            .select({
-              id: users.id,
-              role: userOrganizations.role,
-              isActive: users.isActive,
-              twoFactorEnabled: users.twoFactorEnabled,
-            })
-            .from(userOrganizations)
-            .innerJoin(users, eq(userOrganizations.userId, users.id))
-            .where(eq(userOrganizations.organizationId, organizationId)),
-      includeAllTenants
-        ? db.select().from(cloudIntegrations).where(eq(cloudIntegrations.isActive, true))
-        : db
-            .select()
-            .from(cloudIntegrations)
-            .where(
-              and(
-                eq(cloudIntegrations.organizationId, organizationId),
-                eq(cloudIntegrations.isActive, true)
-              )
-            ),
-      includeAllTenants
-        ? db.select().from(cloudFiles)
-        : db.select().from(cloudFiles).where(eq(cloudFiles.organizationId, organizationId)),
-      includeAllTenants
-        ? db.select().from(auditLogs).orderBy(desc(auditLogs.timestamp)).limit(10)
-        : db
-            .select()
-            .from(auditLogs)
-            .where(eq(auditLogs.organizationId, organizationId))
-            .orderBy(desc(auditLogs.timestamp))
-            .limit(10),
-    ]);
+    const [orgUsers, activeIntegrations, orgCloudFiles, recentAudits] =
+      await adminRepository.getStatsData(organizationId, includeAllTenants);
 
     const stats = {
       scope: includeAllTenants ? 'platform' : 'organization',
@@ -422,6 +357,88 @@ router.get(
     res.json({
       success: true,
       data: stats,
+    });
+  })
+);
+
+/**
+ * GET /api/admin/feature-flags (BE-M01)
+ * List evaluated feature flags (global or for an optional ?organizationId=...).
+ */
+router.get(
+  '/feature-flags',
+  isAuthenticated,
+  requireSystemAdmin(),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const rawOrgId =
+      typeof req.query.organizationId === 'string' && req.query.organizationId.trim().length > 0
+        ? req.query.organizationId.trim()
+        : undefined;
+    const flags = featureFlags.getAllFlags(rawOrgId);
+
+    res.json({
+      success: true,
+      data: flags,
+    });
+  })
+);
+
+/**
+ * PUT /api/admin/feature-flags/:key (BE-M01)
+ * Update or clear a global or organization-scoped runtime feature flag override.
+ */
+router.put(
+  '/feature-flags/:key',
+  isAuthenticated,
+  requireSystemAdmin(),
+  validateInput(updateFeatureFlagSchema),
+  secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
+    const keyResult = featureFlagKeySchema.safeParse(req.params.key);
+    if (!keyResult.success) {
+      throw new ValidationError(
+        keyResult.error.issues[0]?.message || 'Invalid feature flag key'
+      );
+    }
+
+    const flagKey = keyResult.data;
+    const { enabled, clear, organizationId } = req.body as z.infer<typeof updateFeatureFlagSchema>;
+    const userId = getRequiredUserId(req);
+
+    if (clear) {
+      if (organizationId) {
+        featureFlags.clearOrgOverride(organizationId, flagKey);
+      } else {
+        featureFlags.clearFlag(flagKey, userId);
+      }
+    } else if (organizationId) {
+      featureFlags.setOrgOverride(organizationId, flagKey, Boolean(enabled), userId);
+    } else {
+      featureFlags.setFlag(flagKey, Boolean(enabled), userId);
+    }
+
+    const evaluated = featureFlags.evaluate(flagKey, organizationId);
+
+    await auditService.logAuditEvent({
+      userId,
+      organizationId: organizationId || req.organizationId,
+      action: AuditAction.UPDATE,
+      resourceType: 'feature_flag',
+      resourceId: flagKey,
+      ipAddress: getClientIp(req),
+      riskLevel: RiskLevel.HIGH,
+      additionalContext: {
+        flagKey,
+        scope: organizationId ? 'organization' : 'global',
+        organizationId,
+        clear,
+        enabled: evaluated.enabled,
+        source: evaluated.source,
+      },
+    });
+
+    res.json({
+      success: true,
+      data: evaluated,
     });
   })
 );

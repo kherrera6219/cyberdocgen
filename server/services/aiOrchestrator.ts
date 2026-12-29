@@ -601,6 +601,7 @@ export class AIOrchestrator {
         const result = await this.generateDocument(template, companyProfile, framework, {
           ...options,
           model: selectedModel,
+          includeQualityAnalysis: includeQualityAnalysis || enableCrossValidation,
         });
         
         // Cross-validation with alternative model

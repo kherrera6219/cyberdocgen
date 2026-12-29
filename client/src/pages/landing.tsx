@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { 
-  Shield, FileText, CheckCircle, Users, ArrowRight, Zap, Globe, Lock, 
+  Shield, FileText, CheckCircle, Users, ArrowRight, Globe, Lock, 
   BarChart3, Clock, Award, Building2, ChevronRight, Sparkles,
   Brain, Cpu
 } from "lucide-react";

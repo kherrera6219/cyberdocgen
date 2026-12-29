@@ -14,6 +14,7 @@ export interface UserFilters {
 export interface PaginationParams {
   page?: number;
   limit?: number;
+  offset?: number;
   sortBy?: string;
   sortOrder?: "asc" | "desc";
 }
@@ -45,10 +46,17 @@ export function normalizePagination(
       ? Math.min(Math.floor(rawLimit), maxLimit)
       : defaultLimit;
 
+  const rawOffset = Number(pagination?.offset);
+  const hasExplicitPage = Number.isFinite(rawPage) && rawPage >= 1;
+  const offset =
+    !hasExplicitPage && Number.isFinite(rawOffset) && rawOffset >= 0
+      ? Math.floor(rawOffset)
+      : (page - 1) * limit;
+
   return {
     page,
     limit,
-    offset: (page - 1) * limit,
+    offset,
   };
 }
 

@@ -303,7 +303,7 @@ export interface IStorage {
   ): Promise<FrameworkControlStatus>;
 
   // Notification methods
-  getNotifications(userId: string, limit?: number): Promise<Notification[]>;
+  getNotifications(userId: string, limitOrPagination?: number | PaginationParams): Promise<Notification[]>;
   getUnreadNotificationCount(userId: string): Promise<number>;
   createNotification(notification: InsertNotification): Promise<Notification>;
   markNotificationAsRead(id: string, userId: string): Promise<Notification | undefined>;
@@ -543,6 +543,14 @@ export class MemStorage {
     return new Proxy(this, {
       get(target, prop, receiver) {
         if (
+          prop === "__proto__" ||
+          prop === "constructor" ||
+          prop === "prototype"
+        ) {
+          return Reflect.get(target, prop, receiver);
+        }
+
+        if (
           prop === "pg" ||
           prop === "dbInstance" ||
           prop === "close" ||
@@ -555,7 +563,7 @@ export class MemStorage {
 
         return async function (...args: any[]) {
           await target.ensureInitialized();
-          const method = target.storageImpl[prop];
+          const method = Reflect.get(target.storageImpl, prop);
           if (typeof method !== "function") {
             throw new Error(`Method ${String(prop)} is not defined on storage`);
           }

@@ -60,11 +60,11 @@
 
 | Technology | Version | Purpose |
 |------------|---------|---------|
-| **Node.js** | 20 | JavaScript runtime |
-| **Express** | 4.21 | Web application framework |
-| **TypeScript** | 5.9 | Type safety |
-| **PostgreSQL** | 16 | Relational database |
-| **Drizzle ORM** | 0.39 | Type-safe ORM |
+| **Node.js** | 22 LTS | JavaScript runtime |
+| **Express** | 4.22 | Web application framework |
+| **TypeScript** | 5.9 | Strict type safety (`noImplicitAny: true`) |
+| **PostgreSQL** | 16+ / PGlite WASM | Relational database (76 tables, 194 indexes) |
+| **Drizzle ORM** | 0.45 | Type-safe ORM |
 | **Passport.js** | Latest | Authentication middleware |
 | **Winston** | Latest | Structured logging |
 
@@ -72,9 +72,9 @@
 
 | Provider | Model | Purpose |
 |----------|-------|---------|
-| **OpenAI** | GPT-5.4 | Document generation, content analysis (Flagship) |
-| **Anthropic** | Claude Sonnet 4.6 | Complex reasoning, risk assessment (Latest) |
-| **Google** | Gemini 3.1 Pro Preview | Multimodal analysis, compliance review (Latest) |
+| **OpenAI** | GPT-5.4 / GPT-5-mini | Document generation, content analysis |
+| **Anthropic** | Claude Sonnet 4.6 / Claude Opus 4.6 | Complex reasoning, risk assessment |
+| **Google** | Gemini 2.5 Pro / Gemini 2.5 Flash | Multimodal vision analysis, compliance review, fallback |
 
 ### Infrastructure
 
@@ -446,7 +446,7 @@ cyberdocgen/
 - **aiGuardrailsService.ts** - Prompt injection detection, PII redaction
 - **aiFineTuningService.ts** - Custom model training
 - **chatbot.ts** - Context-aware compliance chatbot
-- **geminiVision.ts** - Google Gemini 3.1 Pro Preview integration
+- **geminiVision.ts** - Google Gemini 2.5 Pro / Flash multimodal integration
 - **aiClients.ts** - AI client configuration
 
 #### Document Services (5)
@@ -502,10 +502,10 @@ cyberdocgen/
 ## Database Schema
 
 ### Overview
-- **Tables**: 40+ tables
+- **Tables**: 76 canonical tables (194 indexes, 25-table RLS in cloud mode)
 - **Lines of Code**: 1,670+ lines
-- **ORM**: Drizzle ORM 0.39
-- **Database**: PostgreSQL 16
+- **ORM**: Drizzle ORM 0.45.2
+- **Database**: PostgreSQL 16+ / Embedded PGlite WASM (`pgvector`)
 - **Architecture**: Multi-tenant with organization-based isolation
 
 ### Major Table Categories
@@ -649,7 +649,7 @@ GET    /api-docs.json                 - OpenAPI spec (when ENABLE_SWAGGER=true)
 ## Key Features
 
 ### AI-Powered Capabilities
-- **Multi-Model Orchestration**: GPT-5.4, Claude Sonnet 4.6, Gemini 3.1 Pro Preview
+- **Multi-Model Orchestration**: GPT-5.4 / GPT-5-mini, Claude Sonnet 4.6 / Opus 4.6, Gemini 2.5 Pro / Flash
 - **Intelligent Document Generation**: Framework-specific templates
 - **Document Analysis**: Quality scoring and recommendations
 - **Compliance Gap Analysis**: Automated gap identification
@@ -658,7 +658,7 @@ GET    /api-docs.json                 - OpenAPI spec (when ENABLE_SWAGGER=true)
 - **AI Guardrails**: Prompt injection detection, PII redaction
 
 ### Desktop & Enterprise Features
-- **Native Desktop App**: Built on Electron with a custom frameless window UI, persistent status bar, and global file dropzones
+- **Native Desktop App**: Built on Electron 45 with native OS window chrome (`frame: true`), OS `safeStorage` secrets, and bundled tray icon
 - **Local-First Storage**: Embedded PGlite WASM database for isolated, offline operations
 - **Keyboard Shortcuts**: Built-in global shortcuts (e.g. `Ctrl+/`)
 - **Model Context Protocol**: MCP server integration for agent workflows

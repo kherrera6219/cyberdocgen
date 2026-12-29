@@ -147,7 +147,7 @@ class ChaosTestingService {
     const delay = experiment.parameters.delay || 1000;
     const duration = experiment.parameters.duration || 30000;
 
-    observations.push(`Injecting ${delay}ms latency to ${experiment.target}`);
+    observations.push(`Injecting ${delay}ms latency to ${experiment.target} (window: ${duration}ms)`);
 
     // Simulate multiple requests with latency
     const requests: Array<Promise<number>> = [];
@@ -159,6 +159,7 @@ class ChaosTestingService {
     }
 
     const results = await Promise.allSettled(requests);
+    const elapsedMs = Date.now() - startTime;
 
     const successful = results.filter((r) => r.status === "fulfilled").length;
     const failed = results.filter((r) => r.status === "rejected").length;
@@ -177,11 +178,11 @@ class ChaosTestingService {
 
     if (!passed) {
       observations.push(
-        `Only ${successful}/${requestCount} requests succeeded with latency`
+        `Only ${successful}/${requestCount} requests succeeded with latency in ${elapsedMs}ms`
       );
     } else {
       observations.push(
-        `System handled latency well: ${successful}/${requestCount} requests succeeded`
+        `System handled latency well: ${successful}/${requestCount} requests succeeded in ${elapsedMs}ms`
       );
     }
 

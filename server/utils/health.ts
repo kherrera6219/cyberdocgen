@@ -20,6 +20,7 @@ interface HealthCheck {
   timestamp: string;
   version: string;
   uptime: number;
+  uptimeSeconds: number;
   checks: {
     database: HealthCheckResult;
     memory: HealthCheckResult;
@@ -44,8 +45,6 @@ export function setMigrationsReady(value: boolean): void {
 }
 
 class HealthCheckService {
-  private startTime = Date.now();
-
   async checkDatabase(): Promise<HealthCheckResult> {
     try {
       const start = Date.now();
@@ -261,11 +260,14 @@ class HealthCheckService {
     const hasFailures = Object.values(checks).some((check) => check.status === "fail");
     const hasWarnings = Object.values(checks).some((check) => check.status === "warn");
 
+    const uptimeSeconds = Number(process.uptime().toFixed(3));
+
     return {
       status: hasFailures ? "unhealthy" : hasWarnings ? "degraded" : "healthy",
       timestamp: new Date().toISOString(),
       version: process.env.APP_VERSION || process.env.npm_package_version || "2.4.0",
-      uptime: Date.now() - this.startTime,
+      uptime: uptimeSeconds,
+      uptimeSeconds,
       checks,
     };
   }
@@ -280,11 +282,13 @@ export async function healthCheckHandler(_req: Request, res: Response) {
     const statusCode = healthCheck.status === 'unhealthy' ? 503 : 200;
     res.status(statusCode).json(healthCheck);
   } catch (error) {
+    const uptimeSeconds = Number(process.uptime().toFixed(3));
     res.status(503).json({
       status: 'unhealthy',
       timestamp: new Date().toISOString(),
       version: process.env.APP_VERSION || process.env.npm_package_version || '2.4.0',
-      uptime: process.uptime() * 1000,
+      uptime: uptimeSeconds,
+      uptimeSeconds,
       checks: {
         database: { status: 'fail', message: 'Health check failed' },
         memory: { status: 'fail', message: 'Health check failed' },
@@ -352,9 +356,11 @@ export async function readinessCheckHandler(_req: Request, res: Response) {
 }
 
 export async function livenessCheckHandler(_req: Request, res: Response) {
+  const uptimeSeconds = Number(process.uptime().toFixed(3));
   res.status(200).json({
     status: 'alive',
     timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
+    uptime: uptimeSeconds,
+    uptimeSeconds,
   });
 }

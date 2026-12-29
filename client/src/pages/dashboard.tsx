@@ -87,7 +87,7 @@ export default function Dashboard() {
   const [showPreview, setShowPreview] = useState(false);
   const [previewFramework, setPreviewFramework] = useState("");
   const [showCustomizer, setShowCustomizer] = useState(false);
-  const [selectedFramework, setSelectedFramework] = useState("");
+  const [selectedFramework] = useState("");
 
   // Ref for tracking component mount state, active job ID, and polling cleanup
   const isMountedRef = useRef(true);

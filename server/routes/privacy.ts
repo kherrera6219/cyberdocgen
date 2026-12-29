@@ -154,6 +154,9 @@ router.post(
     }
 
     const receipt = await dataRetentionService.executeUserErasure(userId, organizationId);
+    const completedRequests = await dataRetentionService.markRequestsCompleted(
+      scheduledRequests.map((r) => r.id)
+    );
 
     await auditService.logAuditEvent({
       userId,
@@ -199,7 +202,7 @@ router.post(
       data: {
         status: "completed",
         receipt,
-        requests: scheduledRequests,
+        requests: completedRequests.length > 0 ? completedRequests : scheduledRequests,
       },
     });
   })

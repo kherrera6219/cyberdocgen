@@ -1,9 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { eq, and, sql } from 'drizzle-orm';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
-import { db } from '../db';
-import { frameworkControlStatuses, type FrameworkControlStatus } from '@shared/schema';
+import { frameworkControlStatusesRepository } from '../repositories/frameworkControlStatusesRepository';
 import {
   secureHandler,
   validateInput,
@@ -44,97 +42,6 @@ const bulkControlStatusBodySchema = z.object({
     .max(500),
 });
 
-async function atomicUpsertControlStatus(params: {
-  organizationId: string;
-  framework: 'fedramp' | 'iso27001' | 'soc2' | 'nist';
-  controlId: string;
-  status: 'not_started' | 'in_progress' | 'implemented' | 'not_applicable';
-  evidenceStatus?: 'none' | 'partial' | 'complete';
-  notes?: string | null;
-  updatedBy: string;
-}): Promise<FrameworkControlStatus> {
-  const { organizationId, framework, controlId, status, evidenceStatus, notes, updatedBy } = params;
-  const now = new Date();
-
-  const insertBuilder = db.insert(frameworkControlStatuses);
-  const valuesBuilder = insertBuilder?.values?.({
-    organizationId,
-    framework,
-    controlId,
-    status,
-    evidenceStatus: evidenceStatus ?? 'none',
-    notes: notes ?? null,
-    updatedBy,
-    updatedAt: now,
-  });
-
-  if (valuesBuilder && typeof valuesBuilder.onConflictDoUpdate === 'function') {
-    const updateSet: Record<string, unknown> = {
-      status,
-      updatedBy,
-      updatedAt: now,
-    };
-    if (evidenceStatus !== undefined) updateSet.evidenceStatus = evidenceStatus;
-    if (notes !== undefined) updateSet.notes = notes;
-
-    const [upserted] = await valuesBuilder
-      .onConflictDoUpdate({
-        target: [
-          frameworkControlStatuses.organizationId,
-          frameworkControlStatuses.framework,
-          frameworkControlStatuses.controlId,
-        ],
-        set: updateSet,
-      })
-      .returning();
-
-    return upserted;
-  }
-
-  // Fallback for mocked DB clients in unit tests that mock db.select + db.update
-  const existingList = await db
-    .select()
-    .from(frameworkControlStatuses)
-    .where(
-      and(
-        eq(frameworkControlStatuses.organizationId, organizationId),
-        eq(frameworkControlStatuses.framework, framework),
-        eq(frameworkControlStatuses.controlId, controlId)
-      )
-    )
-    .limit(1);
-
-  const existing = existingList[0];
-  if (existing) {
-    const [updated] = await db
-      .update(frameworkControlStatuses)
-      .set({
-        status,
-        evidenceStatus: evidenceStatus ?? existing.evidenceStatus,
-        notes: notes !== undefined ? notes : existing.notes,
-        updatedBy,
-        updatedAt: now,
-      })
-      .where(eq(frameworkControlStatuses.id, existing.id))
-      .returning();
-    return updated;
-  }
-
-  const [inserted] = await db
-    .insert(frameworkControlStatuses)
-    .values({
-      organizationId,
-      framework,
-      controlId,
-      status,
-      evidenceStatus: evidenceStatus ?? 'none',
-      notes: notes ?? null,
-      updatedBy,
-    })
-    .returning();
-  return inserted;
-}
-
 export function registerFrameworkControlStatusesRoutes(app: Router) {
   const router = Router();
 
@@ -155,18 +62,12 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
       const normalizedFramework = normalizeDbFrameworkParam(query.framework);
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-      const statuses = await db
-        .select()
-        .from(frameworkControlStatuses)
-        .where(
-          and(
-            eq(frameworkControlStatuses.organizationId, organizationId),
-            eq(frameworkControlStatuses.framework, normalizedFramework)
-          )
-        )
-        .orderBy(frameworkControlStatuses.controlId)
-        .limit(query.limit)
-        .offset(offset);
+      const statuses = await frameworkControlStatusesRepository.listStatuses(
+        organizationId,
+        normalizedFramework,
+        query.limit,
+        offset
+      );
 
       const statusEntries = statuses.map((s) => [s.controlId, s] as const);
       const statusMap = Object.fromEntries(statusEntries);
@@ -201,7 +102,7 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
         >;
         const normalizedFramework = normalizeDbFrameworkParam(framework);
 
-        const result = await atomicUpsertControlStatus({
+        const result = await frameworkControlStatusesRepository.atomicUpsertControlStatus({
           organizationId,
           framework: normalizedFramework,
           controlId,
@@ -240,7 +141,7 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
 
         const results = await Promise.all(
           updates.map((update) =>
-            atomicUpsertControlStatus({
+            frameworkControlStatusesRepository.atomicUpsertControlStatus({
               organizationId,
               framework: normalizedFramework,
               controlId: update.controlId,
@@ -276,15 +177,7 @@ export function registerFrameworkControlStatusesRoutes(app: Router) {
       getRequiredUserId(req);
       const organizationId = req.organizationId!;
 
-      const rows = await db
-        .select({
-          framework: frameworkControlStatuses.framework,
-          status: frameworkControlStatuses.status,
-          count: sql<number>`COUNT(*)::int`,
-        })
-        .from(frameworkControlStatuses)
-        .where(eq(frameworkControlStatuses.organizationId, organizationId))
-        .groupBy(frameworkControlStatuses.framework, frameworkControlStatuses.status);
+      const rows = await frameworkControlStatusesRepository.getSummaryRows(organizationId);
 
       const summaryEntries: Array<
         [

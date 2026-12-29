@@ -5,18 +5,29 @@ import {
   type Notification,
   type InsertNotification,
 } from "@shared/schema";
-import { normalizePagination } from "./utils";
+import { normalizePagination, type PaginationParams } from "./utils";
 
 export function createNotificationsRepository(dbClient: typeof db) {
   return {
-    async getNotifications(userId: string, limit: number = 25): Promise<Notification[]> {
-      const { limit: boundedLimit } = normalizePagination({ limit }, { limit: 25, maxLimit: 100 });
+    async getNotifications(
+      userId: string,
+      limitOrPagination: number | PaginationParams = 25
+    ): Promise<Notification[]> {
+      const paginationInput: PaginationParams =
+        typeof limitOrPagination === "number"
+          ? { limit: limitOrPagination }
+          : limitOrPagination;
+      const { limit: boundedLimit, offset } = normalizePagination(paginationInput, {
+        limit: 25,
+        maxLimit: 100,
+      });
       return dbClient
         .select()
         .from(notifications)
         .where(eq(notifications.userId, userId))
         .orderBy(desc(notifications.createdAt))
-        .limit(boundedLimit);
+        .limit(boundedLimit)
+        .offset(offset);
     },
 
     async getUnreadNotificationCount(userId: string): Promise<number> {

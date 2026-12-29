@@ -105,12 +105,11 @@ export function registerGenerationRoutes(router: Router) {
         try {
           const generatedDocs: unknown[] = [];
 
-          for (let i = 0; i < frameworks.length; i++) {
+          for (const [i, framework] of frameworks.entries()) {
             if (abortController.signal.aborted) {
               return;
             }
 
-            const framework = frameworks[i];
             const profileForAI = {
               ...companyProfile,
               cloudInfrastructure: companyProfile.cloudInfrastructure || [],

@@ -2,21 +2,15 @@ import { useState, useEffect, type ReactNode } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { 
   Search, 
   FileText, 
   Building, 
-  User, 
-  Settings, 
-  History,
   ArrowRight,
-  Clock,
-  Star
+  Clock
 } from "lucide-react";
 import type { Document, CompanyProfile, TimestampValue } from "@shared/types/schema";
 

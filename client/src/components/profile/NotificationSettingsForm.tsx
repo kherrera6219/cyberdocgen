@@ -6,7 +6,7 @@ import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel } fr
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { Bell, Mail, FileText, AlertTriangle, Users, Newspaper, Shield } from "lucide-react";
-import type { ProfileData } from "@/pages/profile-settings";
+import type { ProfileData } from "./types";
 
 const notificationsFormSchema = z.object({
   emailNotifications: z.boolean(),

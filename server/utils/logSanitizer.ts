@@ -115,6 +115,21 @@ function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEYS.some((k) => lowercaseKey.includes(k));
 }
 
+function replaceIpv4Addresses(input: string): string {
+  return input.replace(PATTERNS.ipv4, (match, offset: number, full: string) => {
+    const before = full.slice(Math.max(0, offset - 20), offset);
+    // Preserve version strings like Version="1.1.0.1", version=1.2.3.4, version: 1.2.3.4, or v1.2.3.4 (OPS-M1)
+    if (/(?:version\s*[:=]\s*["']?|(?<![a-zA-Z0-9])[vV])$/i.test(before)) {
+      return match;
+    }
+    const octets = match.split('.');
+    if (octets.some((octet) => Number(octet) > 255)) {
+      return match;
+    }
+    return REPLACEMENTS.ipv4;
+  });
+}
+
 /**
  * Sanitize a string by masking PII and secrets
  */
@@ -139,7 +154,7 @@ export function sanitizeString(
   }
 
   if (options.maskIPs) {
-    result = result.replace(PATTERNS.ipv4, REPLACEMENTS.ipv4);
+    result = replaceIpv4Addresses(result);
     result = result.replace(PATTERNS.ipv6, REPLACEMENTS.ipv6);
     result = result.replace(PATTERNS.ipv6Compressed, REPLACEMENTS.ipv6);
   }

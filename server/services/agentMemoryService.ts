@@ -1,7 +1,7 @@
 import { db } from '../db';
-import { agentMemory, type AgentMemory, type NewAgentMemory } from '@shared/schema/vectors';
+import { agentMemory, type AgentMemory } from '@shared/schema/vectors';
 import { localEmbeddingsService } from './localEmbeddingsService';
-import { sql, eq, and } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { logger } from '../utils/logger';
 
 export class AgentMemoryService {

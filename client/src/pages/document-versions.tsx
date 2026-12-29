@@ -37,6 +37,43 @@ interface DocumentResponse {
   data?: Document;
 }
 
+interface VersionComparisonData {
+  version1: DocumentVersion;
+  version2: DocumentVersion;
+  diff: {
+    added: string[];
+    removed: string[];
+    modified: string[];
+  };
+}
+
+interface VersionComparisonResponse {
+  data?: VersionComparisonData;
+}
+
+function normalizeComparisonResponse(payload: unknown): VersionComparisonData | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+
+  const maybeWrapped = payload as VersionComparisonResponse;
+  const candidate = (maybeWrapped.data ?? payload) as Partial<VersionComparisonData>;
+
+  if (candidate && candidate.diff && typeof candidate.diff === "object") {
+    return {
+      version1: candidate.version1 as DocumentVersion,
+      version2: candidate.version2 as DocumentVersion,
+      diff: {
+        added: Array.isArray(candidate.diff.added) ? candidate.diff.added : [],
+        removed: Array.isArray(candidate.diff.removed) ? candidate.diff.removed : [],
+        modified: Array.isArray(candidate.diff.modified) ? candidate.diff.modified : [],
+      },
+    };
+  }
+
+  return null;
+}
+
 function normalizeVersionsResponse(payload: unknown): DocumentVersion[] {
   if (Array.isArray(payload)) {
     return payload as DocumentVersion[];
@@ -82,6 +119,8 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
   const [selectedVersions, setSelectedVersions] = useState<number[]>([]);
   const [compareMode, setCompareMode] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<DocumentVersion | null>(null);
+  const [comparisonResult, setComparisonResult] = useState<VersionComparisonData | null>(null);
+  const [comparedPair, setComparedPair] = useState<[number, number] | null>(null);
 
   const { data: versions = [], isLoading, isError, error, refetch } = useQuery<DocumentVersion[]>({
     queryKey: ["/api/documents", documentId, "versions"],
@@ -178,13 +217,47 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
     }
   };
 
-  const compareVersions = () => {
-    if (selectedVersions.length === 2) {
-      // Open comparison view
+  const compareVersionsMutation = useMutation({
+    mutationFn: async ([version1, version2]: [number, number]) => {
+      const response = await apiRequest(
+        "GET",
+        `/api/documents/${encodeURIComponent(documentId)}/versions/${version1}/compare/${version2}`
+      );
+      return normalizeComparisonResponse(response);
+    },
+    onSuccess: (data, [version1, version2]) => {
+      setComparedPair([version1, version2]);
+      if (data) {
+        setComparisonResult(data);
+      } else {
+        setComparisonResult({
+          version1:
+            versions.find((v) => v.versionNumber === version1) ??
+            ({ versionNumber: version1, title: `Version ${version1}` } as DocumentVersion),
+          version2:
+            versions.find((v) => v.versionNumber === version2) ??
+            ({ versionNumber: version2, title: `Version ${version2}` } as DocumentVersion),
+          diff: { added: [], removed: [], modified: [] },
+        });
+      }
       toast({
         title: "Comparison View",
-        description: "Version comparison feature would open here",
+        description: `Comparing version ${version1} and version ${version2}.`,
       });
+    },
+    onError: (err: unknown) => {
+      toast({
+        title: "Comparison Failed",
+        description: getUserFriendlyErrorMessage(err, "Failed to compare document versions."),
+        variant: "destructive",
+      });
+    },
+  });
+
+  const compareVersions = () => {
+    if (selectedVersions.length === 2) {
+      const [v1, v2] = [...selectedVersions].sort((a, b) => a - b) as [number, number];
+      compareVersionsMutation.mutate([v1, v2]);
     }
   };
 
@@ -221,9 +294,9 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
           </Button>
 
           {compareMode && selectedVersions.length === 2 && (
-            <Button onClick={compareVersions}>
+            <Button onClick={compareVersions} disabled={compareVersionsMutation.isPending}>
               <GitBranch className="h-4 w-4 mr-2" />
-              Compare Selected
+              {compareVersionsMutation.isPending ? "Comparing..." : "Compare Selected"}
             </Button>
           )}
         </div>
@@ -433,6 +506,104 @@ export default function DocumentVersions({ documentId, documentTitle }: Document
                   </Button>
                 )}
               </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Version Comparison Modal */}
+      {comparisonResult && (
+        <Dialog
+          open={true}
+          onOpenChange={() => {
+            setComparisonResult(null);
+            setComparedPair(null);
+          }}
+        >
+          <DialogContent className="max-w-4xl max-h-[80vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <GitCompare className="h-5 w-5" />
+                Version Comparison: v{comparisonResult.version1?.versionNumber ?? comparedPair?.[0]} vs v
+                {comparisonResult.version2?.versionNumber ?? comparedPair?.[1]}
+              </DialogTitle>
+              <DialogDescription>
+                {comparisonResult.version1?.title || `Version ${comparedPair?.[0]}`} compared with{" "}
+                {comparisonResult.version2?.title || `Version ${comparedPair?.[1]}`}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <Badge className="bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">
+                  +{comparisonResult.diff.added.length} Added
+                </Badge>
+                <Badge className="bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200">
+                  -{comparisonResult.diff.removed.length} Removed
+                </Badge>
+                <Badge className="bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">
+                  ~{comparisonResult.diff.modified.length} Modified
+                </Badge>
+              </div>
+
+              {comparisonResult.diff.added.length === 0 &&
+              comparisonResult.diff.removed.length === 0 &&
+              comparisonResult.diff.modified.length === 0 ? (
+                <div className="rounded-md border p-6 text-center text-sm text-muted-foreground">
+                  No textual differences found between these two versions.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {comparisonResult.diff.modified.length > 0 && (
+                    <div>
+                      <h4 className="font-medium text-sm mb-2">Modified Lines</h4>
+                      <div className="rounded-md border bg-amber-50/50 dark:bg-amber-950/30 p-3 space-y-2 max-h-60 overflow-y-auto">
+                        {comparisonResult.diff.modified.map((entry, idx) => (
+                          <pre key={`mod-${idx}`} className="text-xs whitespace-pre-wrap font-mono">
+                            {entry}
+                          </pre>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {comparisonResult.diff.added.length > 0 && (
+                    <div>
+                      <h4 className="font-medium text-sm mb-2 text-green-700 dark:text-green-300">
+                        Added Lines
+                      </h4>
+                      <div className="rounded-md border bg-green-50/50 dark:bg-green-950/30 p-3 space-y-1 max-h-60 overflow-y-auto">
+                        {comparisonResult.diff.added.map((line, idx) => (
+                          <pre
+                            key={`add-${idx}`}
+                            className="text-xs whitespace-pre-wrap font-mono text-green-800 dark:text-green-200"
+                          >
+                            + {line}
+                          </pre>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {comparisonResult.diff.removed.length > 0 && (
+                    <div>
+                      <h4 className="font-medium text-sm mb-2 text-red-700 dark:text-red-300">
+                        Removed Lines
+                      </h4>
+                      <div className="rounded-md border bg-red-50/50 dark:bg-red-950/30 p-3 space-y-1 max-h-60 overflow-y-auto">
+                        {comparisonResult.diff.removed.map((line, idx) => (
+                          <pre
+                            key={`rem-${idx}`}
+                            className="text-xs whitespace-pre-wrap font-mono text-red-800 dark:text-red-200"
+                          >
+                            - {line}
+                          </pre>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </DialogContent>
         </Dialog>

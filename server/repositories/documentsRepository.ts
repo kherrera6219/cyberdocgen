@@ -316,6 +316,10 @@ export function createDocumentsRepository(dbClient: typeof db) {
         ])
         .returning();
 
+      if (!document) {
+        throw new Error("Failed to create document");
+      }
+
       return {
         ...document,
         version: normalizeVersionNumber(document.version),
@@ -422,6 +426,9 @@ export function createDocumentsRepository(dbClient: typeof db) {
           createdBy: createdBy ?? "user-1",
         })
         .returning();
+      if (!version) {
+        throw new Error("Failed to create document version");
+      }
       return version;
     },
 

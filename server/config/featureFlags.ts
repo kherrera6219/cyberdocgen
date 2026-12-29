@@ -229,11 +229,11 @@ class FeatureFlagService {
       ...(organizationId ? this.orgOverrides.get(organizationId)?.keys() ?? [] : []),
     ]);
 
-    const result: Record<string, FeatureFlagEvaluation> = {};
+    const evaluated = new Map<string, FeatureFlagEvaluation>();
     for (const key of keys) {
-      result[key] = this.evaluate(key, organizationId);
+      evaluated.set(key, this.evaluate(key, organizationId));
     }
-    return result;
+    return Object.fromEntries(evaluated);
   }
 
   /**
@@ -275,11 +275,12 @@ export function maintenanceReadOnlyGuard(req: Request, _res: Response, next: Nex
   }
 
   // Always allow health/auth logout/admin feature-flag recovery paths
+  const fullPath = `${req.baseUrl || ''}${req.path}`;
   if (
-    req.path.startsWith('/api/admin/feature-flags') ||
-    req.path === '/api/logout' ||
-    req.path === '/api/auth/enterprise/logout' ||
-    req.path === '/api/auth/temp-logout'
+    fullPath.startsWith('/api/admin/feature-flags') ||
+    fullPath === '/api/logout' ||
+    fullPath === '/api/auth/enterprise/logout' ||
+    fullPath === '/api/auth/temp-logout'
   ) {
     return next();
   }

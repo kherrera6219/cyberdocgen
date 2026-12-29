@@ -47,15 +47,34 @@ function stripSqlComments(sql: string): string {
     .replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
+function normalizeSqlKeywords(sql: string): string {
+  return sql
+    .replace(/\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+/gi, "CREATE TABLE ")
+    .replace(/\bCREATE\s+TABLE\s+/gi, "CREATE TABLE ")
+    .replace(/\bALTER\s+TABLE\s+IF\s+EXISTS\s+/gi, "ALTER TABLE ")
+    .replace(/\bALTER\s+TABLE\s+/gi, "ALTER TABLE ")
+    .replace(/\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+/gi, "ADD COLUMN ")
+    .replace(/\bADD\s+IF\s+NOT\s+EXISTS\s+/gi, "ADD COLUMN ")
+    .replace(/\bADD\s+COLUMN\s+/gi, "ADD COLUMN ")
+    .replace(/\bADD\s+(?!(?:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK)\b)/gi, "ADD COLUMN ")
+    .replace(/\bCREATE\s+UNIQUE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+UNIQUE\s+INDEX\s+CONCURRENTLY\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+UNIQUE\s+INDEX\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+INDEX\s+CONCURRENTLY\s+/gi, "CREATE INDEX ")
+    .replace(/\bCREATE\s+INDEX\s+/gi, "CREATE INDEX ");
+}
+
 function extractTablesAndColumns(sqlStatements: string[]): Map<string, Set<string>> {
   const schema = new Map<string, Set<string>>();
 
   for (const rawSql of sqlStatements) {
-    const sql = stripSqlComments(rawSql);
+    const sql = normalizeSqlKeywords(stripSqlComments(rawSql));
 
-    // 1. Parse CREATE TABLE [IF NOT EXISTS] "table" ( ... );
-    const createTableRegex =
-      /CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+("?[\w.-]+"?)\s*\(([\s\S]*?)\)\s*;/gi;
+    // 1. Parse CREATE TABLE "table" ( ... );
+    const createTableRegex = /CREATE TABLE ("?[\w.-]+"?)\s*\(([\s\S]*?)\)\s*;/gi;
     let match: RegExpExecArray | null;
     while ((match = createTableRegex.exec(sql)) !== null) {
       const tableName = normalizeIdentifier(match[1]);
@@ -78,9 +97,8 @@ function extractTablesAndColumns(sqlStatements: string[]): Map<string, Set<strin
       }
     }
 
-    // 2. Parse ALTER TABLE "table" ADD [COLUMN] [IF NOT EXISTS] "col" <type>
-    const alterAddColumnRegex =
-      /ALTER\s+TABLE(?:\s+IF\s+EXISTS)?\s+("?[\w.-]+"?)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b|PRIMARY\b|FOREIGN\b|UNIQUE\b|CHECK\b)("?[a-zA-Z_][\w$]*"?)\s+[a-zA-Z]/gi;
+    // 2. Parse ALTER TABLE "table" ADD COLUMN "col" <type>
+    const alterAddColumnRegex = /ALTER TABLE ("?[\w.-]+"?)\s+ADD COLUMN ("?[a-zA-Z_][\w$]*"?)\s+[a-zA-Z]/gi;
     while ((match = alterAddColumnRegex.exec(sql)) !== null) {
       const tableName = normalizeIdentifier(match[1]);
       const colName = normalizeIdentifier(match[2]);
@@ -96,11 +114,10 @@ function extractTablesAndColumns(sqlStatements: string[]): Map<string, Set<strin
 
 function extractIndexNames(sqlStatements: string[]): string[] {
   const indexes = new Set<string>();
-  const createIndexRegex =
-    /CREATE\s+(?:UNIQUE\s+)?INDEX(?:\s+CONCURRENTLY)?(?:\s+IF\s+NOT\s+EXISTS)?\s+("?[\w.-]+"?)\s+ON\b/gi;
+  const createIndexRegex = /CREATE INDEX ("?[\w.-]+"?)\s+ON\b/gi;
 
   for (const rawSql of sqlStatements) {
-    const sql = stripSqlComments(rawSql);
+    const sql = normalizeSqlKeywords(stripSqlComments(rawSql));
     let match: RegExpExecArray | null;
     while ((match = createIndexRegex.exec(sql)) !== null) {
       indexes.add(normalizeIdentifier(match[1]));

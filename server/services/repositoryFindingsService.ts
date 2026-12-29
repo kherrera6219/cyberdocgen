@@ -22,11 +22,10 @@ import {
   type InsertRepositoryFinding,
   type RepositoryFinding,
   type InsertRepositoryTask,
-  type RepositoryTask,
 } from '@shared/schema';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { logger } from '../utils/logger';
-import { AppError, NotFoundError, ValidationError } from '../utils/errorHandling';
+import { AppError, NotFoundError } from '../utils/errorHandling';
 import { auditService } from './auditService';
 import type { ControlFinding } from './controlMappingService';
 
@@ -453,11 +452,13 @@ ${(finding.evidenceReferences ?? []).map((ref: any) => `- ${ref.filePath}`).join
         findingId: finding.id,
         controlId: finding.controlId,
         priority,
+        triggeredBy: userId,
       });
 
     } catch (error) {
       logger.warn('Failed to create task from finding', {
         findingId: finding.id,
+        triggeredBy: userId,
         error: error instanceof Error ? error.message : String(error),
       });
       // Don't throw - task creation failure shouldn't block finding creation
@@ -486,8 +487,16 @@ ${(finding.evidenceReferences ?? []).map((ref: any) => `- ${ref.filePath}`).join
       }
 
       // Delete findings (cascade will handle tasks)
-      const result = await db.delete(repositoryFindings)
+      const deleteQuery = db
+        .delete(repositoryFindings)
         .where(eq(repositoryFindings.snapshotId, snapshotId));
+      const deletedRows =
+        deleteQuery && typeof (deleteQuery as { returning?: unknown }).returning === 'function'
+          ? await deleteQuery.returning({ id: repositoryFindings.id })
+          : await deleteQuery;
+      const deletedCount = Array.isArray(deletedRows)
+        ? deletedRows.length
+        : ((deletedRows as { rowCount?: number } | undefined)?.rowCount ?? 0);
 
       // Audit log
       await auditService.logAction({
@@ -499,12 +508,14 @@ ${(finding.evidenceReferences ?? []).map((ref: any) => `- ${ref.filePath}`).join
         ipAddress: 'system',
         metadata: {
           operation: 'bulk_delete',
+          deletedCount,
         },
       });
 
       logger.info('Deleted snapshot findings', {
         snapshotId,
         organizationId,
+        deletedCount,
       });
 
     } catch (error) {

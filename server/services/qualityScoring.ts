@@ -301,9 +301,9 @@ Focus on high-impact, practical improvements.`;
    */
   async benchmarkDocument(
     qualityScore: number,
-    framework: string,
-    industry: string,
-    documentType: string
+    _framework: string,
+    _industry: string,
+    _documentType: string
   ): Promise<{
     industryAverage: number;
     topQuartile: number;
@@ -338,7 +338,7 @@ Focus on high-impact, practical improvements.`;
    * Track quality trends over time
    */
   async trackQualityTrends(
-    documentId: string,
+    _documentId: string,
     currentScore: number,
     historicalScores: { date: Date; score: number }[]
   ): Promise<{
@@ -375,7 +375,7 @@ Focus on high-impact, practical improvements.`;
   /**
    * Parse quality analysis text when JSON parsing fails
    */
-  private parseQualityAnalysis(text: string, framework: string): QualityScoreResult {
+  private parseQualityAnalysis(text: string, _framework: string): QualityScoreResult {
     // Extract score from text
     const scoreMatch = text.match(/score.*?(\d+)/i);
     const overallScore = scoreMatch ? parseInt(scoreMatch[1]) : 75;

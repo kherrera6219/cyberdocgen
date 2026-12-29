@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Separator } from "@/components/ui/separator";
 import { Palette, Moon, Globe, Clock, Layout, FileText } from "lucide-react";
-import type { ProfileData } from "@/pages/profile-settings";
+import type { ProfileData } from "./types";
 
 const preferencesFormSchema = z.object({
   theme: z.enum(["light", "dark", "system"]),

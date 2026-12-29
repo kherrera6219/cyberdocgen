@@ -1,9 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { isAuthenticated } from '../replitAuth';
-import { db } from '../db';
-import { documents, documentApprovals, gapAnalysisReports, companyProfiles } from '@shared/schema';
-import { eq, desc, count, and, isNull } from 'drizzle-orm';
+import { auditorRepository } from '../repositories/auditorRepository';
 import { secureHandler, validateInput, ValidationError } from '../utils/errorHandling';
 import { type MultiTenantRequest, requireOrganization } from '../middleware/multiTenant';
 
@@ -85,33 +83,13 @@ export function registerAuditorRoutes(app: Router) {
       const { status, framework } = validated;
       const organizationId = req.organizationId!;
 
-      const conditions = [
-        eq(companyProfiles.organizationId, organizationId),
-        isNull(documents.deletedAt),
-      ];
-      if (status) {
-        conditions.push(eq(documents.status, status));
-      }
-      if (framework) {
-        conditions.push(eq(documents.framework, framework));
-      }
-
-      const documentsList = await db
-        .select({ documents })
-        .from(documents)
-        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(and(...conditions))
-        .orderBy(desc(documents.updatedAt))
-        .limit(limit)
-        .offset(offset)
-        .then((results) => results.map((r) => r.documents));
-
-      const totalRows = await db
-        .select({ total: count() })
-        .from(documents)
-        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(and(...conditions));
-      const total = Number(totalRows[0]?.total ?? 0);
+      const { documents: documentsList, total } = await auditorRepository.listDocuments({
+        organizationId,
+        limit,
+        offset,
+        status,
+        framework,
+      });
 
       res.json({
         success: true,
@@ -145,42 +123,8 @@ export function registerAuditorRoutes(app: Router) {
   router.get('/overview', isAuthenticated, requireOrganization, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
     const organizationId = req.organizationId!;
 
-    const documentStats = await db
-      .select({
-        status: documents.status,
-        count: count(),
-      })
-      .from(documents)
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
-      .groupBy(documents.status);
-
-    const approvalStats = await db
-      .select({
-        status: documentApprovals.status,
-        count: count(),
-      })
-      .from(documentApprovals)
-      .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
-      .groupBy(documentApprovals.status);
-
-    const gapReportRows = await db
-      .select({ gapReportsCount: count() })
-      .from(gapAnalysisReports)
-      .where(eq(gapAnalysisReports.organizationId, organizationId));
-    const gapReportsCount = Number(gapReportRows[0]?.gapReportsCount ?? 0);
-
-    const frameworkStats = await db
-      .select({
-        framework: documents.framework,
-        count: count(),
-      })
-      .from(documents)
-      .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-      .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
-      .groupBy(documents.framework);
+    const { documentStats, approvalStats, gapReportsCount, frameworkStats } =
+      await auditorRepository.getOverviewData(organizationId);
 
     const totalDocs = documentStats.reduce((sum, stat) => sum + stat.count, 0);
     const approvedDocs = documentStats.find((s) => s.status === 'approved')?.count || 0;
@@ -226,30 +170,15 @@ export function registerAuditorRoutes(app: Router) {
       const framework = validated.framework;
       const organizationId = req.organizationId!;
 
-      const docConditions = [
-        eq(companyProfiles.organizationId, organizationId),
-        isNull(documents.deletedAt),
-      ];
-      if (framework) {
-        docConditions.push(eq(documents.framework, framework));
+      const { allDocuments, allApprovals } = await auditorRepository.getExportData(
+        organizationId,
+        framework
+      );
+
+      const statusCounts = new Map<string, number>();
+      for (const doc of allDocuments) {
+        statusCounts.set(doc.status, (statusCounts.get(doc.status) ?? 0) + 1);
       }
-
-      const allDocuments = await db
-        .select({ documents })
-        .from(documents)
-        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(and(...docConditions))
-        .orderBy(desc(documents.updatedAt))
-        .then((results) => results.map((r) => r.documents));
-
-      const allApprovals = await db
-        .select({ document_approvals: documentApprovals })
-        .from(documentApprovals)
-        .innerJoin(documents, eq(documentApprovals.documentId, documents.id))
-        .innerJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-        .where(and(eq(companyProfiles.organizationId, organizationId), isNull(documents.deletedAt)))
-        .orderBy(desc(documentApprovals.createdAt))
-        .then((results) => results.map((r) => r.document_approvals));
 
       const exportData = {
         exportDate: new Date().toISOString(),
@@ -259,10 +188,7 @@ export function registerAuditorRoutes(app: Router) {
         summary: {
           totalDocuments: allDocuments.length,
           totalApprovals: allApprovals.length,
-          documentsByStatus: allDocuments.reduce((acc, doc) => {
-            acc[doc.status] = (acc[doc.status] || 0) + 1;
-            return acc;
-          }, {} as Record<string, number>),
+          documentsByStatus: Object.fromEntries(statusCounts),
         },
       };
 

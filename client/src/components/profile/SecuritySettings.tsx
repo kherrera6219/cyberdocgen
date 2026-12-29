@@ -8,7 +8,7 @@ import { useLocation } from "wouter";
 import { apiRequest, clearCsrfTokenCache, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { formatLocalDate, formatLocalDateTime } from "@/i18n";
-import type { ProfileData } from "@/pages/profile-settings";
+import type { ProfileData } from "./types";
 
 interface SecuritySettingsProps {
   profile?: ProfileData;

@@ -3,8 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { 
-  Shield, FileText, Users, BarChart3, Clock, Award, ArrowRight,
-  Zap, Lock, Bot, CheckCircle, Upload, Eye, RefreshCw, Bell, Workflow,
+  Shield, Users, BarChart3, Clock, ArrowRight,
+  Zap, Bot, CheckCircle, Upload, Eye, RefreshCw, Bell, Workflow,
   Database, Cloud, Settings, GitBranch, Brain, Sparkles, Cpu
 } from "lucide-react";
 import { PublicFooter, PublicHeader } from "@/components/layout/PublicHeader";

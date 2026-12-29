@@ -63,8 +63,7 @@ function fileContainsAll(filePath: string, patterns: string[]): boolean {
 }
 
 function isEnabledFlag(name: string): boolean {
-   
-  const value = process.env[name];
+  const value = new Map(Object.entries(process.env)).get(name);
   if (!value) {
     return false;
   }
@@ -79,18 +78,18 @@ function isSemver(version: string): boolean {
 }
 
 function getEnvValueInsensitive(name: string): string | undefined {
-   
-  const direct = process.env[name];
+  const envMap = new Map(Object.entries(process.env));
+  const direct = envMap.get(name);
   if (typeof direct === 'string') {
     return direct;
   }
 
-  const upper = process.env[name.toUpperCase()];
+  const upper = envMap.get(name.toUpperCase());
   if (typeof upper === 'string') {
     return upper;
   }
 
-  const lower = process.env[name.toLowerCase()];
+  const lower = envMap.get(name.toLowerCase());
   if (typeof lower === 'string') {
     return lower;
   }

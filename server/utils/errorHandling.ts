@@ -379,7 +379,13 @@ export function validateInput<T extends ZodSchema>(
       const existingValidated = (res.locals.validated && typeof res.locals.validated === 'object')
         ? (res.locals.validated as Record<string, unknown>)
         : {};
-      existingValidated[source] = parsed;
+      if (source === 'body') {
+        existingValidated.body = parsed;
+      } else if (source === 'query') {
+        existingValidated.query = parsed;
+      } else {
+        existingValidated.params = parsed;
+      }
       res.locals.validated = existingValidated;
 
       if (source === 'body') {

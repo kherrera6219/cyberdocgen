@@ -417,28 +417,56 @@ export class DocumentTemplateService {
       }
     }
 
-    // Step 5: Add metadata if requested
-    if (includeMetadata) {
-      const wordCount = content.split(/\s+/).filter(w => w.length > 0).length;
-      const sectionCount = (content.match(/^##?\s/gm) || []).length;
+    // Step 5: Compute metadata & optional TOC before formatting output
+    const wordCount = content.split(/\s+/).filter(w => w.length > 0).length;
+    const sectionCount = (content.match(/^##?\s/gm) || []).length;
 
-      // Step 6: Add table of contents if requested
-      if (includeToc) {
-        const headings = content.match(/^#{1,3}\s.+$/gm) || [];
-        if (headings.length > 0) {
-          const toc = headings.map(h => {
-            const level = (h.match(/^#+/) || [''])[0].length;
-            const text = h.replace(/^#+\s*/, '');
-            const indent = '  '.repeat(level - 1);
-            const anchor = text.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-            return `${indent}- [${text}](#${anchor})`;
-          }).join('\n');
-          content = `## Table of Contents\n\n${toc}\n\n---\n\n${content}`;
-        }
+    if (includeToc) {
+      const headings = content.match(/^#{1,3}\s.+$/gm) || [];
+      if (headings.length > 0) {
+        const toc = headings.map(h => {
+          const level = (h.match(/^#+/) || [''])[0].length;
+          const text = h.replace(/^#+\s*/, '');
+          const indent = '  '.repeat(level - 1);
+          const anchor = text.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+          return `${indent}- [${text}](#${anchor})`;
+        }).join('\n');
+        content = `## Table of Contents\n\n${toc}\n\n---\n\n${content}`;
       }
+    }
 
-      this.logTemplateUsage(templateId, template.framework);
+    // Step 6: Respect requested outputFormat (MED-05)
+    if (outputFormat === 'html') {
+      const escapeHtmlText = (raw: string) =>
+        raw
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      const renderedHtmlBody = escapeHtmlText(content)
+        .split(/\r?\n/)
+        .map((line) => {
+          const h3 = line.match(/^###\s+(.+)$/);
+          if (h3) return `<h3>${h3[1]}</h3>`;
+          const h2 = line.match(/^##\s+(.+)$/);
+          if (h2) return `<h2>${h2[1]}</h2>`;
+          const h1 = line.match(/^#\s+(.+)$/);
+          if (h1) return `<h1>${h1[1]}</h1>`;
+          return line ? `<p>${line}</p>` : '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      content = `<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="UTF-8"><title>${escapeHtmlText(template.title)}</title></head>\n<body>\n${renderedHtmlBody}\n</body>\n</html>`;
+    } else if (outputFormat === 'pdf') {
+      warnings.push(
+        "Requested outputFormat 'pdf' returns markdown source from template generation; use POST /api/export-document with format='pdf' to render binary PDF bytes."
+      );
+    }
 
+    this.logTemplateUsage(templateId, template.framework);
+
+    if (includeMetadata) {
       return {
         success: true,
         templateId,
@@ -454,8 +482,6 @@ export class DocumentTemplateService {
         warnings: warnings.length > 0 ? warnings : undefined
       };
     }
-
-    this.logTemplateUsage(templateId, template.framework);
 
     return {
       success: true,

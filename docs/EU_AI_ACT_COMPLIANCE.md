@@ -99,9 +99,9 @@ CyberDocGen does **not** meet GPAI systemic risk thresholds:
 
 | Provider | Model | EU AI Act Compliance | Documentation |
 |----------|-------|---------------------|---------------|
-| OpenAI | GPT-5.4 | Compliant | [Link to docs] |
-| Anthropic | Claude Sonnet 4.6 | Compliant | [Link to docs] |
-| Google | Gemini 3.1 Pro Preview | Compliant | [Link to docs] |
+| OpenAI | GPT-5.4 / GPT-5-mini | Compliant | [MODEL_CARDS.md](MODEL_CARDS.md) |
+| Anthropic | Claude Sonnet 4.6 / Claude Opus 4.6 | Compliant | [MODEL_CARDS.md](MODEL_CARDS.md) |
+| Google | Gemini 2.5 Pro / Gemini 2.5 Flash | Compliant | [MODEL_CARDS.md](MODEL_CARDS.md) |
 
 **All AI providers are US-based with EU data processing agreements.**
 

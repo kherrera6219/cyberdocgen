@@ -229,8 +229,8 @@ Generate ONLY the updated policy document in Markdown. Do not include any meta-e
     const maxLines = Math.max(lines1.length, lines2.length);
 
     for (let i = 0; i < maxLines; i++) {
-      const line1 = lines1[i];
-      const line2 = lines2[i];
+      const line1 = lines1.at(i);
+      const line2 = lines2.at(i);
 
       if (line1 === undefined && line2 !== undefined) {
         added.push(line2);

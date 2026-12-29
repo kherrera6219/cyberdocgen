@@ -240,7 +240,7 @@ export class ControlMappingService {
     if (frameworkUpper === 'SOC2') {
       // Map to CC6.1 (Authentication)
       findings.push({
-        controlId: 'CC6.1',
+        controlId: SOC2_MAPPINGS.authentication.controlId,
         framework: 'SOC2',
         status: 'partial', // Needs human verification
         confidenceLevel: signal.confidence,
@@ -248,6 +248,7 @@ export class ControlMappingService {
         summary: `${signal.type.toUpperCase()} authentication detected`,
         details: {
           authType: signal.type,
+          controlTitle: SOC2_MAPPINGS.authentication.title,
           filesWithEvidence: signal.files.length,
           implementationDetails: signal.details,
         },
@@ -264,13 +265,14 @@ export class ControlMappingService {
       // If MFA, also map to CC6.2
       if (signal.type === 'mfa') {
         findings.push({
-          controlId: 'CC6.2',
+          controlId: SOC2_MAPPINGS.mfa.controlId,
           framework: 'SOC2',
           status: 'partial',
           confidenceLevel: signal.confidence,
           signalType: 'mfa',
           summary: 'Multi-factor authentication implementation detected',
           details: {
+            controlTitle: SOC2_MAPPINGS.mfa.title,
             filesWithEvidence: signal.files.length,
           },
           evidenceReferences: signal.files.map(f => ({
@@ -285,7 +287,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'ISO27001') {
       findings.push({
-        controlId: 'A.9.2.1',
+        controlId: ISO27001_MAPPINGS.authentication.controlId,
         framework: 'ISO27001',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -293,6 +295,7 @@ export class ControlMappingService {
         summary: `User authentication mechanism detected (${signal.type})`,
         details: {
           authType: signal.type,
+          controlTitle: ISO27001_MAPPINGS.authentication.title,
           filesWithEvidence: signal.files.length,
         },
         evidenceReferences: signal.files.map(f => ({
@@ -306,7 +309,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'NIST' || frameworkUpper === 'NIST80053') {
       findings.push({
-        controlId: 'IA-2',
+        controlId: NIST_MAPPINGS.authentication.controlId,
         framework: 'NIST80053',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -314,7 +317,7 @@ export class ControlMappingService {
         summary: `User identification and authentication detected`,
         details: {
           authType: signal.type,
-          controlFamily: 'IA',
+          controlFamily: NIST_MAPPINGS.authentication.family,
         },
         evidenceReferences: signal.files.map(f => ({
           filePath: f.path,
@@ -326,13 +329,13 @@ export class ControlMappingService {
 
       if (signal.type === 'mfa') {
         findings.push({
-          controlId: 'IA-2(1)',
+          controlId: NIST_MAPPINGS.mfa.controlId,
           framework: 'NIST80053',
           status: 'partial',
           confidenceLevel: signal.confidence,
           signalType: 'mfa',
           summary: 'Multi-factor authentication detected',
-          details: { controlFamily: 'IA' },
+          details: { controlFamily: NIST_MAPPINGS.mfa.family },
           evidenceReferences: signal.files.map(f => ({
             filePath: f.path,
             snippet: f.evidence,
@@ -354,7 +357,12 @@ export class ControlMappingService {
     const frameworkUpper = framework.toUpperCase();
 
     if (frameworkUpper === 'SOC2') {
-      const controlId = signal.type === 'at_rest' ? 'CC6.6' : signal.type === 'in_transit' ? 'CC6.7' : 'CC6.1';
+      const controlId =
+        signal.type === 'at_rest'
+          ? SOC2_MAPPINGS.encryption_at_rest.controlId
+          : signal.type === 'in_transit'
+            ? SOC2_MAPPINGS.encryption_in_transit.controlId
+            : SOC2_MAPPINGS.authentication.controlId;
       
       findings.push({
         controlId,
@@ -379,7 +387,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'ISO27001') {
       findings.push({
-        controlId: 'A.10.1.1',
+        controlId: ISO27001_MAPPINGS.encryption.controlId,
         framework: 'ISO27001',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -399,7 +407,12 @@ export class ControlMappingService {
     }
 
     if (frameworkUpper === 'NIST' || frameworkUpper === 'NIST80053') {
-      const controlId = signal.type === 'at_rest' ? 'SC-28' : signal.type === 'in_transit' ? 'SC-8' : 'SC-13';
+      const controlId =
+        signal.type === 'at_rest'
+          ? NIST_MAPPINGS.encryption_at_rest.controlId
+          : signal.type === 'in_transit'
+            ? NIST_MAPPINGS.encryption_in_transit.controlId
+            : 'SC-13';
       
       findings.push({
         controlId,
@@ -410,7 +423,7 @@ export class ControlMappingService {
         summary: `Cryptographic protection ${signal.type.replace('_', ' ')} detected`,
         details: {
           encryptionType: signal.type,
-          controlFamily: 'SC',
+          controlFamily: NIST_MAPPINGS.encryption_at_rest.family,
         },
         evidenceReferences: signal.files.map(f => ({
           filePath: f.path,
@@ -432,7 +445,10 @@ export class ControlMappingService {
     const frameworkUpper = framework.toUpperCase();
 
     if (frameworkUpper === 'SOC2') {
-      const controlId = signal.type === 'audit' ? 'CC7.3' : 'CC7.2';
+      const controlId =
+        signal.type === 'audit'
+          ? SOC2_MAPPINGS.audit_trail.controlId
+          : SOC2_MAPPINGS.logging.controlId;
       
       findings.push({
         controlId,
@@ -457,7 +473,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'ISO27001') {
       findings.push({
-        controlId: 'A.12.4.1',
+        controlId: ISO27001_MAPPINGS.logging.controlId,
         framework: 'ISO27001',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -477,7 +493,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'NIST' || frameworkUpper === 'NIST80053') {
       findings.push({
-        controlId: 'AU-2',
+        controlId: NIST_MAPPINGS.audit_logging.controlId,
         framework: 'NIST80053',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -485,7 +501,7 @@ export class ControlMappingService {
         summary: 'Audit event logging detected',
         details: {
           loggingType: signal.type,
-          controlFamily: 'AU',
+          controlFamily: NIST_MAPPINGS.audit_logging.family,
         },
         evidenceReferences: signal.files.map(f => ({
           filePath: f.path,
@@ -508,7 +524,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'SOC2') {
       findings.push({
-        controlId: 'CC6.3',
+        controlId: SOC2_MAPPINGS.rbac.controlId,
         framework: 'SOC2',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -529,7 +545,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'ISO27001') {
       findings.push({
-        controlId: 'A.9.4.1',
+        controlId: ISO27001_MAPPINGS.access_control.controlId,
         framework: 'ISO27001',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -549,7 +565,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'NIST' || frameworkUpper === 'NIST80053') {
       findings.push({
-        controlId: 'AC-3',
+        controlId: NIST_MAPPINGS.access_control.controlId,
         framework: 'NIST80053',
         status: 'partial',
         confidenceLevel: signal.confidence,
@@ -557,7 +573,7 @@ export class ControlMappingService {
         summary: 'Access enforcement mechanism detected',
         details: {
           accessControlType: signal.type,
-          controlFamily: 'AC',
+          controlFamily: NIST_MAPPINGS.access_control.family,
         },
         evidenceReferences: signal.files.map(f => ({
           filePath: f.path,
@@ -582,7 +598,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'SOC2') {
       findings.push({
-        controlId: 'CC8.1',
+        controlId: SOC2_MAPPINGS.cicd.controlId,
         framework: 'SOC2',
         status,
         confidenceLevel: signal.confidence,
@@ -607,7 +623,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'ISO27001') {
       findings.push({
-        controlId: 'A.14.2.2',
+        controlId: ISO27001_MAPPINGS.change_management.controlId,
         framework: 'ISO27001',
         status,
         confidenceLevel: signal.confidence,
@@ -627,7 +643,7 @@ export class ControlMappingService {
 
     if (frameworkUpper === 'NIST' || frameworkUpper === 'NIST80053') {
       findings.push({
-        controlId: 'CM-3',
+        controlId: NIST_MAPPINGS.change_management.controlId,
         framework: 'NIST80053',
         status,
         confidenceLevel: signal.confidence,
@@ -635,7 +651,7 @@ export class ControlMappingService {
         summary: 'Configuration change control detected',
         details: {
           cicdType: signal.type,
-          controlFamily: 'CM',
+          controlFamily: NIST_MAPPINGS.change_management.family,
         },
         evidenceReferences: signal.files.map(f => ({
           filePath: f.path,

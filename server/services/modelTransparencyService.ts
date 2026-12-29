@@ -404,6 +404,7 @@ class ModelTransparencyService {
         logger.error("Failed to initialize default model card", {
           modelProvider: card.modelProvider,
           modelName: card.modelName,
+          error: error instanceof Error ? error.message : String(error),
         });
       }
     }

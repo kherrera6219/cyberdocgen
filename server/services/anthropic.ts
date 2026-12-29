@@ -1,4 +1,3 @@
-import Anthropic from '@anthropic-ai/sdk';
 import { type CompanyProfile, type RepositoryFinding } from "@shared/schema";
 import { logger } from "../utils/logger";
 import { getAnthropicClient } from "./aiClients";

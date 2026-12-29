@@ -14,12 +14,12 @@ export enum LogLevel {
   DEBUG = "debug",
 }
 
-const LOG_LEVEL_WEIGHT: Record<LogLevel, number> = {
-  [LogLevel.ERROR]: 0,
-  [LogLevel.WARN]: 1,
-  [LogLevel.INFO]: 2,
-  [LogLevel.DEBUG]: 3,
-};
+const LOG_LEVEL_WEIGHT = new Map<LogLevel, number>([
+  [LogLevel.ERROR, 0],
+  [LogLevel.WARN, 1],
+  [LogLevel.INFO, 2],
+  [LogLevel.DEBUG, 3],
+]);
 
 function getEffectiveLogLevel(): LogLevel {
   const envLevel = process.env.LOG_LEVEL?.toLowerCase();
@@ -122,7 +122,7 @@ class Logger {
   private emit(level: LogLevel, message: string, meta?: unknown, req?: Request): void {
     try {
       const effectiveLevel = getEffectiveLogLevel();
-      if (LOG_LEVEL_WEIGHT[level] > LOG_LEVEL_WEIGHT[effectiveLevel]) {
+      if ((LOG_LEVEL_WEIGHT.get(level) ?? 0) > (LOG_LEVEL_WEIGHT.get(effectiveLevel) ?? 0)) {
         return;
       }
 

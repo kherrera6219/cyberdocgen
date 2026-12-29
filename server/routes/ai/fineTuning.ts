@@ -86,7 +86,8 @@ export function registerFineTuningRoutes(router: Router) {
     const generatedContent = await service.generateOptimizedDocument(
       configId || `default-${context.industry}`,
       documentType,
-      context
+      context,
+      organizationId
     );
 
     await auditService.logAudit({

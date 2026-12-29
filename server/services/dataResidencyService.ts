@@ -6,7 +6,7 @@
 import { db } from "../db";
 import { dataResidencyPolicies } from "../../shared/schema";
 import { logger } from "../utils/logger";
-import { AppError } from "../utils/errorHandling";
+import { AppError, NotFoundError } from "../utils/errorHandling";
 import { eq, and } from "drizzle-orm";
 import { isTestEnvironment } from "../repositories/utils";
 
@@ -231,13 +231,21 @@ export class DataResidencyService {
           )
         : eq(dataResidencyPolicies.id, policyId);
 
-      await db
+      const updated = await db
         .update(dataResidencyPolicies)
         .set({ status, updatedAt: new Date() })
-        .where(whereClause);
+        .where(whereClause)
+        .returning({ id: dataResidencyPolicies.id });
+
+      if (!Array.isArray(updated) || updated.length === 0) {
+        throw new NotFoundError("Data residency policy not found");
+      }
 
       logger.info("Data residency policy status updated", { policyId, organizationId, status });
     } catch (error: any) {
+      if (error instanceof AppError) {
+        throw error;
+      }
       logger.error("Failed to update policy status", {
         error: error.message,
         policyId,
@@ -264,13 +272,21 @@ export class DataResidencyService {
           )
         : eq(dataResidencyPolicies.id, policyId);
 
-      await db
+      const updated = await db
         .update(dataResidencyPolicies)
         .set({ validatedAt: new Date(), updatedAt: new Date() })
-        .where(whereClause);
+        .where(whereClause)
+        .returning({ id: dataResidencyPolicies.id });
+
+      if (!Array.isArray(updated) || updated.length === 0) {
+        throw new NotFoundError("Data residency policy not found");
+      }
 
       logger.info("Data residency policy marked as validated", { policyId, organizationId });
     } catch (error: any) {
+      if (error instanceof AppError) {
+        throw error;
+      }
       logger.error("Failed to mark policy as validated", {
         error: error.message,
         policyId,
@@ -292,6 +308,9 @@ export class DataResidencyService {
       await this.updatePolicyStatus(policyId, "inactive", organizationId);
       logger.info("Data residency policy deactivated", { policyId, organizationId });
     } catch (error: any) {
+      if (error instanceof AppError) {
+        throw error;
+      }
       logger.error("Failed to delete policy", {
         error: error.message,
         policyId,

@@ -4,7 +4,7 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card';
 import { Alert, AlertDescription } from '../ui/alert';
-import { Loader2, Shield, Smartphone, Key } from 'lucide-react';
+import { Loader2, Shield, Smartphone } from 'lucide-react';
 
 interface MFAVerificationProps {
   method: 'totp' | 'sms';

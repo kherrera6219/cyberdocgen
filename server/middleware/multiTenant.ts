@@ -100,8 +100,11 @@ export async function extractOrganizationContext(
       req.organizationId = matchedOrg.organizationId;
       req.organizationRole = matchedOrg.role;
     } else if (userOrgs.length > 0) {
-      req.organizationId = userOrgs[0].organizationId;
-      req.organizationRole = userOrgs[0].role;
+      const primaryOrg = userOrgs[0];
+      if (primaryOrg) {
+        req.organizationId = primaryOrg.organizationId;
+        req.organizationRole = primaryOrg.role;
+      }
     }
 
     updateRequestContext({

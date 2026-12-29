@@ -1,6 +1,10 @@
 import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
+import { eq, and } from 'drizzle-orm';
+import { organizationFineTuning } from '@shared/schema';
+import { db } from '../db';
 import { logger } from '../utils/logger';
+import { ForbiddenError } from '../utils/errorHandling';
 import { getOpenAIClient, getAnthropicClient } from './aiClients';
 
 // Industry-specific configuration types
@@ -36,6 +40,7 @@ export interface FineTuningRequest {
 
 export interface FineTuningResult {
   configId: string;
+  organizationId?: string;
   industryId: string;
   status: 'pending' | 'processing' | 'complete' | 'failed';
   customPrompts: Record<string, string>;
@@ -181,6 +186,7 @@ export class AIFineTuningService {
 
       const result: FineTuningResult = {
         configId: `${request.organizationId}-${request.industryId}-${Date.now()}`,
+        organizationId: request.organizationId,
         industryId: request.industryId,
         status: 'complete',
         customPrompts,
@@ -204,17 +210,66 @@ export class AIFineTuningService {
   }
 
   /**
-   * Generate industry-optimized document using custom configuration
+   * Generate industry-optimized document using custom configuration (BE-M08: tenant-isolated lookup).
    */
   async generateOptimizedDocument(
     configId: string,
     documentType: string,
-    context: Record<string, any>
+    context: Record<string, any>,
+    organizationId?: string
   ): Promise<string> {
     try {
-      const storedConfig = AIFineTuningService.customConfigurations.get(configId);
+      let storedConfig: FineTuningResult | undefined;
+
+      // 1. Check in-memory cache with strict organizationId tenant isolation
+      const cachedConfig = AIFineTuningService.customConfigurations.get(configId);
+      if (cachedConfig) {
+        if (organizationId && cachedConfig.organizationId && cachedConfig.organizationId !== organizationId) {
+          throw new ForbiddenError('Access denied to fine-tuning configuration');
+        }
+        storedConfig = cachedConfig;
+      }
+
+      // 2. Fall back to DB lookup in organization_fine_tuning strictly scoped by organizationId
+      if (!storedConfig && organizationId && !configId.startsWith('default-') && typeof (db as any)?.select === 'function') {
+        try {
+          const [dbRow] = await db
+            .select()
+            .from(organizationFineTuning)
+            .where(
+              and(
+                eq(organizationFineTuning.configId, configId),
+                eq(organizationFineTuning.organizationId, organizationId)
+              )
+            )
+            .limit(1);
+
+          if (dbRow) {
+            storedConfig = {
+              configId: dbRow.configId,
+              organizationId: dbRow.organizationId,
+              industryId: dbRow.industryId,
+              status: (dbRow.status as FineTuningResult['status']) || 'complete',
+              customPrompts: (dbRow.customPrompts as Record<string, string>) || {},
+              modelSettings: (dbRow.modelSettings as Record<string, any>) || {},
+              accuracy: Number(dbRow.accuracy ?? 0.85),
+              lastUpdated: dbRow.updatedAt ?? new Date(),
+            };
+          }
+        } catch (dbErr) {
+          logger.debug?.('organization_fine_tuning lookup unavailable; falling back to industry defaults', {
+            configId,
+            organizationId,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+        }
+      }
+
       if (!storedConfig) {
-        logger.warn('Custom configuration not found, falling back to industry defaults', { configId });
+        logger.warn('Custom configuration not found, falling back to industry defaults', {
+          configId,
+          organizationId,
+        });
       }
 
       const industryConfig = this.getIndustryConfiguration(storedConfig?.industryId || context.industry || 'technology');

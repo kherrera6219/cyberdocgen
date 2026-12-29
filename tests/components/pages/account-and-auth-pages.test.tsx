@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ForgotPassword from "../../../client/src/pages/forgot-password";
 import ResetPassword from "../../../client/src/pages/reset-password";
@@ -121,12 +121,70 @@ describe("Account and auth page coverage", () => {
 
   it("renders export center and not-found pages", async () => {
     const user = userEvent.setup();
+    apiRequestMock.mockResolvedValueOnce({
+      data: [
+        {
+          id: "doc-1",
+          title: "SOC 2 Access Policy",
+          framework: "SOC 2",
+          content: "# Access Policy\nAll access is least-privilege.",
+        },
+      ],
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/csrf-token")) {
+        return new Response(JSON.stringify({ csrfToken: "test-csrf" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/auditor/export")) {
+        return new Response("Control,Status\nCC6.1,Approved\n", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/csv",
+            "Content-Disposition": 'attachment; filename="audit-export.csv"',
+          },
+        });
+      }
+      return new Response("%PDF-1.4\n", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": 'attachment; filename="soc-2-access-policy.pdf"',
+        },
+      });
+    });
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-export-url");
+    URL.revokeObjectURL = vi.fn();
 
-    renderWithProviders(<ExportCenter />);
-    expect(screen.getByText(/export center/i)).toBeInTheDocument();
-    await user.click(screen.getByTestId("button-export-pdf"));
-    await user.click(screen.getByTestId("button-export-excel"));
-    expect(toastMock).toHaveBeenCalledTimes(2);
+    try {
+      renderWithProviders(<ExportCenter />);
+      expect(screen.getByText(/export center/i)).toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByTestId("select-export-document")).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByTestId("button-export-pdf"));
+      await waitFor(() => {
+        expect(toastMock).toHaveBeenCalledTimes(1);
+      });
+
+      await user.click(screen.getByTestId("button-export-excel"));
+      await waitFor(() => {
+        expect(toastMock).toHaveBeenCalledTimes(2);
+      });
+
+      expect(screen.getByTestId("button-export-json")).toBeInTheDocument();
+      expect(screen.queryByTestId("button-export-docx")).not.toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+    }
 
     renderWithProviders(<NotFound fullScreen />);
     expect(screen.getByText(/404 page not found/i)).toBeInTheDocument();

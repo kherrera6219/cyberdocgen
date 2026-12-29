@@ -1,4 +1,3 @@
-import { GoogleGenAI } from "@google/genai";
 import { logger } from "../utils/logger";
 import { getGeminiClient } from "./aiClients";
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [string]$ArtifactsPath = ".\dist\packaging",
+  [string]$ArtifactsPath = ".\dist\release",
   [string]$ReportPath = "",
   [switch]$RequireTimestamp,
   [switch]$IncludeUnpacked

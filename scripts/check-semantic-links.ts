@@ -71,7 +71,7 @@ function findLinkSpanOrDiv(content: string): string[] {
     if (linkEnd === -1) break;
 
     let childStart = linkEnd + 1;
-    while (childStart < content.length && /\s/.test(content[childStart])) {
+    while (childStart < content.length && /\s/.test(content.charAt(childStart))) {
       childStart += 1;
     }
 

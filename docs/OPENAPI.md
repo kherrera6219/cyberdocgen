@@ -48,18 +48,19 @@ http://localhost:5000/api-docs.json
 
 The OpenAPI definition (`components.securitySchemes`) declares:
 
-- **`cookieAuth`** (`apiKey` in `cookie`, name `connect.sid`): Primary session cookie obtained via:
+- **`cookieAuth`** (`apiKey` in `cookie`, name `connect.sid`): Primary session cookie (`httpOnly: true`, `sameSite: 'lax'`, `secure: true` in cloud production) obtained via:
   - `GET /api/login` (Replit OIDC)
-  - `POST /api/auth/enterprise/login` (followed by `POST /api/auth/enterprise/verify-mfa-login` when MFA is enabled)
+  - `POST /api/auth/enterprise/login` (returns `requiresMFA: true` + fresh `csrfToken` while holding `pendingMfaUserId` until `POST /api/auth/enterprise/verify-mfa-login` promotes the session)
   - `GET /api/auth/microsoft/login` (Microsoft Entra ID OIDC/PKCE)
   - `POST /api/auth/temp-login` (local desktop or non-production `ENABLE_TEMP_AUTH=true` only)
-- **`csrfToken`** (`apiKey` in `header`, name `X-CSRF-Token`): Session-bound CSRF token required on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`), fetched from `GET /api/csrf-token`.
+- **`csrfToken`** (`apiKey` in `header`, name `X-CSRF-Token`): Session-bound CSRF token required on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`), fetched from `GET /api/csrf-token`. Public rate-limited beacons/forms (`/api/contact-messages`, `/api/telemetry/web-vitals`, `/api/health/metrics`, `/api/client-errors`) and pre-auth/pre-MFA login endpoints are explicitly exempt.
 - **`sessionAuth`**: Backward-compatible cookie alias pointing to `connect.sid` so legacy annotations remain valid; new `@openapi` blocks should use `cookieAuth` and `csrfToken`.
 
 ### Versioning, Tenant & Idempotency Headers
 - All `/api/*` endpoints are also addressable under `/api/v1/*` and return `API-Version: 1`.
 - Multi-tenant requests may specify `X-Organization-Id` (unauthorized organization IDs return `403 ORG_ACCESS_DENIED`).
 - Mutating and async job `POST` endpoints accept `Idempotency-Key` for safe retries.
+- Key Phase 3–4 routes documented in [API_ENDPOINTS.md](API_ENDPOINTS.md) include `POST /api/local/shutdown`, `GET /api/ai/hub-insights`, `/api/frameworks/{spreadsheet-templates,autofill,template-data}`, `GET/PUT /api/admin/feature-flags`, allowlisted `POST /api/health/metrics`, and binary `pdf-lib` export on `POST /api/export-document`.
 
 ### Standard Error Schema (`#/components/schemas/Error`)
 

@@ -13,6 +13,8 @@ import { db } from "../db";
 import {
   users,
   userOrganizations,
+  roleAssignments,
+  cloudIntegrations,
   userSessions,
   passwordResetTokens,
   emailVerificationTokens,
@@ -32,6 +34,7 @@ import { logger } from "../utils/logger";
 import { objectStorageService } from "./objectStorageService";
 import { dataRetentionService as retentionPolicyEngine } from "./dataRetentionService";
 import { runInTransaction, sanitizeUser } from "../repositories/utils";
+import { invalidateUserOrganizationCache } from "../middleware/multiTenant";
 
 interface RetentionPolicy {
   /** Data type identifier */
@@ -84,6 +87,9 @@ export interface UserErasureReceipt {
     mfaSettings: number;
     passkeyCredentials: number;
     oauthProviders: number;
+    cloudIntegrations: number;
+    userOrganizations: number;
+    roleAssignments: number;
     notifications: number;
     aiMessages: number;
     aiSessions: number;
@@ -412,6 +418,42 @@ class DataRetentionService {
         .where(eq(oauthProviders.userId, userId))
         .returning({ id: oauthProviders.id });
 
+      const deletedCloudIntegrations = await tx
+        .delete(cloudIntegrations)
+        .where(
+          organizationId
+            ? and(
+                eq(cloudIntegrations.userId, userId),
+                eq(cloudIntegrations.organizationId, organizationId)
+              )
+            : eq(cloudIntegrations.userId, userId)
+        )
+        .returning({ id: cloudIntegrations.id });
+
+      const deletedRoleAssignments = await tx
+        .delete(roleAssignments)
+        .where(
+          organizationId
+            ? and(
+                eq(roleAssignments.userId, userId),
+                eq(roleAssignments.organizationId, organizationId)
+              )
+            : eq(roleAssignments.userId, userId)
+        )
+        .returning({ id: roleAssignments.id });
+
+      const deletedUserOrganizations = await tx
+        .delete(userOrganizations)
+        .where(
+          organizationId
+            ? and(
+                eq(userOrganizations.userId, userId),
+                eq(userOrganizations.organizationId, organizationId)
+              )
+            : eq(userOrganizations.userId, userId)
+        )
+        .returning({ id: userOrganizations.id });
+
       const deletedNotifications = await tx
         .delete(notifications)
         .where(
@@ -514,6 +556,9 @@ class DataRetentionService {
         mfaSettings: deletedMfa.length,
         passkeyCredentials: deletedPasskeys.length,
         oauthProviders: deletedOauth.length,
+        cloudIntegrations: deletedCloudIntegrations.length,
+        userOrganizations: deletedUserOrganizations.length,
+        roleAssignments: deletedRoleAssignments.length,
         notifications: deletedNotifications.length,
         aiMessages: deletedAiMessagesCount,
         aiSessions: aiSessionIds.length,
@@ -522,6 +567,9 @@ class DataRetentionService {
         userAnonymized: anonymizedUsers.length > 0,
       };
     });
+
+    // Ensure cached org memberships are evicted after erasure commits
+    invalidateUserOrganizationCache(userId);
 
     // Best-effort backing object storage cleanup after transaction commits
     await Promise.allSettled([
@@ -581,6 +629,28 @@ class DataRetentionService {
     });
 
     return requests;
+  }
+
+  /**
+   * Mark a set of scheduled deletion requests as completed (BE-M04) and persist state durably.
+   */
+  async markRequestsCompleted(requestIds: string[]): Promise<DeletionRequest[]> {
+    const completedAt = new Date();
+    const updated: DeletionRequest[] = [];
+
+    for (const requestId of requestIds) {
+      const request = this.pendingDeletions.get(requestId);
+      if (!request) {
+        continue;
+      }
+      request.status = "completed";
+      request.completedAt = completedAt;
+      this.pendingDeletions.set(requestId, request);
+      await this.persistRequestState(request);
+      updated.push(request);
+    }
+
+    return updated;
   }
 
   /**

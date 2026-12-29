@@ -30,7 +30,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Card } from '@/components/ui/card';
-import { cn } from '@/lib/utils';
 
 export interface Finding {
   id: string;

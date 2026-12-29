@@ -1,5 +1,4 @@
 import React, { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -26,7 +25,6 @@ import {
   ChevronRight,
   ExternalLink
 } from "lucide-react";
-import { useOrganization } from "@/contexts/OrganizationContext";
 
 interface GapCategory {
   category: string;
@@ -51,9 +49,6 @@ interface ComplianceFramework {
 export default function GapAnalysis() {
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [selectedPriority, setSelectedPriority] = useState<string>("all");
-  const [searchQuery, setSearchQuery] = useState("");
-
-  const { profile } = useOrganization();
   // Comprehensive gap analysis data based on our analysis
   const gapCategories: GapCategory[] = [
     {

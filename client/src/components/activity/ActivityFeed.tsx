@@ -8,17 +8,8 @@ import {
   FileText, 
   Upload, 
   Shield, 
-  Settings, 
   User, 
-  CheckCircle, 
-  AlertTriangle,
-  Download,
-  Trash2,
-  Plus,
-  Edit,
-  Eye,
   LogIn,
-  LogOut,
   Activity
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
@@ -67,19 +58,6 @@ function unwrapAuditLogsResponse(payload: AuditLogsResponse | WrappedAuditLogsRe
 
   return { data: [], page: 1, limit: 0, total: 0 };
 }
-
-const actionIcons: Record<string, typeof Activity> = {
-  CREATE: Plus,
-  READ: Eye,
-  UPDATE: Edit,
-  DELETE: Trash2,
-  LOGIN: LogIn,
-  LOGOUT: LogOut,
-  DATA_EXPORT: Download,
-  SENSITIVE_ACCESS: AlertTriangle,
-  CONFIG_CHANGE: Settings,
-  UPLOAD: Upload,
-};
 
 const resourceIcons: Record<string, typeof Activity> = {
   document: FileText,
@@ -222,7 +200,6 @@ export function ActivityFeed({ limit = 10, compact = false, showViewAll = true }
           <ScrollArea className={compact ? "h-64" : "h-80"}>
             <div className="space-y-1">
               {activities.map((activity) => {
-                const ActionIcon = actionIcons[activity.action] || Activity;
                 const ResourceIcon = resourceIcons[activity.resourceType?.toLowerCase() || ""] || FileText;
                 const riskClass = activity.riskLevel ? riskColors[activity.riskLevel] : "";
 

@@ -221,9 +221,10 @@ export function validateEnvironment(): EnvConfig {
 
     // Block dangerous dev/bypass flags in cloud production (CFG-08)
     if (validated.NODE_ENV === 'production' && validated.DEPLOYMENT_MODE !== 'local') {
-      const enabledForbiddenFlags = FORBIDDEN_CLOUD_PROD_FLAGS.filter(
-        (flag) => process.env[flag]?.trim().toLowerCase() === 'true'
-      );
+      const enabledForbiddenFlags = FORBIDDEN_CLOUD_PROD_FLAGS.filter((flag) => {
+        const raw = Reflect.get(process.env, flag);
+        return typeof raw === 'string' && raw.trim().toLowerCase() === 'true';
+      });
       if (enabledForbiddenFlags.length > 0) {
         throw new Error(
           `Forbidden development/bypass flags enabled in cloud production: ${enabledForbiddenFlags.join(', ')}`

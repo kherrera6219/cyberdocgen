@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
@@ -10,19 +10,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/hooks/use-toast";
 import { 
   Brain, 
   Settings, 
   Target, 
-  TrendingUp,
   AlertTriangle,
   CheckCircle,
   Zap,
   Building,
-  Shield,
-  Users,
   FileText,
   BarChart3
 } from "lucide-react";
@@ -52,16 +48,6 @@ interface IndustryConfigResponse {
   configuration: IndustryConfig;
 }
 
-interface FineTuningResult {
-  configId: string;
-  industryId: string;
-  status: string;
-  customPrompts: Record<string, string>;
-  modelSettings: Record<string, any>;
-  accuracy: number;
-  lastUpdated: string;
-}
-
 interface RiskAssessment {
   riskScore: number;
   identifiedRisks: Array<{
@@ -85,14 +71,9 @@ export function IndustrySpecialization() {
   const queryClient = useQueryClient();
 
   // Get available industry configurations
-  const { data: industries, isLoading: industriesLoading } = useQuery<{ configurations: IndustryConfig[] }>({
+  const { data: industries } = useQuery<{ configurations: IndustryConfig[] }>({
     queryKey: ["/api/ai/industries"],
   });
-
-  // Helper function to get industry name
-  const getIndustryName = (industryId: string) => {
-    return industries?.configurations?.find((i: IndustryConfig) => i.id === industryId)?.name || industryId;
-  };
 
   // Get specific industry configuration
   const { data: industryConfig } = useQuery<IndustryConfigResponse | undefined>({
@@ -255,7 +236,7 @@ export function IndustrySpecialization() {
         industryId: selectedIndustry,
         organizationContext: context,
       });
-    } catch (error) {
+    } catch {
       toast({
         title: "Invalid Context",
         description: "Organization context must be valid JSON",
