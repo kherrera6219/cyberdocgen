@@ -46,7 +46,7 @@ export default function Header() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [, setLocation] = useLocation();
   const { user } = useAuth();
-  const { config, isLocalMode } = useRuntimeConfig();
+  const { config } = useRuntimeConfig();
 
   const toggleTheme = () => {
     setTheme(resolvedTheme === "light" ? "dark" : "light");

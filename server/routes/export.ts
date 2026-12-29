@@ -1,5 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { storage } from '../storage';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import {
@@ -10,6 +11,7 @@ import {
 import {
   secureHandler,
   validateInput,
+  ValidationError,
   AppError,
   NotFoundError,
   getClientIp,
@@ -24,18 +26,232 @@ import { aiUsageAccountingService } from '../services/aiUsageAccountingService';
 import { aiOutputClassificationService } from '../services/aiOutputClassificationService';
 import { aiMetadataAuditService } from '../services/aiMetadataAuditService';
 import { modelRoutingPolicyService } from '../services/modelRoutingPolicyService';
+import { AI_MODELS } from '../services/aiModels';
 import { aiGuardrailsService } from '../services/aiGuardrailsService';
 
+const CONTENT_TYPES = new Map<string, string>([
+  ['pdf', 'application/pdf'],
+  ['txt', 'text/plain; charset=utf-8'],
+  ['html', 'text/html; charset=utf-8'],
+  ['json', 'application/json; charset=utf-8'],
+  ['md', 'text/markdown; charset=utf-8'],
+  ['markdown', 'text/markdown; charset=utf-8'],
+]);
+
+const ALLOWED_GENERATION_MODELS: ReadonlySet<string> = new Set([
+  'auto',
+  AI_MODELS.OPENAI.primary,
+  AI_MODELS.OPENAI.fallback,
+  AI_MODELS.ANTHROPIC.primary,
+  AI_MODELS.ANTHROPIC.fallback,
+  AI_MODELS.GOOGLE.primary,
+  AI_MODELS.GOOGLE.fallback,
+]);
+
 function getContentType(format: string): string {
-  const contentTypes: Record<string, string> = {
-    pdf: 'application/pdf',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    txt: 'text/plain; charset=utf-8',
-    html: 'text/html; charset=utf-8',
-    json: 'application/json; charset=utf-8',
-    md: 'text/markdown; charset=utf-8',
+  return CONTENT_TYPES.get(format.toLowerCase()) || 'application/octet-stream';
+}
+
+function getProviderForModel(model: string): 'openai' | 'anthropic' | 'gemini' {
+  if (
+    model.startsWith('claude-') ||
+    model === AI_MODELS.ANTHROPIC.primary ||
+    model === AI_MODELS.ANTHROPIC.fallback
+  ) {
+    return 'anthropic';
+  }
+  if (
+    model.startsWith('gemini-') ||
+    model === AI_MODELS.GOOGLE.primary ||
+    model === AI_MODELS.GOOGLE.fallback
+  ) {
+    return 'gemini';
+  }
+  return 'openai';
+}
+
+/**
+ * Strip characters outside WinAnsi encoding so pdf-lib standard fonts never throw.
+ */
+function toWinAnsiSafeText(raw: string): string {
+  return raw
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2022/g, '*')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, '?');
+}
+
+function wrapTextToWidth(
+  text: string,
+  maxWidth: number,
+  measureWidth: (str: string) => number
+): string[] {
+  const safe = toWinAnsiSafeText(text);
+  if (safe.length === 0) return [''];
+  if (measureWidth(safe) <= maxWidth) return [safe];
+
+  const words = safe.split(/\s+/);
+  const lines: string[] = [];
+  let current = '';
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (measureWidth(candidate) <= maxWidth) {
+      current = candidate;
+      continue;
+    }
+
+    if (current) {
+      lines.push(current);
+      current = '';
+    }
+
+    if (measureWidth(word) <= maxWidth) {
+      current = word;
+    } else {
+      // Break overly long unspaced tokens cleanly
+      let chunk = '';
+      for (const ch of word) {
+        if (measureWidth(chunk + ch) > maxWidth && chunk.length > 0) {
+          lines.push(chunk);
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      current = chunk;
+    }
+  }
+
+  if (current) {
+    lines.push(current);
+  }
+  return lines.length > 0 ? lines : [''];
+}
+
+/**
+ * Generate a real binary PDF document from markdown/plain text content using pdf-lib (BE-M05).
+ */
+async function generatePdfBuffer(title: string, content: string): Promise<Buffer> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.setTitle(toWinAnsiSafeText(title));
+  pdfDoc.setCreator('CyberDocGen Platform');
+  pdfDoc.setCreationDate(new Date());
+
+  const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+  const pageWidth = 612; // US Letter
+  const pageHeight = 792;
+  const marginX = 50;
+  const marginTop = 55;
+  const marginBottom = 55;
+  const maxWidth = pageWidth - marginX * 2;
+
+  let page = pdfDoc.addPage([pageWidth, pageHeight]);
+  let cursorY = pageHeight - marginTop;
+
+  const ensureSpace = (neededHeight: number) => {
+    if (cursorY - neededHeight < marginBottom) {
+      page = pdfDoc.addPage([pageWidth, pageHeight]);
+      cursorY = pageHeight - marginTop;
+    }
   };
-  return contentTypes[format.toLowerCase()] || 'application/octet-stream';
+
+  // Document title header
+  const titleLines = wrapTextToWidth(title, maxWidth, (s) => boldFont.widthOfTextAtSize(s, 18));
+  for (const line of titleLines) {
+    ensureSpace(24);
+    page.drawText(line, {
+      x: marginX,
+      y: cursorY,
+      size: 18,
+      font: boldFont,
+      color: rgb(0.1, 0.14, 0.22),
+    });
+    cursorY -= 24;
+  }
+
+  // Subtitle / generated date
+  ensureSpace(22);
+  page.drawText(toWinAnsiSafeText(`Generated by CyberDocGen on ${new Date().toISOString().split('T')[0]}`), {
+    x: marginX,
+    y: cursorY,
+    size: 9,
+    font: regularFont,
+    color: rgb(0.4, 0.45, 0.5),
+  });
+  cursorY -= 20;
+
+  // Render content line by line with markdown heading awareness
+  const rawLines = String(content).split(/\r?\n/);
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      cursorY -= 8;
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const headingText = headingMatch[2];
+      const fontSize = level === 1 ? 15 : level === 2 ? 13 : 11.5;
+      const lineHeight = fontSize + 6;
+      cursorY -= 6;
+      const wrapped = wrapTextToWidth(headingText, maxWidth, (s) =>
+        boldFont.widthOfTextAtSize(s, fontSize)
+      );
+      for (const line of wrapped) {
+        ensureSpace(lineHeight);
+        page.drawText(line, {
+          x: marginX,
+          y: cursorY,
+          size: fontSize,
+          font: boldFont,
+          color: rgb(0.12, 0.16, 0.24),
+        });
+        cursorY -= lineHeight;
+      }
+      continue;
+    }
+
+    const bodyFontSize = 10.5;
+    const bodyLineHeight = 15;
+    const wrapped = wrapTextToWidth(rawLine, maxWidth, (s) =>
+      regularFont.widthOfTextAtSize(s, bodyFontSize)
+    );
+    for (const line of wrapped) {
+      ensureSpace(bodyLineHeight);
+      page.drawText(line, {
+        x: marginX,
+        y: cursorY,
+        size: bodyFontSize,
+        font: regularFont,
+        color: rgb(0.15, 0.15, 0.15),
+      });
+      cursorY -= bodyLineHeight;
+    }
+  }
+
+  // Stamp page numbers in footer
+  const pages = pdfDoc.getPages();
+  pages.forEach((p, idx) => {
+    const footerText = `Page ${idx + 1} of ${pages.length}`;
+    const footerWidth = regularFont.widthOfTextAtSize(footerText, 8.5);
+    p.drawText(footerText, {
+      x: (pageWidth - footerWidth) / 2,
+      y: 28,
+      size: 8.5,
+      font: regularFont,
+      color: rgb(0.45, 0.45, 0.45),
+    });
+  });
+
+  const pdfBytes = await pdfDoc.save();
+  return Buffer.from(pdfBytes);
 }
 
 function escapeHtml(value: unknown): string {
@@ -63,16 +279,46 @@ export function registerExportRoutes(router: Router) {
     validateInput(exportDocumentRequestSchema),
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
       const { content, format, filename } = req.body;
+      const normalizedFormat = String(format).toLowerCase();
 
+      if (normalizedFormat === 'docx') {
+        throw new ValidationError(
+          "Unsupported export format 'docx'. Supported formats: markdown, html, pdf, json, txt"
+        );
+      }
+
+      const fileExt = normalizedFormat === 'markdown' ? 'md' : normalizedFormat;
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const rawFilename = filename || `document-${timestamp}.${format}`;
-      const exportFilename = sanitizeExportFilename(rawFilename, format);
+      const rawFilename = filename || `document-${timestamp}.${fileExt}`;
+      const exportFilename = sanitizeExportFilename(rawFilename, fileExt);
 
-      res.setHeader('Content-Type', getContentType(format));
+      res.setHeader('Content-Type', getContentType(normalizedFormat));
       res.setHeader('Content-Disposition', `attachment; filename="${exportFilename}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
-      if (format.toLowerCase() === 'html') {
+      if (normalizedFormat === 'pdf') {
+        const pdfTitle = filename ? filename.replace(/\.[^.]+$/, '') : 'Compliance Document';
+        const pdfBuffer = await generatePdfBuffer(pdfTitle, content);
+        res.send(pdfBuffer);
+        return;
+      }
+
+      if (normalizedFormat === 'json') {
+        res.send(
+          JSON.stringify(
+            {
+              title: filename || 'Compliance Document',
+              exportedAt: new Date().toISOString(),
+              content,
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+
+      if (normalizedFormat === 'html') {
         const safeTitle = escapeHtml(filename || 'Compliance Document');
         const safeRenderedBody = escapeHtml(content)
           .split(/\r?\n/)
@@ -182,7 +428,15 @@ export function registerExportRoutes(router: Router) {
     requireOrganization,
     validateInput(generateDocumentRequestSchema),
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-      const { framework, companyProfile, documentType, templateId, variables } = req.body;
+      const {
+        framework,
+        companyProfile,
+        documentType,
+        templateId,
+        variables,
+        selectedModel: callerSelectedModel,
+        model: callerModel,
+      } = req.body;
       const userId = getRequiredUserId(req);
       const organizationId = req.organizationId!;
       const requestId = req.requestId || crypto.randomUUID();
@@ -212,15 +466,23 @@ export function registerExportRoutes(router: Router) {
         return;
       }
 
-      const { getOpenAIClient } = await import('../services/aiClients');
-      const openai = getOpenAIClient();
-      const routingDecision = modelRoutingPolicyService.route({
-        requestedModel: 'auto',
-        operation: 'export_generation',
-        framework,
-        templateCategory: documentType,
-      });
-      const selectedModel = routingDecision.selectedModel;
+      const rawRequestedModel = callerSelectedModel ?? callerModel ?? 'auto';
+      if (!ALLOWED_GENERATION_MODELS.has(rawRequestedModel)) {
+        throw new ValidationError(
+          `Unsupported model '${rawRequestedModel}'. Allowed models: ${Array.from(ALLOWED_GENERATION_MODELS).join(', ')}`
+        );
+      }
+
+      const selectedModel =
+        rawRequestedModel === 'auto'
+          ? modelRoutingPolicyService.route({
+              requestedModel: 'auto',
+              operation: 'export_generation',
+              framework,
+              templateCategory: documentType,
+            }).selectedModel
+          : rawRequestedModel;
+      const modelProvider = getProviderForModel(selectedModel);
       const promptTemplate = promptTemplateRegistry.renderTemplate('export_generation', {
         framework,
         documentType,
@@ -263,7 +525,7 @@ Format with clear headings, numbered sections, and actionable guidance.`;
           userId,
           organizationId,
           requestId,
-          modelProvider: 'openai',
+          modelProvider,
           modelName: selectedModel,
           ipAddress,
         }),
@@ -271,7 +533,7 @@ Format with clear headings, numbered sections, and actionable guidance.`;
           userId,
           organizationId,
           requestId,
-          modelProvider: 'openai',
+          modelProvider,
           modelName: selectedModel,
           ipAddress,
         }),
@@ -289,15 +551,44 @@ Format with clear headings, numbered sections, and actionable guidance.`;
       const safeSystemPrompt = systemGuardrail.sanitizedPrompt ?? systemPrompt;
       const safeUserPrompt = userGuardrail.sanitizedPrompt ?? userPrompt;
 
-      const response = await openai.chat.completions.create({
-        model: 'gpt-5.4',
-        messages: [
-          { role: 'system', content: safeSystemPrompt },
-          { role: 'user', content: safeUserPrompt },
-        ],
-        max_completion_tokens: 3000,
-      });
-      const rawGeneratedContent = response.choices?.[0]?.message?.content ?? '';
+      let rawGeneratedContent = '';
+      let providerUsage: unknown;
+
+      if (modelProvider === 'anthropic') {
+        const { getAnthropicClient } = await import('../services/aiClients');
+        const anthropic = getAnthropicClient();
+        const response = await anthropic.messages.create({
+          model: selectedModel,
+          max_tokens: 3000,
+          system: safeSystemPrompt,
+          messages: [{ role: 'user', content: safeUserPrompt }],
+        });
+        const firstTextBlock = Array.isArray(response.content)
+          ? response.content.find((block) => block.type === 'text')
+          : undefined;
+        rawGeneratedContent =
+          firstTextBlock && firstTextBlock.type === 'text' ? firstTextBlock.text : '';
+        providerUsage = response.usage;
+      } else if (modelProvider === 'gemini') {
+        const { generateContentWithGemini } = await import('../services/gemini');
+        rawGeneratedContent = await generateContentWithGemini(
+          `${safeSystemPrompt}\n\n${safeUserPrompt}`,
+          { model: selectedModel }
+        );
+      } else {
+        const { getOpenAIClient } = await import('../services/aiClients');
+        const openai = getOpenAIClient();
+        const response = await openai.chat.completions.create({
+          model: selectedModel,
+          messages: [
+            { role: 'system', content: safeSystemPrompt },
+            { role: 'user', content: safeUserPrompt },
+          ],
+          max_completion_tokens: 3000,
+        });
+        rawGeneratedContent = response.choices?.[0]?.message?.content ?? '';
+        providerUsage = response.usage;
+      }
 
       // CMP-C01: Post-generation AI guardrails check
       const postGuardrail = await aiGuardrailsService.checkGuardrails(
@@ -307,7 +598,7 @@ Format with clear headings, numbered sections, and actionable guidance.`;
           userId,
           organizationId,
           requestId,
-          modelProvider: 'openai',
+          modelProvider,
           modelName: selectedModel,
           ipAddress,
         }
@@ -359,7 +650,7 @@ Format with clear headings, numbered sections, and actionable guidance.`;
           content: generatedContent,
           templateBased: false,
           model: selectedModel,
-          usage: response.usage,
+          usage: providerUsage,
           governanceUsage,
         },
       });

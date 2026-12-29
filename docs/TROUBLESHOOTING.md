@@ -256,33 +256,27 @@ SESSION_SECRET must be at least 32 characters
 
 **Symptoms:**
 ```
-Login failed
-SQLite3 can only bind numbers, strings, bigints, buffers, and null
-```
-or:
-```
 Failure to load dashboard data
 Organization context required
 ```
 
 **Why it happens:**
 
-- Local quick-access login completed without a persisted organization membership.
-- SQLite local-mode writes attempted to bind non-primitive values (for example booleans) during user/org provisioning.
+- Local quick-access login completed without a persisted organization membership or stale local PGlite data remained from an older build.
 
-**Fix status (v2.4.0, Feb 23, 2026):**
+**Fix status (`cyberdocgen@2.4.0`):**
 
-- Temp login now provisions user + organization membership before session save.
-- Local SQLite user/org/notification writes now normalize to SQLite-safe primitive binds.
-- Dashboard/activity pages now unwrap `{ success, data }` response envelopes safely.
+- Temp login provisions user + organization membership before `req.session.save()` (and never impersonates non-temporary accounts).
+- Legacy SQLite has been retired in favor of embedded PGlite WASM (`@electric-sql/pglite` + `pgvector`), eliminating SQLite primitive-bind errors.
+- Dashboard/activity pages safely unwrap `{ success, data }` response envelopes.
 
 **If you still see this on desktop:**
 
-1. Install the newest desktop build containing the Feb 23, 2026 patch set.
-2. Fully exit all running `CyberDocGen.exe` processes and relaunch.
-3. If needed, clear local demo data by backing up and then removing:
-   - `%LOCALAPPDATA%\\CyberDocGen\\cyberdocgen.db`
-   - `%LOCALAPPDATA%\\CyberDocGen\\files`
+1. Install the latest desktop build (`npm run build:win`).
+2. Fully exit all running `CyberDocGen.exe` processes (or invoke `stop.bat` -> `POST /api/local/shutdown`) and relaunch.
+3. If needed, back up and reset local data under:
+   - `%APPDATA%\cyberdocgen\pgdata`
+   - `%APPDATA%\cyberdocgen\files`
 
 ### Port already in use
 
@@ -688,53 +682,39 @@ Detail: Backend server process exited unexpectedly during startup (exit code 1).
 ```
 
 **Common causes:**
-- Native SQLite module ABI mismatch (`better-sqlite3` built for Node ABI instead of Electron ABI).
-- Missing local runtime secrets in production desktop mode (older builds).
+- Corrupted or locked embedded PGlite directory (`%APPDATA%\cyberdocgen\pgdata`) from an interrupted shutdown.
+- Missing `dist/electron/package.json` or unpacked PGlite WASM/migration assets in custom local builds.
+- Native `keytar` ABI mismatch if `electron-builder` ran without `npmRebuild: true`.
 
 **Solutions:**
 
-1. **Stage Electron prebuilt native SQLite binary and repackage:**
+1. **Rebuild cleanly and repackage:**
    ```bash
-   npm run electron:prepare-better-sqlite3
    npm run build:win
    ```
 
-2. **Ensure no running `CyberDocGen.exe` process is locking native binaries before rebuild.**
+2. **Ensure no running `CyberDocGen.exe` process is locking PGlite files before rebuild.**
 
 3. **Inspect startup logs for root cause:**
    ```text
-   %APPDATA%\Roaming\rest-express\logs\startup.log
+   %APPDATA%\cyberdocgen\logs\startup.log
    ```
 
-4. **For installed desktop builds, verify local bootstrap secrets exist:**
+4. **For installed desktop builds, verify OS `safeStorage`-encrypted bootstrap secrets exist:**
    ```text
-   %APPDATA%\Roaming\rest-express\security\backend-secrets.json
+   %APPDATA%\cyberdocgen\security\backend-secrets.json
    ```
 
-### Tests fail with `better-sqlite3` `NODE_MODULE_VERSION` mismatch
+### Windows Event Viewer PowerShell startup warnings or ~3s boot delay
 
 **Symptom:**
-```text
-Error: The module '...better_sqlite3.node' was compiled against a different Node.js version
-```
+Non-admin Windows startups stall or emit PowerShell `SecurityException` CLIXML warnings.
 
 **Why it happens:**
+Writing directly to the Windows Application Event Log requires administrative source registration.
 
-- `electron:prepare-better-sqlite3` stages `better-sqlite3` for Electron runtime ABI.
-- `vitest` runs on Node runtime ABI.
-- If the module was last staged for Electron, Node-based tests can fail.
-
-**Solutions:**
-
-1. **Rebuild native module for current Node runtime before running tests:**
-   ```bash
-   npm rebuild better-sqlite3
-   ```
-
-2. **If you are returning to desktop packaging afterward, re-stage Electron ABI deps:**
-   ```bash
-   npm run electron:prepare-better-sqlite3
-   ```
+**Solution (`cyberdocgen@2.4.0`):**
+`WindowsEventLogService` is strictly opt-in and disabled by default. Set `ENABLE_WINDOWS_EVENT_LOG=true` only on hosts where the Event Log source is registered or running with sufficient privileges.
 
 ### Docker build fails with missing `scripts/build-server.js`
 

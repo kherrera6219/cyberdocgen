@@ -19,16 +19,16 @@ CyberDocGen is an enterprise-grade compliance management platform with AI-powere
 
 ### Backend Stack
 - **Node.js 22** - JavaScript runtime
-- **Express 4.21** - Web framework
+- **Express 4.22** - Web framework
 - **TypeScript 5.9** - Type safety
-- **PostgreSQL 16** - Relational database (Neon serverless)
-- **Drizzle ORM 0.39** - Type-safe database queries
+- **PostgreSQL 16+ / PGlite WASM** - Dual-mode relational database (76 tables, 194 indexes)
+- **Drizzle ORM 0.45** - Type-safe database queries
 - **Passport.js 0.7** - Authentication middleware
 
 ### AI Integration
 - **OpenAI SDK 5.23** - GPT-5.4 (latest flagship model)
 - **Anthropic SDK 0.70** - Claude Sonnet 4.6 (latest reasoning model)
-- **Google GenAI 1.30** - Gemini 3.1 Pro Preview (latest multimodal model)
+- **Google GenAI 1.30** - Gemini 2.5 Pro / Gemini 2.5 Flash (multimodal vision & fallback)
 - **Multi-Model Orchestration** - Intelligent routing with automatic fallback
 - **AI Guardrails** - Safety checks, PII detection, prompt injection prevention
 
@@ -302,7 +302,7 @@ See [ENVIRONMENT_SETUP.md](ENVIRONMENT_SETUP.md) for detailed setup instructions
 - `ENCRYPTION_KEY` - Data encryption key (32-byte hex)
 - `OPENAI_API_KEY` - GPT-5.4 API key
 - `ANTHROPIC_API_KEY` - Claude Sonnet 4.6 API key
-- `GOOGLE_GENERATIVE_AI_KEY` - Preferred Gemini 3.1 Pro Preview API key
+- `GOOGLE_GENERATIVE_AI_KEY` - Preferred Gemini 2.5 Pro / Flash API key
 - `GEMINI_API_KEY` - Backward-compatible Gemini API key alias
 
 ## Testing Strategy
@@ -368,7 +368,7 @@ await auditService.log({
 The `aiOrchestrator` service intelligently routes requests to the best available model:
 - GPT-5.4 for general document generation
 - Claude Sonnet 4.6 for complex reasoning
-- Gemini 3.1 Pro Preview for multimodal analysis
+- Gemini 2.5 Pro / Flash for multimodal analysis and fallback
 - Automatic fallback if primary model unavailable
 
 ### Threat Detection

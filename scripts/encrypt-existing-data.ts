@@ -10,6 +10,8 @@ import { db } from '../server/db';
 import { companyProfiles } from '../shared/schema';
 import { encryptionService, DataClassification } from '../server/services/encryption';
 import { logger } from '../server/utils/logger';
+import path from 'path';
+import { pathToFileURL } from 'url';
 import { eq, sql } from 'drizzle-orm';
 
 interface MigrationStats {
@@ -188,7 +190,7 @@ async function main() {
 }
 
 // Run the migration if called directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   main();
 }
 

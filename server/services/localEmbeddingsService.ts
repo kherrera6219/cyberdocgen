@@ -121,10 +121,11 @@ export class LocalEmbeddingsService {
     let dot = 0;
     let normA = 0;
     let normB = 0;
-    for (let i = 0; i < a.vector.length; i++) {
-      dot += a.vector[i] * b.vector[i];
-      normA += a.vector[i] * a.vector[i];
-      normB += b.vector[i] * b.vector[i];
+    for (const [i, valA] of a.vector.entries()) {
+      const valB = b.vector.at(i) ?? 0;
+      dot += valA * valB;
+      normA += valA * valA;
+      normB += valB * valB;
     }
     const denom = Math.sqrt(normA) * Math.sqrt(normB);
     return denom > 0 ? dot / denom : 0;
@@ -135,27 +136,28 @@ export class LocalEmbeddingsService {
    * Combines word frequency, character n-grams, and positional hashes to create a robust semantic coordinate.
    */
   private generateDeterministicLocalVector(text: string): number[] {
-    const vector = new Array<number>(this.dimensions).fill(0);
     const cleanedText = text.toLowerCase().replace(/[^a-z0-9\s]/g, '');
     const words = cleanedText.split(/\s+/).filter(Boolean);
 
     if (words.length === 0) {
       // Return a stable normalized unit vector for empty input
-      vector[0] = 1;
-      return vector;
+      return Array.from({ length: this.dimensions }, (_, idx) => (idx === 0 ? 1 : 0));
     }
 
     // List of high-value security/compliance keywords to enrich specific coordinates
-    const grcKeywords = [
+    const grcKeywords = new Set([
       'security', 'compliance', 'mfa', 'encryption', 'policy', 'risk', 'control',
       'audit', 'access', 'identity', 'backup', 'network', 'firewall', 'database',
       'privacy', 'pii', 'soc2', 'iso27001', 'nist', 'fedramp', 'incident', 'password'
-    ];
+    ]);
+
+    const accum = new Map<number, number>();
+    const addWeight = (index: number, delta: number) => {
+      accum.set(index, (accum.get(index) ?? 0) + delta);
+    };
 
     // 1. Process words and add to vector coordinates based on hash
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i];
-      
+    for (const [i, word] of words.entries()) {
       // Map word to 3 coordinates using distinct hash functions
       const hash1 = this.hashString(word, 1) % this.dimensions;
       const hash2 = this.hashString(word, 2) % this.dimensions;
@@ -165,39 +167,33 @@ export class LocalEmbeddingsService {
       const positionWeight = Math.max(0.5, 1.0 - (i / words.length) * 0.5);
 
       // GRC keyword amplification
-      const isGrcKeyword = grcKeywords.includes(word);
-      const keywordMultiplier = isGrcKeyword ? 3.0 : 1.0;
+      const keywordMultiplier = grcKeywords.has(word) ? 3.0 : 1.0;
 
       const increment = (1.0 / Math.sqrt(words.length)) * positionWeight * keywordMultiplier;
 
-      vector[hash1] += increment;
-      vector[hash2] += increment * 0.7;
-      vector[hash3] += increment * 0.4;
+      addWeight(hash1, increment);
+      addWeight(hash2, increment * 0.7);
+      addWeight(hash3, increment * 0.4);
     }
 
     // 2. Character n-gram hashing for sub-word features (helps match similar word roots)
     for (let i = 0; i < text.length - 3; i++) {
       const ngram = text.substring(i, i + 4);
       const hash = this.hashString(ngram, 4) % this.dimensions;
-      vector[hash] += 0.05;
+      addWeight(hash, 0.05);
     }
 
     // 3. L2 Normalize the vector to unit length (critical for cosine similarity searches in pgvector)
     let sumOfSquares = 0;
-    for (let i = 0; i < this.dimensions; i++) {
-      sumOfSquares += vector[i] * vector[i];
+    for (const value of accum.values()) {
+      sumOfSquares += value * value;
     }
 
     const magnitude = Math.sqrt(sumOfSquares);
     if (magnitude > 0) {
-      for (let i = 0; i < this.dimensions; i++) {
-        vector[i] = vector[i] / magnitude;
-      }
-    } else {
-      vector[0] = 1.0;
+      return Array.from({ length: this.dimensions }, (_, idx) => (accum.get(idx) ?? 0) / magnitude);
     }
-
-    return vector;
+    return Array.from({ length: this.dimensions }, (_, idx) => (idx === 0 ? 1.0 : 0));
   }
 
   /**

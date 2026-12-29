@@ -24,9 +24,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
-import { db } from '../db';
-import { repositoryAnalysisRuns, repositorySnapshots, repositoryTasks } from '@shared/schema';
-import { eq, and, desc } from 'drizzle-orm';
+import { repositoryAnalysisRepository } from '../repositories/repositoryAnalysisRepository';
 import { isAuthenticated } from '../replitAuth';
 import { requireOrganization, type MultiTenantRequest } from '../middleware/multiTenant';
 import { idempotencyMiddleware } from '../middleware/idempotency';
@@ -245,13 +243,11 @@ router.get(
     const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
     const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-    const snapshots = await db
-      .select()
-      .from(repositorySnapshots)
-      .where(eq(repositorySnapshots.organizationId, organizationId))
-      .orderBy(desc(repositorySnapshots.createdAt))
-      .limit(query.limit)
-      .offset(offset);
+    const snapshots = await repositoryAnalysisRepository.listSnapshots(
+      organizationId,
+      query.limit,
+      offset
+    );
 
     res.json(
       createSuccessResponse(
@@ -277,12 +273,7 @@ router.get(
     const organizationId = requireOrganizationContext(req);
     const { id } = req.params;
 
-    const [snapshot] = await db
-      .select()
-      .from(repositorySnapshots)
-      .where(
-        and(eq(repositorySnapshots.id, id), eq(repositorySnapshots.organizationId, organizationId))
-      );
+    const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(id, organizationId);
 
     requireResource(snapshot, 'Repository snapshot');
 
@@ -306,15 +297,10 @@ router.post(
       const { id: snapshotId } = req.params;
       const { frameworks, depth } = req.body;
 
-      const [snapshot] = await db
-        .select()
-        .from(repositorySnapshots)
-        .where(
-          and(
-            eq(repositorySnapshots.id, snapshotId),
-            eq(repositorySnapshots.organizationId, organizationId)
-          )
-        );
+      const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+        snapshotId,
+        organizationId
+      );
 
       requireResource(snapshot, 'Repository snapshot');
 
@@ -358,24 +344,14 @@ router.get(
     const organizationId = requireOrganizationContext(req);
     const { id: snapshotId } = req.params;
 
-    const [snapshot] = await db
-      .select()
-      .from(repositorySnapshots)
-      .where(
-        and(
-          eq(repositorySnapshots.id, snapshotId),
-          eq(repositorySnapshots.organizationId, organizationId)
-        )
-      );
+    const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+      snapshotId,
+      organizationId
+    );
 
     requireResource(snapshot, 'Repository snapshot');
 
-    const [run] = await db
-      .select()
-      .from(repositoryAnalysisRuns)
-      .where(eq(repositoryAnalysisRuns.snapshotId, snapshotId))
-      .orderBy(desc(repositoryAnalysisRuns.createdAt))
-      .limit(1);
+    const run = await repositoryAnalysisRepository.getLatestAnalysisRun(snapshotId);
 
     res.json(
       createSuccessResponse(
@@ -405,15 +381,10 @@ router.get(
     const organizationId = requireOrganizationContext(req);
     const { id: snapshotId } = req.params;
 
-    const [snapshot] = await db
-      .select()
-      .from(repositorySnapshots)
-      .where(
-        and(
-          eq(repositorySnapshots.id, snapshotId),
-          eq(repositorySnapshots.organizationId, organizationId)
-        )
-      );
+    const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+      snapshotId,
+      organizationId
+    );
 
     requireResource(snapshot, 'Repository snapshot');
 
@@ -465,15 +436,10 @@ router.patch(
       const organizationId = requireOrganizationContext(req);
       const { id: snapshotId, findingId } = req.params;
 
-      const [snapshot] = await db
-        .select()
-        .from(repositorySnapshots)
-        .where(
-          and(
-            eq(repositorySnapshots.id, snapshotId),
-            eq(repositorySnapshots.organizationId, organizationId)
-          )
-        );
+      const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+        snapshotId,
+        organizationId
+      );
 
       requireResource(snapshot, 'Repository snapshot');
 
@@ -511,25 +477,14 @@ router.get(
     const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
     const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-    const [snapshot] = await db
-      .select()
-      .from(repositorySnapshots)
-      .where(
-        and(
-          eq(repositorySnapshots.id, snapshotId),
-          eq(repositorySnapshots.organizationId, organizationId)
-        )
-      );
+    const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+      snapshotId,
+      organizationId
+    );
 
     requireResource(snapshot, 'Repository snapshot');
 
-    const tasks = await db
-      .select()
-      .from(repositoryTasks)
-      .where(eq(repositoryTasks.snapshotId, snapshotId))
-      .orderBy(desc(repositoryTasks.createdAt))
-      .limit(query.limit)
-      .offset(offset);
+    const tasks = await repositoryAnalysisRepository.listTasks(snapshotId, query.limit, offset);
 
     res.json(
       createSuccessResponse(
@@ -562,15 +517,10 @@ router.patch(
       const organizationId = requireOrganizationContext(req);
       const { id: snapshotId, taskId } = req.params;
 
-      const [snapshot] = await db
-        .select()
-        .from(repositorySnapshots)
-        .where(
-          and(
-            eq(repositorySnapshots.id, snapshotId),
-            eq(repositorySnapshots.organizationId, organizationId)
-          )
-        );
+      const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+        snapshotId,
+        organizationId
+      );
 
       requireResource(snapshot, 'Repository snapshot');
 
@@ -581,11 +531,7 @@ router.patch(
         updates.completedBy = userId;
       }
 
-      const [updated] = await db
-        .update(repositoryTasks)
-        .set(updates)
-        .where(and(eq(repositoryTasks.id, taskId), eq(repositoryTasks.snapshotId, snapshotId)))
-        .returning();
+      const updated = await repositoryAnalysisRepository.updateTask(taskId, snapshotId, updates);
 
       requireResource(updated, 'Repository task');
 
@@ -614,15 +560,10 @@ router.delete(
       const organizationId = requireOrganizationContext(req);
       const { id: snapshotId } = req.params;
 
-      const [snapshot] = await db
-        .select()
-        .from(repositorySnapshots)
-        .where(
-          and(
-            eq(repositorySnapshots.id, snapshotId),
-            eq(repositorySnapshots.organizationId, organizationId)
-          )
-        );
+      const snapshot = await repositoryAnalysisRepository.getSnapshotInOrg(
+        snapshotId,
+        organizationId
+      );
 
       requireResource(snapshot, 'Repository snapshot');
 
@@ -632,14 +573,7 @@ router.delete(
         userId
       );
 
-      await db
-        .delete(repositorySnapshots)
-        .where(
-          and(
-            eq(repositorySnapshots.id, snapshotId),
-            eq(repositorySnapshots.organizationId, organizationId)
-          )
-        );
+      await repositoryAnalysisRepository.deleteSnapshotInOrg(snapshotId, organizationId);
 
       // CMP-H03 & EHR-07: Remove extracted repository files from disk (including read-only dirs)
       if (snapshot.extractedPath) {

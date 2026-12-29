@@ -1,7 +1,6 @@
 import { Client, AuthenticationProvider } from '@microsoft/microsoft-graph-client';
 import { logger } from '../utils/logger';
-import { AppError, ServiceUnavailableError } from '../utils/errorHandling';
-import { systemConfigService } from './systemConfigService';
+import { AppError } from '../utils/errorHandling';
 
 /**
  * Custom authentication provider for Microsoft Graph

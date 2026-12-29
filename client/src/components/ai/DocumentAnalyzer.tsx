@@ -88,7 +88,7 @@ export function DocumentAnalyzer({ className }: AnalyzerProps) {
       });
       return response?.data ?? response;
     },
-    onSuccess: (data) => {
+    onSuccess: () => {
       toast({
         title: "Profile Extracted",
         description: "Company information has been extracted from the document.",

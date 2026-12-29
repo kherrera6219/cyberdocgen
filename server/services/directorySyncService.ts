@@ -1,7 +1,7 @@
 import { LRUCache } from 'lru-cache';
 import { db } from '../db';
-import { users, type User } from '@shared/schema';
-import { eq, and } from 'drizzle-orm';
+import { users } from '@shared/schema';
+import { eq } from 'drizzle-orm';
 import { logger } from '../utils/logger';
 
 export type DirectoryProvider = 'okta' | 'entra-id' | 'gusto' | 'rippling';

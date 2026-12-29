@@ -10,40 +10,9 @@ import { ProfileForm, type ProfileFormData } from "@/components/profile/ProfileF
 import { PreferencesForm, type PreferencesFormData } from "@/components/profile/PreferencesForm";
 import { NotificationSettingsForm, type NotificationsFormData } from "@/components/profile/NotificationSettingsForm";
 import { SecuritySettings } from "@/components/profile/SecuritySettings";
+import type { ProfileData } from "@/components/profile/types";
 
-// Type definitions
-export interface ProfileData {
-  id: string;
-  email: string;
-  firstName: string | null;
-  lastName: string | null;
-  profileImageUrl: string | null;
-  role: string;
-  phoneNumber: string | null;
-  emailVerified: boolean;
-  phoneVerified: boolean;
-  twoFactorEnabled: boolean;
-  profilePreferences: {
-    theme?: "light" | "dark" | "system";
-    language?: string;
-    timezone?: string;
-    dateFormat?: string;
-    dashboardLayout?: "compact" | "standard" | "expanded";
-    defaultFramework?: string;
-    aiAssistantEnabled?: boolean;
-  };
-  notificationSettings: {
-    emailNotifications?: boolean;
-    documentUpdates?: boolean;
-    complianceAlerts?: boolean;
-    teamActivity?: boolean;
-    weeklyDigest?: boolean;
-    securityAlerts?: boolean;
-    marketingEmails?: boolean;
-  };
-  createdAt: string;
-  lastLoginAt: string | null;
-}
+export type { ProfileData, ProfilePreferences, NotificationSettings } from "@/components/profile/types";
 
 function ProfileSettingsSkeleton() {
   return (

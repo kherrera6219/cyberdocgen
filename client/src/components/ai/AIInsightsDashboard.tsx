@@ -38,7 +38,7 @@ interface AIInsightsDashboardProps {
   onViewDetails?: () => void;
 }
 export function AIInsightsDashboard({ 
-  companyProfile, 
+  companyProfile: _companyProfile, 
   documentsCount = 0, 
   totalDocumentsCount = 0,
   frameworksActive = 0,

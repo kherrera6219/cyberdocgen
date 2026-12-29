@@ -1,5 +1,5 @@
 import { db } from '../db';
-import { agentMessageInbox, type AgentMessage, type InsertAgentMessage } from '@shared/schema';
+import { agentMessageInbox, type AgentMessage } from '@shared/schema';
 import { eq, and, desc, asc, inArray, sql } from 'drizzle-orm';
 import { logger } from '../utils/logger';
 

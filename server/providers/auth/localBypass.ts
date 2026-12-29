@@ -150,11 +150,87 @@ export class LocalAuthBypassProvider implements IAuthProvider {
 
 const LOCAL_BYPASS_EXCLUDED_PATHS = ['/metrics', '/live', '/ready', '/health'];
 
+const NON_LOOPBACK_PUBLIC_API_PATHS = ['/api/config', '/api/health'];
+
+const STATIC_ASSET_EXTENSIONS = new Set([
+  '.js',
+  '.mjs',
+  '.css',
+  '.map',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.svg',
+  '.ico',
+  '.webp',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.eot',
+  '.json',
+  '.txt',
+  '.html',
+]);
+
 function isLocalBypassExcludedPath(pathname: string | undefined): boolean {
   if (!pathname) return false;
   return LOCAL_BYPASS_EXCLUDED_PATHS.some(
     (excluded) => pathname === excluded || pathname.startsWith(`${excluded}/`)
   );
+}
+
+/**
+ * OPS-M4: Allow non-loopback LAN clients to fetch static assets, /api/config, and /api/health/*
+ * without injecting the synthetic local admin user, while still blocking synthetic admin injection
+ * on authenticated API routes from non-loopback peers.
+ */
+function isNonLoopbackPublicPath(pathname: string | undefined): boolean {
+  if (!pathname) return false;
+
+  if (
+    NON_LOOPBACK_PUBLIC_API_PATHS.some(
+      (allowed) => pathname === allowed || pathname.startsWith(`${allowed}/`)
+    )
+  ) {
+    return true;
+  }
+
+  if (pathname.startsWith('/api')) {
+    return false;
+  }
+
+  if (
+    pathname === '/' ||
+    pathname === '/index.html' ||
+    pathname === '/favicon.ico' ||
+    pathname === '/manifest.json' ||
+    pathname === '/robots.txt' ||
+    pathname.startsWith('/assets/') ||
+    pathname.startsWith('/static/') ||
+    pathname.startsWith('/images/') ||
+    pathname.startsWith('/fonts/') ||
+    pathname.startsWith('/icons/')
+  ) {
+    return true;
+  }
+
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    (pathname.startsWith('/@') || pathname.startsWith('/src/') || pathname.startsWith('/node_modules/'))
+  ) {
+    return true;
+  }
+
+  const lastDot = pathname.lastIndexOf('.');
+  if (lastDot !== -1) {
+    const ext = pathname.slice(lastDot).toLowerCase();
+    if (STATIC_ASSET_EXTENSIONS.has(ext)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -188,7 +264,14 @@ export function localAuthBypassMiddleware(
   }
 
   if (normalizedIp.length > 0 && !isLoopbackAddress(normalizedIp)) {
-    logger.warn('[LocalAuthBypassProvider] Blocked non-loopback local bypass request', { ip: normalizedIp });
+    if (isNonLoopbackPublicPath(req.path)) {
+      next();
+      return;
+    }
+    logger.warn('[LocalAuthBypassProvider] Blocked non-loopback local bypass request', {
+      ip: normalizedIp,
+      path: req.path,
+    });
     res.status(403).json({ message: 'Local auth bypass only accepts loopback requests' });
     return;
   }

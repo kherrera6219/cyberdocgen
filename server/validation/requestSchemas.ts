@@ -331,7 +331,7 @@ export type ComplianceChatRequestInput = z.infer<typeof complianceChatRequestSch
 
 export const exportDocumentRequestSchema = z.object({
   content: z.string().min(1, 'Content is required'),
-  format: z.enum(['pdf', 'docx', 'txt', 'html', 'md']),
+  format: z.enum(['pdf', 'docx', 'txt', 'html', 'md', 'markdown', 'json']),
   filename: z.string().optional(),
 });
 
@@ -354,6 +354,8 @@ export const generateDocumentRequestSchema = z.object({
   documentType: z.string().min(1, 'Document type is required'),
   templateId: z.string().optional(),
   variables: z.record(z.any()).optional(),
+  selectedModel: z.string().trim().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(64).optional(),
 });
 
 export const generationJobCreateSchema = z.object({

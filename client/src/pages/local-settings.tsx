@@ -31,7 +31,6 @@ import {
   Globe,
   FileArchive,
   Key,
-  ShieldAlert,
   Users,
   Server
 } from 'lucide-react';

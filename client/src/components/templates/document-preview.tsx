@@ -24,7 +24,7 @@ interface DocumentPreviewProps {
 const COMPLEXITY_LEVELS = ['Basic', 'Intermediate', 'Advanced'] as const;
 
 export function DocumentPreview({ templates, framework }: DocumentPreviewProps) {
-  const [selectedTemplate, setSelectedTemplate] = useState<DocumentTemplate | null>(null);
+  const [_selectedTemplate, setSelectedTemplate] = useState<DocumentTemplate | null>(null);
 
   const getComplexityColor = (complexity?: string) => {
     switch (complexity) {

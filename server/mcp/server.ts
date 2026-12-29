@@ -529,8 +529,7 @@ mcpRouter.post('/tools/batch', aiLimiter, async (req: any, res) => {
 
     // Phase 1: Pre-validate EVERY batch item before executing ANY side-effecting tool (API-05)
     const validatedExecutions: Array<{ toolName: string; parameters: Record<string, any> }> = [];
-    for (let i = 0; i < executions.length; i++) {
-      const execution = executions[i];
+    for (const [i, execution] of executions.entries()) {
       if (!execution || typeof execution !== 'object' || Array.isArray(execution)) {
         return res.status(400).json({
           success: false,

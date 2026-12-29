@@ -1,445 +1,160 @@
 # Deployment Guide
 
-## Overview
+**CyberDocGen `2.4.0`** supports four verified deployment topologies sharing the same strict TypeScript (`noImplicitAny: true`) codebase and 76-table / 194-index Drizzle PostgreSQL schema:
 
-CyberDocGen supports **two deployment modes**:
-
-1. **Cloud Mode (SaaS)**: Multi-tenant web application on Replit with PostgreSQL and cloud storage
-2. **Desktop Mode (Windows 11)**: Standalone offline application with embedded PGlite WASM (with pgvector) and local file storage
-
-This guide covers both deployment configurations.
+1. **Docker & Docker Compose** (`Dockerfile`, `Dockerfile.dev`, `docker-compose.yml`, `docker-compose.prod.yml`)
+2. **Kubernetes Cloud (`k8s/`)** — Horizontally scalable multi-tenant cloud mode on PostgreSQL 16+ & GCS
+3. **Windows Electron Desktop (`npm run build:win`)** — Local-first offline desktop app with embedded PGlite WASM (`pgvector`)
+4. **Firebase Cloud Functions (Optional)** — Isolated HTTP adapter via `server/firebase.ts`
 
 ---
 
-## Windows Desktop Deployment
+## 1. Docker & Docker Compose Deployment
 
-### Deployment Strategy
+### Hardened Container Architecture
+- **Base Images**: `node:22.14.0-alpine` (app) and `postgres:16.8-alpine` (database)
+- **Non-Root Security**: Both `Dockerfile` and `Dockerfile.dev` run as explicit non-root UID/GID `10001:10001` (`appuser:appgroup`), drop all Linux capabilities (`cap_drop: [ALL]`), enforce `no-new-privileges:true`, and run with `read_only: true` + `tmpfs: /tmp:noexec,nosuid,size=128m`.
+- **Production Layer Efficiency (`Dockerfile`)**: Copies `dist/` (including `dist/index.cjs`, `dist/public`, `dist/migrations/postgres`, and `dist/migrations/pglite`) with `--chown=10001:10001` and switches to `USER 10001:10001` before `npm ci --omit=dev` (avoiding duplicate recursive `chown -R` layer bloat).
+- **Development Read-Only Rootfs (`Dockerfile.dev`)**: Sets `ENV NPM_CONFIG_CACHE=/tmp/.npm` and runs `CMD ["./node_modules/.bin/tsx", "server/index.ts"]` so dev containers start cleanly under `docker-compose.yml`'s `read_only: true` root filesystem.
+- **Health Checks & Graceful Shutdown**: Container `HEALTHCHECK` probes `http://127.0.0.1:5000/live`, and Node runs directly as PID 1 (`stop_grace_period: 30s`) so `SIGTERM`/`SIGINT` trigger clean connection draining.
 
-**Target Platform:** Windows 11 (x64)  
-**Packaging:** NSIS Installer (`.exe`) for local distribution  
-**Microsoft Store Option:** APPX package for Partner Center submission
+### Development Compose
+```bash
+docker compose up --build
+```
+Starts PostgreSQL 16.8 and the hot-reloading Express + Vite dev server on `http://127.0.0.1:5000`.
 
-### Build Process
-
-#### Prerequisites
-- Node.js 22+
-- Windows 11 development machine
-- Application icon in `build/icon.ico` (multi-resolution: 16x16 to 256x256)
-
-#### Build Commands
+### Hardened Production Compose
+Export or populate `.env` with all required cloud secrets (see `.env.production.example`):
 
 ```bash
-# Full desktop build (includes all steps)
+export DATABASE_URL="postgresql://cyberdocgen_user:STRONG_PASS@postgres:5432/cyberdocgen"
+export POSTGRES_USER="cyberdocgen_user"
+export POSTGRES_PASSWORD="STRONG_PASS"
+export SESSION_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+export ENCRYPTION_KEY="$(npx tsx scripts/generate-encryption-key.ts)"
+export DATA_INTEGRITY_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+export AUDIT_LOG_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+export ALLOWED_ORIGINS="https://app.your-domain.com"
+export BASE_URL="https://app.your-domain.com"
+export STORAGE_BUCKET="cyberdocgen-prod-documents"
+export METRICS_API_KEY="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+
+docker compose -f docker-compose.prod.yml up --build -d
+```
+
+---
+
+## 2. Kubernetes Cloud Deployment (`k8s/`)
+
+### Manifest Overview
+| Manifest | Purpose |
+|---|---|
+| `k8s/namespace.yaml` | Dedicated `cyberdocgen` namespace |
+| `k8s/configmap.yaml` | Non-secret runtime config (`NODE_ENV`, `DEPLOYMENT_MODE=cloud`, `LOCAL_SERVER=true`, `ALLOWED_ORIGINS`, `BASE_URL`, `STORAGE_BUCKET`, `OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| `k8s/external-secret.yaml.example` / `k8s/secret.yaml.example` | Secret provisioning for `DATABASE_URL`, `SESSION_SECRET`, `ENCRYPTION_KEY`, `DATA_INTEGRITY_SECRET`, `AUDIT_LOG_SECRET`, `METRICS_API_KEY`, AI provider keys, and optional `SENTRY_DSN` |
+| `k8s/migration-job.yaml` | Pre-deployment PostgreSQL migration Job running idempotent Drizzle SQL migrations under `pg_advisory_lock(8842109)` |
+| `k8s/deployment.yaml` | 3+ replicas, UID/GID `10001`, `RuntimeDefault` seccomp, `readOnlyRootFilesystem: true`, `automountServiceAccountToken: false`, `startupProbe`/`livenessProbe` (`/live`), `readinessProbe` (`/ready`), `preStop` sleep 5, optional `SENTRY_DSN` `secretKeyRef` |
+| `k8s/service.yaml` | ClusterIP Service targeting `app: cyberdocgen` |
+| `k8s/pdb.yaml` & `k8s/hpa.yaml` | PodDisruptionBudget (`minAvailable: 2`) and HorizontalPodAutoscaler (`3`–`12` replicas) |
+| `k8s/network-policy.yaml` | Default-deny ingress/egress with explicit allow rules for `ingress-nginx`, `monitoring`, PostgreSQL `5432`, CoreDNS `53`, OTel `4317/4318`, and external HTTPS `443` (blocking `169.254.169.254/32` and RFC1918) |
+| `k8s/ingress.yaml` | TLS-terminated HTTPS ingress |
+
+### Important Kubernetes Hardening Guarantees
+- **Migration Job Label Separation**: `k8s/migration-job.yaml` uses `app: cyberdocgen-migration` (NOT `app: cyberdocgen`), preventing the Kubernetes `Service` and `PodDisruptionBudget` from routing live HTTP traffic to ephemeral migration pods during rollouts.
+- **Single Source of Truth for `LOCAL_SERVER`**: Configured once without duplicate env overrides across `configmap.yaml` and `deployment.yaml`.
+- **Optional `SENTRY_DSN` Secret Injection**: `k8s/deployment.yaml` mounts `SENTRY_DSN` from `cyberdocgen-secrets` (`key: sentry-dsn`, `optional: true`) so error tracking can be enabled without baking DSNs into images or ConfigMaps.
+- **Cloud Migration Path Resolution**: In container builds, `server/config/runtime.ts` resolves migrations from `dist/migrations/postgres` (or `MIGRATIONS_PATH` override) and `PostgresDbProvider.migrate()` fails loudly if the migrations folder is missing.
+
+### Rollout Sequence
+```bash
+kubectl apply -f k8s/namespace.yaml
+# Provision cyberdocgen-secrets via External Secrets Operator or CSI driver
+kubectl apply -f k8s/configmap.yaml
+kubectl apply -f k8s/migration-job.yaml
+kubectl wait --for=condition=complete job/cyberdocgen-db-migrate -n cyberdocgen --timeout=300s
+kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml -f k8s/pdb.yaml -f k8s/hpa.yaml -f k8s/network-policy.yaml -f k8s/ingress.yaml
+```
+
+---
+
+## 3. Windows Desktop Deployment (Electron 45)
+
+CyberDocGen ships a standalone Windows 10/11 (x64) desktop application powered by **Electron 45** and **embedded PGlite WASM (`pgvector`)** — no external PostgreSQL server or legacy SQLite native modules required.
+
+### Build Commands
+```powershell
+# Standard NSIS installer build (Vite client + CJS server/Electron bundle + electron-builder)
 npm run build:win
 
-# Or step-by-step:
-npm run windows:validate   # Validate Windows packaging config/assets
-npm run build              # Build frontend (Vite)
-npm run electron:build     # Build Electron main process
-npm run electron:prepare-@electric-sql/pglite # Stage Electron ABI prebuilt @electric-sql/pglite binary
-npx electron-builder build --win nsis # Package installer
-npm run build:store        # Build APPX package for Microsoft Store
-node scripts/verify-build.js # Verify build artifacts + local startup probes
+# Release build (with Authenticode code-signing policy in CI)
+npm run build:win:release
+
+# Validate packaging config & assets
+npm run windows:validate
+
+# Verify compiled dist artifacts
+npm run verify:build
 ```
 
-#### Output
-
-```
-dist/packaging/
-├── CyberDocGen-Setup-<version>.exe  # NSIS installer
-├── CyberDocGen-Store-<version>.appx # Microsoft Store package
-└── win-unpacked/                # Portable/testing version
+### Build Output (`dist/release/`)
+```text
+dist/release/
+├── CyberDocGen-Setup-2.4.0.exe  # Assisted NSIS installer
+└── win-unpacked/                # Portable executable folder for testing
 ```
 
-### Installation Behavior
+### Desktop Runtime Characteristics
+- **Canonical Data Directory**: `%APPDATA%\cyberdocgen\` (automatically performs a safe, one-time migration from legacy `%APPDATA%\rest-express\` if present).
+- **Database**: Embedded PGlite WASM at `%APPDATA%\cyberdocgen\pgdata\` (76 tables, 194 indexes, `pgvector` bundled in `app.asar.unpacked/dist/`).
+- **Secrets**: `ENCRYPTION_KEY`, `DATA_INTEGRITY_SECRET`, `AUDIT_LOG_SECRET`, and `SESSION_SECRET` are encrypted via OS `safeStorage` (Windows DPAPI) in `%APPDATA%\cyberdocgen\security\backend-secrets.json`.
+- **IPC & Shutdown**: Per-launch `LOCAL_IPC_TOKEN` header injected by the main process, `process.parentPort` graceful shutdown (also invoked before `autoUpdater.quitAndInstall()`), and loopback-only `POST /api/local/shutdown` for `stop.bat`.
+- **Windows Event Log**: Strictly opt-in via `ENABLE_WINDOWS_EVENT_LOG=true` (disabled by default to avoid non-admin PowerShell startup stalls).
 
-- **Scope:** Per-user (no admin rights required)
-- **Installer Flow:** Assisted NSIS wizard (`oneClick: false`)
-- **Install Location:** User-selectable (default `%LOCALAPPDATA%\Programs\CyberDocGen`)
-- **Data Location:** `%APPDATA%\Roaming\rest-express`
-- **Shortcuts:** Desktop + Start Menu
-- **Progress UX:** Standard progress pages for install and uninstall
-- **Completion UX:** Explicit completion notifications for install and uninstall
-- **Uninstall:** Registered in Apps & Features
-- **Uninstall Data Choice:** User can keep or delete runtime data (including `%APPDATA%\rest-express`, `%LOCALAPPDATA%\rest-express`, and legacy `%APPDATA%\CyberDocGen` / `%LOCALAPPDATA%\CyberDocGen` paths).
-
-### First Run Requirements (Desktop Mode)
-
-No cloud database setup is required for local desktop usage. End users only need to add AI provider API keys in the app after installation:
-
-- OpenAI
-- Anthropic
-- Google AI
-
-### Local Mode Configuration
-
-Desktop app automatically runs in local mode with:
-
-- **Database:** PGlite WASM at `%APPDATA%\cyberdocgen\.pgdata`
-- **Storage:** Local files at `%APPDATA%\Roaming\rest-express\files`
-- **Authentication:** Bypassed (auto-login as "Local Admin")
-- **Server:** Localhost-only binding (`127.0.0.1:5231`)
-- **Secrets:** Windows Credential Manager (via keytar)
-- **Local Backend Secrets:** auto-provisioned/persisted in `%APPDATA%\Roaming\rest-express\security\backend-secrets.json` when not explicitly provided
-
-### Distribution Options
-
-#### Option 1: Direct Download (Current)
-- Host `.exe` on website or GitHub Releases
-- Users download and run installer
-- Requires code signing certificate to avoid SmartScreen warnings
-
-#### Option 2: Microsoft Store
-- Build APPX packaging (`npm run build:store`)
-- Submit via Microsoft Partner Center
-- Automatic updates via Windows Store (replaces direct NSIS release channel)
-- See [`MICROSOFT_STORE_SUBMISSION_GUIDE.md`](../MICROSOFT_STORE_SUBMISSION_GUIDE.md)
-
-### Code Signing (Required for Production)
-
-```powershell
-# Sign the installer (requires Authenticode certificate)
-SignTool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a "dist/packaging/CyberDocGen-Setup-<version>.exe"
-```
-
-**Certificate Options:**
-- **EV Certificate:** Immediate trust, $400-500/year (DigiCert, Sectigo)
-- **Standard Certificate:** Reputation build-up, $100-200/year
-
-### Auto-Updates
-
-Configured via `electron-updater`:
-
-```yaml
-# electron-builder.yml
-publish:
-  provider: github
-  owner: kherrera6219
-  repo: cyberdocgen
-  releaseType: release
-```
-
-Updates are opt-in for direct desktop builds (`ENABLE_AUTO_UPDATES=true`) and disabled for Microsoft Store packages (Store handles updates).
-
-### Troubleshooting Desktop Builds
-
-**Issue:** Icon not appearing  
-**Solution:** Verify `build/icon.ico` exists and is referenced in `electron-builder.yml`
-
-**Issue:** SmartScreen warning  
-**Solution:** Sign installer with Authenticode certificate
-
-**Issue:** Server fails to start  
-**Solution:** Check logs at `%APPDATA%\Roaming\rest-express\logs`
+See [WINDOWS_DESKTOP_GUIDE.md](WINDOWS_DESKTOP_GUIDE.md) for the complete desktop installation, signing, smoke testing, and troubleshooting guide.
 
 ---
 
-## Cloud Deployment (Replit/SaaS)
+## 4. Production Environment Variables & Security Configuration
 
+### Required Cloud Production Variables
+| Variable | Requirement |
+|---|---|
+| `NODE_ENV=production` & `DEPLOYMENT_MODE=cloud` | Enables cloud multi-tenant security posture |
+| `LOCAL_SERVER=true` | Enables standalone HTTP server binding (ignored in Firebase Cloud Functions) |
+| `DATABASE_URL` | PostgreSQL 16+ URI (`sslmode=require`) |
+| `SESSION_SECRET` | `>= 32` chars (session cookies use `httpOnly: true`, `secure: true`, `sameSite: 'lax'`) |
+| `ENCRYPTION_KEY` | 64-character hex AES-256-GCM key (`npx tsx scripts/generate-encryption-key.ts`) |
+| `DATA_INTEGRITY_SECRET` | `>= 32` chars HMAC key for manifests & backups |
+| `AUDIT_LOG_SECRET` | `>= 32` chars HMAC key for tamper-evident audit chain |
+| `ALLOWED_ORIGINS` & `BASE_URL` | Explicit CORS origin allowlist (no wildcards) & public canonical URL |
+| `STORAGE_BUCKET` | Cloud Storage bucket name |
 
+### Optional Observability & Feature Flags
+- `METRICS_API_KEY`: Protects `GET /metrics` (`x-metrics-key` or `Authorization: Bearer`)
+- `OTEL_EXPORTER_OTLP_ENDPOINT`: Enables preloaded OpenTelemetry tracing (`server/instrument.ts`)
+- `SENTRY_DSN`: Enables backend Sentry error tracking and dynamically adds its ingest origin to CSP `connect-src`
+- `ENABLE_SWAGGER=true`: Exposes `/api-docs` and `/api-docs.json` in production (disabled by default in production)
+- `ENABLE_WINDOWS_EVENT_LOG=true`: Opt-in Windows Event Viewer logging on Windows servers
+- `FF_AI_GENERATION`, `FF_CONNECTORS_SYNC`, `FF_MAINTENANCE_READONLY`, `FF_WEB_CRAWLER`: Runtime feature flag overrides (also manageable via `GET/PUT /api/admin/feature-flags`)
 
-## Prerequisites
+### Security Middleware & Probes
+- **Health Probes**: `GET /live` (liveness), `GET /ready` (readiness, returns `503` during graceful shutdown or DB/migration failure), `GET /health` (detailed summary), `GET /metrics` (Prometheus text exposition).
+- **Sessions & MFA**: `connect-pg-simple` sessions with `sameSite: 'lax'` and explicit `session.save()` before OAuth redirects; two-step `pendingMfaUserId` MFA login verification.
+- **CSRF**: Session-bound double-submit CSRF verified with `crypto.timingSafeEqual` (explicitly exempting public `/api/contact-messages`, `/api/telemetry/web-vitals`, `/api/health/metrics`, `/api/client-errors`, and pre-auth/pre-MFA endpoints).
+- **Database Hardening**: 25-table PostgreSQL Row-Level Security (RLS) + immutable `audit_logs` trigger applied by `0001_enterprise_hardening.sql`.
 
-### Required Services
-- **Replit Account**: Pro or higher for production deployments
-- **Database**: Neon PostgreSQL (configured automatically)
-- **Object Storage**: Replit Object Storage or Google Cloud Storage
-- **AI Services**: OpenAI, Anthropic, and Google AI API keys
+---
 
-### Environment Variables
-Set these secrets in your Repl or environment:
+## 5. Verification & Rollback
 
+### Post-Deployment Smoke Checks
 ```bash
-# Required - AI Services
-OPENAI_API_KEY=sk-proj-...
-ANTHROPIC_API_KEY=sk-ant-...
-GOOGLE_GENERATIVE_AI_KEY=AIza...
-
-# Required - Database
-DATABASE_URL=postgresql://... (auto-configured on Replit)
-
-# Required - Security
-SESSION_SECRET=... (minimum 32 characters, auto-generated recommended)
-ENCRYPTION_KEY=... (32-byte hex key for AES-256)
-
-# Object Storage (auto-configured on Replit)
-DEFAULT_OBJECT_STORAGE_BUCKET_ID=...
-PUBLIC_OBJECT_SEARCH_PATHS=...
-PRIVATE_OBJECT_DIR=...
-
-# Optional - Application Configuration
-NODE_ENV=production
-PORT=5000
-LOG_LEVEL=info
-
-# Optional - Rate Limiting
-RATE_LIMIT_MAX=1000
-RATE_LIMIT_WINDOW_MS=900000
-
-# Optional - Cloud Integrations
-GOOGLE_CLIENT_ID=...
-GOOGLE_CLIENT_SECRET=...
-MICROSOFT_CLIENT_ID=...
-MICROSOFT_CLIENT_SECRET=...
+curl -sf https://app.your-domain.com/live
+curl -sf https://app.your-domain.com/ready
+curl -sf https://app.your-domain.com/api/v1/config
+curl -sf -H "Authorization: Bearer $METRICS_API_KEY" https://app.your-domain.com/metrics | head -n 20
 ```
 
-## Deployment Process
-
-### Automatic Deployment
-1. **Code Push**: Push changes to main branch
-2. **Build Process**: Automatic TypeScript compilation and bundling
-3. **Health Checks**: Pre-deployment validation
-4. **Rolling Deployment**: Zero-downtime updates
-5. **Post-Deploy**: Health verification and monitoring
-
-### Manual Deployment
-```bash
-# Build the application
-npm run build
-
-# Run database migrations
-npm run db:push
-
-# Start the production server
-npm start
-```
-
-## Build Configuration
-
-### TypeScript Compilation
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "commonjs",
-    "strict": true,
-    "esModuleInterop": true,
-    "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true
-  }
-}
-```
-
-### Production Optimizations
-- **Bundle Optimization**: Vite production build with tree shaking
-- **Code Splitting**: Dynamic imports for large components
-- **Compression**: Gzip compression for static assets
-- **Minification**: JavaScript and CSS minification
-
-## Database Setup
-
-### Initial Setup
-```bash
-# Push schema to database
-npm run db:push
-
-# Verify connection
-npm run db:check
-```
-
-### Migration Strategy
-- **Schema Changes**: Use Drizzle Kit for safe migrations
-- **Data Migration**: Custom scripts for data transformations
-- **Rollback**: Maintain migration rollback procedures
-- **Backup**: Automated database backups before deployments
-
-## Health Monitoring
-
-### Health Check Endpoints
-```bash
-# System health
-GET /health
-
-# AI services health
-GET /api/ai/health
-
-# Database connectivity
-GET /api/health/database
-```
-
-### Monitoring Metrics
-- **Response Times**: API endpoint performance
-- **Error Rates**: 4xx and 5xx response tracking
-- **AI Usage**: Model usage and success rates
-- **Database Performance**: Query times and connection health
-
-## Security Configuration
-
-### Production Security
-- **HTTPS Only**: Force TLS 1.3 encryption
-- **Security Headers**: CSP, HSTS, XSS protection, frame options
-- **Rate Limiting**: Production-tuned (1000 req/15min general, 10/hour AI)
-- **CORS**: Strict origin validation and credential handling
-- **CSRF Protection**: Session-bound tokens for all state-changing operations
-- **Threat Detection**: Real-time pattern detection and automated blocking
-- **MFA Enforcement**: Required for high-risk operations
-
-### Security Middleware Stack
-The following middleware is applied in order:
-
-1. **Security Headers** - CORS, CSP, XSS protection
-2. **Cookie Parser** - Secure cookie handling
-3. **CSRF Protection** - Token validation
-4. **Threat Detection** - Pattern-based threat identification
-5. **Audit Logger** - Immutable activity logging
-6. **Route Access Validation** - Access control checks
-7. **Performance Logging** - Request/response metrics
-8. **Rate Limiting** - Request throttling
-9. **MFA Enforcement** - Multi-factor authentication checks
-10. **Request Validation** - Zod schema validation
-
-### API Security Configuration
-```typescript
-// Production security configuration
-securityHeaders: {
-  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'X-XSS-Protection': '1; mode=block',
-  'Content-Security-Policy': "default-src 'self'",
-  'Referrer-Policy': 'strict-origin-when-cross-origin'
-}
-
-rateLimits: {
-  general: { max: 1000, windowMs: 900000 },
-  ai: { max: 10, windowMs: 3600000 },
-  auth: { max: 5, windowMs: 900000 }
-}
-```
-
-## Performance Optimization
-
-### Client-Side Performance
-- **Code Splitting**: Route-based and component-based splitting
-- **Lazy Loading**: Deferred loading of non-critical components
-- **Caching**: Aggressive caching for static assets
-- **Bundle Analysis**: Regular bundle size optimization
-
-### Server-Side Performance
-- **Connection Pooling**: Database connection optimization
-- **Response Caching**: Strategic API response caching
-- **Compression**: Gzip/Brotli compression
-- **Request Optimization**: Efficient query patterns
-
-## Scaling Configuration
-
-### Horizontal Scaling
-- **Stateless Design**: Session storage in database
-- **Load Balancing**: Ready for multi-instance deployment
-- **Database Scaling**: Connection pooling and read replicas
-- **Cache Strategy**: Distributed caching preparation
-
-### Resource Limits
-```yaml
-resources:
-  memory: "1Gi"
-  cpu: "500m"
-scaling:
-  minReplicas: 1
-  maxReplicas: 10
-  targetCPU: 70
-```
-
-## Backup & Recovery
-
-### Automated Backups
-- **Database**: Daily automated backups with 30-day retention
-- **Object Storage**: Cross-region replication
-- **Configuration**: Environment variable backup
-- **Code**: Git-based version control
-
-### Recovery Procedures
-1. **Database Recovery**: Point-in-time recovery from backups
-2. **Application Recovery**: Rollback to previous deployment
-3. **Data Recovery**: Object storage restoration
-4. **Full System Recovery**: Complete environment restoration
-
-## Logging & Monitoring
-
-### Application Logging
-```typescript
-// Structured logging
-logger.info('User action', {
-  userId: req.user.id,
-  action: 'document_create',
-  resourceId: document.id,
-  timestamp: new Date().toISOString()
-});
-```
-
-### Log Aggregation
-- **Centralized Logging**: All application logs in structured format
-- **Error Tracking**: Automatic error detection and alerting
-- **Performance Monitoring**: Response time and throughput tracking
-- **Security Logging**: Authentication and authorization events
-
-## Environment-Specific Configuration
-
-### Development
-```bash
-NODE_ENV=development
-LOG_LEVEL=debug
-CORS_ORIGIN=http://localhost:3000
-RATE_LIMIT_ENABLED=false
-```
-
-### Staging
-```bash
-NODE_ENV=staging
-LOG_LEVEL=info
-CORS_ORIGIN=https://staging.example.com
-RATE_LIMIT_ENABLED=true
-```
-
-### Production
-```bash
-NODE_ENV=production
-LOG_LEVEL=warn
-CORS_ORIGIN=https://app.example.com
-RATE_LIMIT_ENABLED=true
-SECURITY_HEADERS=strict
-```
-
-## Troubleshooting
-
-### Common Issues
-1. **Database Connection**: Check DATABASE_URL and network connectivity
-2. **AI Service Errors**: Verify API keys and rate limits
-3. **Authentication Issues**: Check session configuration and CORS
-4. **Performance Issues**: Monitor database queries and API response times
-
-### Debug Procedures
-```bash
-# Check application health
-curl https://your-app.repl.co/health
-
-# Verify database connectivity
-npm run db:check
-
-# Test AI services
-curl -X GET https://your-app.repl.co/api/ai/health
-
-# Monitor application logs
-npm run logs:tail
-```
-
-### Rollback Procedures
-1. **Immediate Rollback**: Revert to previous deployment
-2. **Database Rollback**: Restore from backup if needed
-3. **Configuration Rollback**: Restore environment variables
-4. **Verification**: Health check after rollback
-
-## Maintenance
-
-### Regular Maintenance
-- **Dependency Updates**: Monthly security updates
-- **Database Optimization**: Quarterly performance tuning
-- **Log Cleanup**: Automated log rotation and cleanup
-- **Security Audits**: Regular security assessments
-
-### Update Procedures
-1. **Test Updates**: Verify in staging environment
-2. **Backup**: Create pre-update backup
-3. **Deploy**: Rolling deployment with health checks
-4. **Verify**: Post-deployment verification
-5. **Monitor**: Continuous monitoring after updates
+### CI/CD Security Gates
+Every release is validated in `.github/workflows/ci.yml` across TypeScript (`noImplicitAny: true`), ESLint, schema parity (`npm run db:validate-parity`), Vitest coverage + WCAG 2.1 AA accessibility, Playwright E2E, bundle budgets, CycloneDX SBOM, `AGPL;SSPL` license scan, Trivy container scanning, Cosign keyless signing, and production `npm audit --omit=dev` (0 Critical CVEs; time-boxed waiver strictly scoped to upstream-blocked `GHSA-mrhx-c7xc-m3w5` on `zod`/`openai`).

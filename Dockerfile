@@ -44,26 +44,32 @@ ENV NODE_ENV=production \
     LOCAL_SERVER=true \
     HOST=0.0.0.0 \
     PORT=5000 \
+    NPM_CONFIG_CACHE=/tmp/.npm \
     BUILD_SHA=$BUILD_SHA \
     APP_VERSION=$BUILD_REF
 
 # Create explicit non-root UID/GID 10001 aligned with Kubernetes securityContext
+# and prepare /app and writable npm cache directory before switching to non-root
 RUN addgroup -g 10001 -S appgroup \
-    && adduser -u 10001 -S appuser -G appgroup
+    && adduser -u 10001 -S appuser -G appgroup \
+    && chown 10001:10001 /app \
+    && mkdir -p /tmp/.npm \
+    && chown 10001:10001 /tmp/.npm \
+    && chmod 1777 /tmp
 
-# Install production-only dependencies
-COPY --chown=appuser:appgroup package*.json ./
+# Switch to non-root before installing dependencies to avoid a 100+ MB duplicate
+# layer from a post-install recursive chown -R
+USER 10001:10001
+
+# Install production-only dependencies as non-root UID/GID 10001
+COPY --chown=10001:10001 package*.json ./
 RUN npm ci --omit=dev --ignore-scripts \
-    && npm cache clean --force
+    && npm cache clean --force \
+    && rm -rf /tmp/.npm
 
 # Copy complete dist artifact (dist/index.cjs, dist/public, dist/migrations/postgres,
-# dist/migrations/pglite, and any dist/server/* modules) owned by appuser
-COPY --from=builder --chown=appuser:appgroup /app/dist ./dist
-
-# Ensure /app is owned by non-root user and remove write access to app code where unneeded
-RUN chown -R appuser:appgroup /app
-
-USER 10001:10001
+# dist/migrations/pglite, and any dist/server/* modules) owned by UID/GID 10001
+COPY --from=builder --chown=10001:10001 /app/dist ./dist
 
 EXPOSE 5000
 

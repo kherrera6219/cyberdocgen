@@ -1,8 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
-import { eq, and } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../db';
-import { roles, roleAssignments, users, userOrganizations, insertRoleSchema } from '@shared/schema';
+import { insertRoleSchema } from '@shared/schema';
+import { rolesAdminRepository } from '../repositories/rolesAdminRepository';
 import {
   isAuthenticated,
   getRequiredUserId,
@@ -82,7 +81,7 @@ const assignRoleSchema = z.object({
  * Get all roles
  */
 router.get('/', isAuthenticated, secureHandler(async (_req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const allRoles = await db.select().from(roles);
+  const allRoles = await rolesAdminRepository.listAllRoles();
   res.json({ success: true, data: allRoles });
 }));
 
@@ -90,7 +89,7 @@ router.get('/', isAuthenticated, secureHandler(async (_req: MultiTenantRequest, 
  * Get single role by ID
  */
 router.get('/:id', isAuthenticated, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-  const [role] = await db.select().from(roles).where(eq(roles.id, req.params.id)).limit(1);
+  const role = await rolesAdminRepository.getRoleById(req.params.id);
   if (!role) {
     throw new NotFoundError('Role not found');
   }
@@ -106,14 +105,14 @@ router.post(
   requireSystemAdmin(),
   secureHandler(async (_req: MultiTenantRequest, res: Response, _next: NextFunction) => {
     for (const roleData of DEFAULT_ROLES) {
-      const [existing] = await db.select().from(roles).where(eq(roles.name, roleData.name)).limit(1);
+      const existing = await rolesAdminRepository.getRoleByName(roleData.name);
       if (!existing) {
-        await db.insert(roles).values(roleData);
+        await rolesAdminRepository.insertDefaultRole(roleData);
         logger.info('Created default role', { role: roleData.name });
       }
     }
 
-    const allRoles = await db.select().from(roles);
+    const allRoles = await rolesAdminRepository.listAllRoles();
     res.json({ success: true, message: 'Default roles seeded', data: allRoles });
   }, { audit: { action: 'create', entityType: 'roles' } })
 );
@@ -127,7 +126,7 @@ router.post(
   requireSystemAdmin(),
   validateInput(insertRoleSchema),
   secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
-    const [newRole] = await db.insert(roles).values(req.body).returning();
+    const newRole = await rolesAdminRepository.createRole(req.body);
     res.locals.auditEntityId = newRole.id;
     logger.info('Role created', { roleId: newRole.id, name: newRole.name });
     res.status(201).json({ success: true, data: newRole });
@@ -141,18 +140,12 @@ router.get('/assignments/user/:userId', isAuthenticated, secureHandler(async (re
   const currentUserId = getRequiredUserId(req);
   const targetUserId = req.params.userId;
 
-  const currentUserOrgs = await db
-    .select({ orgId: userOrganizations.organizationId })
-    .from(userOrganizations)
-    .where(eq(userOrganizations.userId, currentUserId));
+  const currentUserOrgs = await rolesAdminRepository.getUserOrganizationIds(currentUserId);
 
   const currentOrgIds = currentUserOrgs.map((o) => o.orgId);
 
   if (currentUserId !== targetUserId) {
-    const targetOrgs = await db
-      .select({ orgId: userOrganizations.organizationId })
-      .from(userOrganizations)
-      .where(eq(userOrganizations.userId, targetUserId));
+    const targetOrgs = await rolesAdminRepository.getUserOrganizationIds(targetUserId);
 
     const hasSharedOrg = targetOrgs.some((t) => currentOrgIds.includes(t.orgId));
     if (!hasSharedOrg) {
@@ -160,19 +153,7 @@ router.get('/assignments/user/:userId', isAuthenticated, secureHandler(async (re
     }
   }
 
-  const allAssignments = await db
-    .select({
-      id: roleAssignments.id,
-      roleId: roleAssignments.roleId,
-      organizationId: roleAssignments.organizationId,
-      roleName: roles.name,
-      roleDisplayName: roles.displayName,
-      permissions: roles.permissions,
-      createdAt: roleAssignments.createdAt,
-    })
-    .from(roleAssignments)
-    .innerJoin(roles, eq(roleAssignments.roleId, roles.id))
-    .where(eq(roleAssignments.userId, targetUserId));
+  const allAssignments = await rolesAdminRepository.listUserAssignments(targetUserId);
 
   const filteredAssignments = currentUserId === targetUserId
     ? allAssignments
@@ -188,32 +169,13 @@ router.get('/assignments/organization/:orgId', isAuthenticated, secureHandler(as
   const currentUserId = getRequiredUserId(req);
   const orgId = req.params.orgId;
 
-  const [membership] = await db
-    .select()
-    .from(userOrganizations)
-    .where(and(eq(userOrganizations.userId, currentUserId), eq(userOrganizations.organizationId, orgId)))
-    .limit(1);
+  const membership = await rolesAdminRepository.getUserOrgMembership(currentUserId, orgId);
 
   if (!membership) {
     throw new ForbiddenError('Not a member of this organization');
   }
 
-  const assignments = await db
-    .select({
-      id: roleAssignments.id,
-      userId: roleAssignments.userId,
-      roleId: roleAssignments.roleId,
-      roleName: roles.name,
-      roleDisplayName: roles.displayName,
-      userEmail: users.email,
-      userFirstName: users.firstName,
-      userLastName: users.lastName,
-      createdAt: roleAssignments.createdAt,
-    })
-    .from(roleAssignments)
-    .innerJoin(roles, eq(roleAssignments.roleId, roles.id))
-    .innerJoin(users, eq(roleAssignments.userId, users.id))
-    .where(eq(roleAssignments.organizationId, orgId));
+  const assignments = await rolesAdminRepository.listOrganizationAssignments(orgId);
 
   res.json({ success: true, data: assignments });
 }));
@@ -240,11 +202,7 @@ router.post(
     }
 
     // Verify target user is actually a member of this organization (SEC-M11)
-    const [targetMembership] = await db
-      .select()
-      .from(userOrganizations)
-      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, targetOrgId)))
-      .limit(1);
+    const targetMembership = await rolesAdminRepository.getUserOrgMembership(userId, targetOrgId);
 
     if (!targetMembership) {
       throw new ValidationError('Target user is not a member of this organization', {
@@ -253,31 +211,23 @@ router.post(
     }
 
     // Verify role exists
-    const [roleRecord] = await db.select().from(roles).where(eq(roles.id, roleId)).limit(1);
+    const roleRecord = await rolesAdminRepository.getRoleById(roleId);
     if (!roleRecord) {
       throw new NotFoundError('Role not found');
     }
 
-    const [existing] = await db
-      .select()
-      .from(roleAssignments)
-      .where(
-        and(
-          eq(roleAssignments.userId, userId),
-          eq(roleAssignments.organizationId, targetOrgId),
-          eq(roleAssignments.roleId, roleId)
-        )
-      )
-      .limit(1);
+    const existing = await rolesAdminRepository.findExistingAssignment(userId, targetOrgId, roleId);
 
     if (existing) {
       throw new ConflictError('Role assignment already exists');
     }
 
-    const [assignment] = await db
-      .insert(roleAssignments)
-      .values({ userId, organizationId: targetOrgId, roleId, assignedBy: currentUserId })
-      .returning();
+    const assignment = await rolesAdminRepository.createAssignment({
+      userId,
+      organizationId: targetOrgId,
+      roleId,
+      assignedBy: currentUserId,
+    });
 
     invalidateUserOrganizationCache(userId);
     res.locals.auditEntityId = assignment.id;
@@ -302,19 +252,13 @@ router.delete(
   requireOrganizationRole('owner', 'admin'),
   secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
     const activeOrgId = req.organizationId!;
-    const [assignment] = await db
-      .select()
-      .from(roleAssignments)
-      .where(and(eq(roleAssignments.id, req.params.id), eq(roleAssignments.organizationId, activeOrgId)))
-      .limit(1);
+    const assignment = await rolesAdminRepository.getAssignmentInOrg(req.params.id, activeOrgId);
 
     if (!assignment) {
       throw new NotFoundError('Role assignment not found');
     }
 
-    await db
-      .delete(roleAssignments)
-      .where(and(eq(roleAssignments.id, req.params.id), eq(roleAssignments.organizationId, activeOrgId)));
+    await rolesAdminRepository.deleteAssignmentInOrg(req.params.id, activeOrgId);
 
     invalidateUserOrganizationCache(assignment.userId);
     logger.info('Role assignment removed', { assignmentId: req.params.id, organizationId: activeOrgId });

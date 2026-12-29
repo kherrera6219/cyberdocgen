@@ -25,9 +25,14 @@ const SENSITIVE_HEADER_NAMES = [
 function scrubSentryEvent<T extends { request?: { headers?: Record<string, unknown>; data?: unknown; cookies?: unknown }; extra?: Record<string, unknown> }>(event: T): T {
   if (event.request) {
     if (event.request.headers) {
-      const cleanedHeaders: Record<string, unknown> = {};
+      const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
+      const cleanedHeaders = Object.create(null) as Record<string, unknown>;
       for (const [key, value] of Object.entries(event.request.headers)) {
-        cleanedHeaders[key] = SENSITIVE_HEADER_NAMES.includes(key.toLowerCase()) ? "[REDACTED]" : value;
+        if (forbiddenKeys.has(key)) {
+          continue;
+        }
+        const safeValue = SENSITIVE_HEADER_NAMES.includes(key.toLowerCase()) ? "[REDACTED]" : value;
+        Reflect.set(cleanedHeaders, key, safeValue);
       }
       event.request.headers = cleanedHeaders;
     }

@@ -1,5 +1,5 @@
 import { sql, relations } from "drizzle-orm";
-import { pgTable, text, varchar, jsonb, timestamp, integer, bigint, boolean, index, unique, uniqueIndex, decimal, customType } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, jsonb, timestamp, integer, bigint, boolean, index, unique, uniqueIndex, decimal } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 // Strongly-typed wrapper around createInsertSchema (drizzle-zod 0.8.3 / zod 3.25.x interop)
 // Preserves concrete Drizzle `$inferInsert` output types on `.parse()` / `.omit()` / `.extend()` / `.partial()`.

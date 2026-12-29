@@ -556,7 +556,7 @@ describe('Dashboard Component', () => {
     });
 
     it('should cleanup timers on unmount', async () => {
-      const { unmount } = renderDashboard();
+      const { unmount, container } = renderDashboard();
 
       await waitFor(() => {
         expect(screen.getByText(/Dashboard/i)).toBeInTheDocument();
@@ -564,8 +564,9 @@ describe('Dashboard Component', () => {
 
       unmount();
 
-      // Test passes if unmount completes successfully
-      expect(true).toBe(true);
+      expect(container).toBeEmptyDOMElement();
+      expect(screen.queryByText(/Dashboard/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId('button-generate-soc2')).not.toBeInTheDocument();
     });
   });
 

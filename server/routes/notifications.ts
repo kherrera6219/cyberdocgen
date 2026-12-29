@@ -21,11 +21,20 @@ export function registerNotificationRoutes(router: Router) {
       const userId = getRequiredUserId(req);
       const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
 
-      const notifications = await storage.getNotifications(userId, query.limit);
+      const notifications = await storage.getNotifications(userId, {
+        limit: query.limit,
+        page: query.page,
+        ...(query.page === undefined ? { offset: query.offset } : {}),
+      });
+      const offset = query.page ? (query.page - 1) * query.limit : query.offset;
       res.json({
         success: true,
         data: notifications,
-        pagination: { limit: query.limit, offset: query.offset },
+        pagination: {
+          limit: query.limit,
+          offset,
+          ...(query.page !== undefined ? { page: query.page } : {}),
+        },
       });
     })
   );

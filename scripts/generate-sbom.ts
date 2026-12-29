@@ -10,6 +10,7 @@ import { execSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { pathToFileURL } from "url";
 
 interface Package {
   name: string;
@@ -409,7 +410,7 @@ For the complete machine-readable SBOM, see:
 }
 
 // Run if called directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   const generator = new SBOMGenerator();
   generator.generate().catch((error) => {
     console.error("SBOM generation failed:", error);

@@ -68,13 +68,13 @@ export interface EphemeralCleanupResult {
 }
 
 const DEFAULT_MIN_AUDIT_RETENTION_DAYS = 365;
-const FRAMEWORK_MIN_AUDIT_RETENTION_DAYS: Record<string, number> = {
-  HIPAA: 2190, // 6 years
-  SOC2: 2555, // 7 years
-  FEDRAMP: 1095, // 3 years
-  ISO27001: 1095, // 3 years
-  GDPR: 365, // 1 year minimum operational audit trail
-};
+const FRAMEWORK_MIN_AUDIT_RETENTION_DAYS = new Map<string, number>([
+  ["HIPAA", 2190], // 6 years
+  ["SOC2", 2555], // 7 years
+  ["FEDRAMP", 1095], // 3 years
+  ["ISO27001", 1095], // 3 years
+  ["GDPR", 365], // 1 year minimum operational audit trail
+]);
 
 export class DataRetentionService {
   /**
@@ -92,7 +92,7 @@ export class DataRetentionService {
     }
 
     const normalized = complianceFramework.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    const frameworkFloor = FRAMEWORK_MIN_AUDIT_RETENTION_DAYS[normalized] ?? configuredFloor;
+    const frameworkFloor = FRAMEWORK_MIN_AUDIT_RETENTION_DAYS.get(normalized) ?? configuredFloor;
     return Math.max(configuredFloor, frameworkFloor);
   }
 

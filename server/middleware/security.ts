@@ -11,13 +11,6 @@ import {
 } from '../utils/errorHandling';
 import { safeCompareStrings } from '../utils/cryptoCompare';
 
-interface SessionWithCsrf extends Record<string, unknown> {
-  csrfToken?: string;
-  mfaVerified?: boolean;
-  mfaVerifiedAt?: string | Date;
-  userId?: string;
-}
-
 const CSRF_COOKIE_NAME = 'csrf-token';
 const CSRF_HEADER_NAME = 'x-csrf-token';
 
@@ -47,6 +40,9 @@ const CSRF_EXEMPT_PATHS = [
   '/api/auth/temp-login',
   // RUM / telemetry — uses sendBeacon which cannot send custom headers
   '/api/health/metrics',
+  '/api/telemetry/web-vitals',
+  // Public contact form — unauthenticated visitor submissions
+  '/api/contact-messages',
   // Client-side error reporting — fire-and-forget, no session context required
   '/api/client-errors',
 ];
@@ -83,7 +79,8 @@ function isExplicitStaticAssetPath(pathname: string): boolean {
 
 function parsePositiveIntEnv(names: string[], fallback: number): number {
   for (const name of names) {
-    const raw = process.env[name]?.trim();
+    const rawValue = Reflect.get(process.env, name);
+    const raw = typeof rawValue === 'string' ? rawValue.trim() : undefined;
     if (raw) {
       const parsed = Number.parseInt(raw, 10);
       if (Number.isInteger(parsed) && parsed > 0) {

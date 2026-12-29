@@ -1,16 +1,8 @@
 import { Router, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { eq, desc, and, or, isNull, sql } from 'drizzle-orm';
 import { isAuthenticated } from '../replitAuth';
-import { db } from '../db';
 import { storage } from '../storage';
-import {
-  documents,
-  companyProfiles,
-  auditLogs,
-  frameworkControlStatuses,
-  gapAnalysisReports,
-} from '@shared/schema';
+import { dashboardRepository } from '../repositories/dashboardRepository';
 import { secureHandler, validateQuery } from '../utils/errorHandling';
 import { requireOrganization, type MultiTenantRequest } from '../middleware/multiTenant';
 
@@ -43,35 +35,11 @@ export function registerDashboardRoutes(app: Router) {
       const organizationId = req.organizationId!;
 
       // PS-H2: Use SQL-aggregated stats & content-free summaries instead of loading all full documents rows
-      const orgDocFilter = and(
-        isNull(documents.deletedAt),
-        or(
-          eq(documents.organizationId, organizationId),
-          eq(companyProfiles.organizationId, organizationId)
-        )
-      );
-
       const [docStats, recentDocuments, frameworkStatusRows, controlStatusRows] = await Promise.all([
         storage.getDocumentStats(organizationId),
         storage.getDocumentsSummary(organizationId, { limit: 10, page: 1 }),
-        db
-          .select({
-            framework: documents.framework,
-            status: documents.status,
-            count: sql<number>`COUNT(*)::int`,
-          })
-          .from(documents)
-          .leftJoin(companyProfiles, eq(documents.companyProfileId, companyProfiles.id))
-          .where(orgDocFilter)
-          .groupBy(documents.framework, documents.status),
-        db
-          .select({
-            status: frameworkControlStatuses.status,
-            count: sql<number>`COUNT(*)::int`,
-          })
-          .from(frameworkControlStatuses)
-          .where(eq(frameworkControlStatuses.organizationId, organizationId))
-          .groupBy(frameworkControlStatuses.status),
+        dashboardRepository.getDocumentFrameworkStatusCounts(organizationId),
+        dashboardRepository.getControlStatusCounts(organizationId),
       ]);
 
       const completedCount = docStats.byStatus['complete'] ?? 0;
@@ -202,12 +170,10 @@ export function registerDashboardRoutes(app: Router) {
         typeof activityQuerySchema
       >;
 
-      const recentActivity = await db
-        .select()
-        .from(auditLogs)
-        .where(eq(auditLogs.organizationId, organizationId))
-        .orderBy(desc(auditLogs.timestamp))
-        .limit(query.limit);
+      const recentActivity = await dashboardRepository.getRecentActivity(
+        organizationId,
+        query.limit
+      );
 
       const activities = recentActivity.map((log) => ({
         id: log.id,
@@ -250,12 +216,7 @@ export function registerDashboardRoutes(app: Router) {
     secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
       const organizationId = req.organizationId!;
 
-      const reports = await db
-        .select()
-        .from(gapAnalysisReports)
-        .where(eq(gapAnalysisReports.organizationId, organizationId))
-        .orderBy(desc(gapAnalysisReports.createdAt))
-        .limit(30);
+      const reports = await dashboardRepository.getComplianceTrendReports(organizationId, 30);
 
       const trendData = reports.map((report) => ({
         date: report.createdAt,

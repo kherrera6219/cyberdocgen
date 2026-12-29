@@ -17,7 +17,7 @@ import { getRuntimeConfig, isLocalMode } from '../config/runtime';
 import { getProviders } from '../providers';
 import { LLM_API_KEYS } from '../providers/secrets/windowsCredMan';
 import { isAuthenticated } from '../replitAuth';
-import { backupLocalDatabase, restoreLocalDatabase, runLocalDatabaseMaintenance } from '../db';
+import { backupLocalDatabase, restoreLocalDatabase, runLocalDatabaseMaintenance } from '../services/localDatabaseService';
 import type { IDbProvider, IStorageProvider } from '../providers/interfaces';
 import type { PgliteDbStats } from '../providers/db/pglite';
 import { logger } from '../utils/logger';

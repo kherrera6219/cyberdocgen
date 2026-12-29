@@ -1,12 +1,12 @@
 import { Router, Response, NextFunction } from 'express';
-import { eq, and, desc } from 'drizzle-orm';
-import { db } from '../db';
-import { aiSessions, aiMessages, insertAiSessionSchema, insertAiMessageSchema } from '@shared/schema';
+import { insertAiSessionSchema, insertAiMessageSchema } from '@shared/schema';
+import { aiSessionsRepository } from '../repositories/aiSessionsRepository';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import { logger } from '../utils/logger';
 import {
   secureHandler,
   validateQuery,
+  AppError,
   NotFoundError,
   ValidationError,
 } from '../utils/errorHandling';
@@ -26,13 +26,12 @@ router.get(
     const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
     const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-    const sessions = await db
-      .select()
-      .from(aiSessions)
-      .where(and(eq(aiSessions.userId, userId), eq(aiSessions.organizationId, organizationId)))
-      .orderBy(desc(aiSessions.lastMessageAt))
-      .limit(query.limit)
-      .offset(offset);
+    const sessions = await aiSessionsRepository.listSessions(
+      userId,
+      organizationId,
+      query.limit,
+      offset
+    );
 
     res.json({
       success: true,
@@ -51,17 +50,7 @@ router.get(
     const organizationId = req.organizationId!;
     const sessionId = req.params.id;
 
-    const [session] = await db
-      .select()
-      .from(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .limit(1);
+    const session = await aiSessionsRepository.getUserSession(sessionId, userId, organizationId);
 
     if (!session) {
       throw new NotFoundError('Session not found');
@@ -94,7 +83,10 @@ router.post(
       throw new ValidationError('Invalid session data', parsed.error.flatten());
     }
 
-    const [newSession] = await db.insert(aiSessions).values(parsed.data).returning();
+    const newSession = await aiSessionsRepository.createSession(parsed.data);
+    if (!newSession) {
+      throw new AppError('Failed to create AI session', 500, 'INTERNAL_ERROR');
+    }
     logger.info('AI session created', { sessionId: newSession.id, userId, organizationId });
 
     res.status(201).json({
@@ -113,17 +105,7 @@ router.patch(
     const organizationId = req.organizationId!;
     const sessionId = req.params.id;
 
-    const [session] = await db
-      .select()
-      .from(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .limit(1);
+    const session = await aiSessionsRepository.getUserSession(sessionId, userId, organizationId);
 
     if (!session) {
       throw new NotFoundError('Session not found');
@@ -136,17 +118,16 @@ router.patch(
     if (isActive !== undefined) updates.isActive = isActive;
     if (context !== undefined) updates.context = context;
 
-    const [updated] = await db
-      .update(aiSessions)
-      .set(updates)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .returning();
+    const updated = await aiSessionsRepository.updateSession(
+      sessionId,
+      userId,
+      organizationId,
+      updates
+    );
+
+    if (!updated) {
+      throw new NotFoundError('Session not found');
+    }
 
     res.json({
       success: true,
@@ -164,31 +145,13 @@ router.delete(
     const organizationId = req.organizationId!;
     const sessionId = req.params.id;
 
-    const [session] = await db
-      .select()
-      .from(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .limit(1);
+    const session = await aiSessionsRepository.getUserSession(sessionId, userId, organizationId);
 
     if (!session) {
       throw new NotFoundError('Session not found');
     }
 
-    await db
-      .delete(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      );
+    await aiSessionsRepository.deleteSession(sessionId, userId, organizationId);
     logger.info('AI session deleted', { sessionId, userId, organizationId });
 
     res.json({
@@ -210,29 +173,13 @@ router.get(
     const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
     const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-    const [session] = await db
-      .select()
-      .from(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .limit(1);
+    const session = await aiSessionsRepository.getUserSession(sessionId, userId, organizationId);
 
     if (!session) {
       throw new NotFoundError('Session not found or access denied');
     }
 
-    const messages = await db
-      .select()
-      .from(aiMessages)
-      .where(eq(aiMessages.sessionId, sessionId))
-      .orderBy(aiMessages.createdAt)
-      .limit(query.limit)
-      .offset(offset);
+    const messages = await aiSessionsRepository.listMessages(sessionId, query.limit, offset);
 
     res.json({
       success: true,
@@ -251,17 +198,7 @@ router.post(
     const organizationId = req.organizationId!;
     const sessionId = req.params.id;
 
-    const [session] = await db
-      .select()
-      .from(aiSessions)
-      .where(
-        and(
-          eq(aiSessions.id, sessionId),
-          eq(aiSessions.userId, userId),
-          eq(aiSessions.organizationId, organizationId)
-        )
-      )
-      .limit(1);
+    const session = await aiSessionsRepository.getUserSession(sessionId, userId, organizationId);
 
     if (!session) {
       throw new NotFoundError('Session not found or access denied');
@@ -273,12 +210,12 @@ router.post(
       throw new ValidationError('Invalid message data', parsed.error.flatten());
     }
 
-    const [newMessage] = await db.insert(aiMessages).values(parsed.data).returning();
+    const newMessage = await aiSessionsRepository.createMessage(parsed.data);
+    if (!newMessage) {
+      throw new AppError('Failed to create AI message', 500, 'INTERNAL_ERROR');
+    }
 
-    await db
-      .update(aiSessions)
-      .set({ lastMessageAt: new Date() })
-      .where(eq(aiSessions.id, sessionId));
+    await aiSessionsRepository.touchSessionLastMessage(sessionId);
 
     res.status(201).json({
       success: true,

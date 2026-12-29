@@ -1,782 +1,168 @@
 # Testing Guide
 
-Comprehensive testing guide for CyberDocGen, covering unit tests, integration tests, component tests, and end-to-end testing strategies.
-
-## Table of Contents
-
-- [Testing Philosophy](#testing-philosophy)
-- [Testing Stack](#testing-stack)
-- [Test Structure](#test-structure)
-- [Running Tests](#running-tests)
-- [Writing Tests](#writing-tests)
-- [Test Types](#test-types)
-- [Mocking and Fixtures](#mocking-and-fixtures)
-- [Code Coverage](#code-coverage)
-- [Continuous Integration](#continuous-integration)
-- [Best Practices](#best-practices)
-- [Troubleshooting](#troubleshooting)
-
-## Testing Philosophy
-
-Our testing strategy follows these principles:
-
-1. **Test Pyramid Approach**
-   - Many unit tests (fast, isolated)
-   - Some integration tests (API, database)
-   - Few component tests (UI behavior)
-   - Minimal E2E tests (critical user flows)
-
-2. **Test What Matters**
-   - Focus on business logic and critical paths
-   - Don't test implementation details
-   - Test user-facing behavior
-   - Prioritize high-value, high-risk code
-
-3. **Fast and Reliable**
-   - Tests should run quickly (< 1 minute for unit tests)
-   - Tests should be deterministic (no flaky tests)
-   - Use mocks to isolate external dependencies
-
-4. **Maintainable Tests**
-   - Clear, descriptive test names
-   - Follow AAA pattern (Arrange, Act, Assert)
-   - Keep tests simple and focused
-   - Avoid test interdependencies
-
-## Testing Stack
-
-### Core Testing Tools
-
-- **Vitest** - Fast unit test framework (Vite-native)
-
-### Current Baseline
-
-Use the current scripts in `package.json` as the source of truth:
-
-- `npm run test:run` - non-watch test run used for local verification and CI
-- `npm test -- --watch` - interactive watch mode
-- `npm run test:coverage` - coverage run with threshold enforcement
-- `npm run test:e2e` - Playwright end-to-end suite
-
-Coverage infrastructure and newest additions:
-
-- `npm run test:coverage:hotspots` -> folder/file uncovered-line ranking from `coverage-final.json`
-- Shared page/component test harness:
-  - `tests/components/utils/renderWithProviders.tsx`
-- New high-impact smoke suites:
-  - `tests/components/pages/framework-pages-smoke.test.tsx`
-  - `tests/components/pages/additional-pages-smoke.test.tsx`
-  - `tests/components/pages/public-pages-smoke.test.tsx`
-  - `tests/components/coverage/high-impact-components-smoke.test.tsx`
-- Expanded backend route/service tests:
-  - `tests/unit/routes/localModeRoutes.test.ts`
-  - `tests/unit/connectorService.test.ts`
-  - `tests/unit/routes/projectsRoutes.test.ts`
-  - `tests/unit/routes/analyticsRoutes.test.ts`
-  - `tests/unit/routes/mfaRoutes.test.ts`
-  - `tests/unit/routes/approvalsRoutes.test.ts`
-  - `tests/unit/routes/auditTrailRoutes.test.ts`
-  - `tests/unit/routes/auditorRoutes.test.ts`
-  - `tests/unit/versionService.test.ts`
-  - `tests/unit/companyDataExtractionService.test.ts`
-  - `tests/unit/repoParserService.test.ts`
-  - `tests/unit/cloudIntegrationService.test.ts`
-  - `tests/unit/dataRetentionService.test.ts`
-  - `tests/unit/systemConfigService.test.ts`
-  - `tests/unit/connectorAdapters.test.ts`
-  - `tests/unit/storage.test.ts` (MemStorage branch expansion)
-  - `tests/unit/storage-db.test.ts` (DatabaseStorage branch expansion)
-- New high-gap page and route coverage suites:
-  - `tests/components/pages/company-profile.interactions.test.tsx`
-  - `tests/components/pages/account-and-auth-pages.test.tsx`
-  - `tests/components/pages/admin-connectors-repository.test.tsx`
-  - `tests/components/pages/mfa-setup-page.test.tsx`
-  - `tests/components/collaboration/document-comments.interactions.test.tsx`
-  - `tests/components/auth/google-authenticator-setup.interactions.test.tsx`
-  - `tests/components/pages/enhanced-company-profile.interactions.test.tsx`
-  - `tests/components/notifications/notification-dropdown.interactions.test.tsx`
-  - `tests/components/repository/repository-list.interactions.test.tsx`
-  - `tests/components/repository/task-board.interactions.test.tsx`
-  - `tests/components/hooks/useRepositoryAPI.test.tsx`
-  - `tests/unit/routes/storageRoutes.test.ts`
-  - `tests/unit/routes/adminRoutes.test.ts`
-- New interaction and regression coverage in this cycle:
-  - `tests/components/pages/audit-trail.interactions.test.tsx`
-  - `tests/components/pages/control-approvals.interactions.test.tsx`
-  - `tests/components/pages/evidence-ingestion.interactions.test.tsx`
-  - `tests/unit/queryClient.apiRequest.test.ts`
-    - Includes no-content (`204`) and plain-text response handling regressions.
-
-- Bug/error sweep fixes validated in this baseline:
-  - Controlled-form default fixes for enhanced profile personnel inputs (`client/src/pages/enhanced-company-profile.tsx`).
-  - Safer API response parsing for empty and non-JSON success responses (`client/src/lib/queryClient.ts`).
-
-
-- **Testing Library** - React component testing
-- **Supertest** - HTTP API testing
-- **Node Test Runner** - Native Node.js testing
-
-### Testing Utilities
-
-- **@testing-library/react** - React component utilities
-- **@testing-library/jest-dom** - DOM matchers
-- **vitest** - Test runner and assertions
-- **supertest** - API endpoint testing
-
-## Test Structure
-
-```
-tests/
-├── setup.ts                 # Global test setup
-├── unit/                    # Unit tests
-│   ├── logger.test.ts
-│   ├── validation.test.ts
-│   └── storage.test.ts
-├── integration/             # Integration tests
-│   ├── api.test.ts
-│   └── health.test.ts
-└── components/              # Component tests
-    └── ErrorBoundary.test.tsx
-```
-
-### Naming Conventions
-
-- Test files: `*.test.ts` or `*.test.tsx`
-- Test suites: Descriptive names matching the file/component tested
-- Test cases: Clear descriptions of expected behavior
-
-## Running Tests
-
-### Run All Tests
-
-```bash
-npm run test:run
-```
-
-### Run Tests in Watch Mode
-
-```bash
-npm test -- --watch
-```
-
-### Run Specific Test File
-
-```bash
-npm test tests/unit/validation.test.ts
-```
-
-### Run Tests with Coverage
-
-```bash
-npm run test:coverage
-```
-
-### Run Tests by Pattern
-
-```bash
-npm test -- --grep "validation"
-```
-
-### Run Tests in CI Mode
-
-```bash
-npm test -- --run --reporter=verbose
-```
-
-## Writing Tests
-
-### Basic Test Structure
-
-```typescript
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-
-describe('FeatureName', () => {
-  // Setup before each test
-  beforeEach(() => {
-    // Initialize test data
-  });
-
-  // Cleanup after each test
-  afterEach(() => {
-    // Clean up resources
-  });
-
-  it('should behave as expected', () => {
-    // Arrange: Set up test data
-    const input = 'test input';
-
-    // Act: Execute the code under test
-    const result = functionUnderTest(input);
-
-    // Assert: Verify the result
-    expect(result).toBe('expected output');
-  });
-
-  it('should handle edge cases', () => {
-    expect(() => functionUnderTest(null)).toThrow();
-  });
-});
-```
-
-### Testing Asynchronous Code
-
-```typescript
-it('should handle async operations', async () => {
-  const result = await asyncFunction();
-  expect(result).toBeDefined();
-});
-
-it('should handle promises', () => {
-  return asyncFunction().then(result => {
-    expect(result).toBe('expected');
-  });
-});
-```
-
-## Test Types
-
-### Unit Tests
-
-Test individual functions, classes, or modules in isolation.
-
-**Example: Testing a Validation Function**
-
-```typescript
-// tests/unit/validation.test.ts
-import { describe, it, expect } from 'vitest';
-import { validateEmail } from '../../server/utils/validation';
-
-describe('validateEmail', () => {
-  it('should accept valid email addresses', () => {
-    expect(validateEmail('user@example.com')).toBe(true);
-    expect(validateEmail('test.user@domain.co.uk')).toBe(true);
-  });
-
-  it('should reject invalid email addresses', () => {
-    expect(validateEmail('invalid')).toBe(false);
-    expect(validateEmail('user@')).toBe(false);
-    expect(validateEmail('@example.com')).toBe(false);
-  });
-
-  it('should handle edge cases', () => {
-    expect(validateEmail('')).toBe(false);
-    expect(validateEmail(null as any)).toBe(false);
-  });
-});
-```
-
-**Example: Testing a Service Class**
-
-```typescript
-// tests/unit/logger.test.ts
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { Logger } from '../../server/utils/logger';
-
-describe('Logger', () => {
-  let logger: Logger;
-  let consoleSpy: any;
-
-  beforeEach(() => {
-    logger = new Logger();
-    consoleSpy = vi.spyOn(console, 'log').mockImplementation();
-  });
-
-  afterEach(() => {
-    consoleSpy.mockRestore();
-  });
-
-  it('should log info messages', () => {
-    logger.info('Test message');
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('INFO'),
-      expect.stringContaining('Test message')
-    );
-  });
-
-  it('should log errors with stack traces', () => {
-    const error = new Error('Test error');
-    logger.error('Error occurred', error);
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringContaining('ERROR'),
-      expect.anything()
-    );
-  });
-});
-
-**Example: Testing Complex Services (e.g. Threat Detection)**
-
-```typescript
-// tests/unit/threatDetectionService.test.ts
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { ThreatDetectionService } from '../../server/services/threatDetectionService';
-
-describe('ThreatDetectionService', () => {
-  let service: ThreatDetectionService;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    service = new ThreatDetectionService();
-  });
-
-  it('should detect SQL injection patterns', () => {
-    const req = {
-      url: '/api/users',
-      query: { id: "' OR '1'='1" },
-      body: {},
-      ip: '127.0.0.1',
-      get: vi.fn()
-    };
-
-    const event = service.analyzeRequest(req);
-    expect(event).toBeDefined();
-    expect(event?.type).toBe('sql_injection');
-  });
-});
-```
-
-### Integration Tests
-
-Test how multiple modules work together, including database operations and API endpoints.
-
-**Example: Testing API Endpoints**
-
-```typescript
-// tests/integration/api.test.ts
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import request from 'supertest';
-import { app } from '../../server';
-import { pool } from '../../server/db';
-
-describe('API Integration Tests', () => {
-  beforeAll(async () => {
-    // Setup test database
-    await pool.query('DROP SCHEMA IF EXISTS test CASCADE');
-    await pool.query('CREATE SCHEMA test');
-  });
-
-  afterAll(async () => {
-    await pool.end();
-  });
-
-  describe('GET /api/documents', () => {
-    it('should return list of documents', async () => {
-      const response = await request(app)
-        .get('/api/documents')
-        .set('Authorization', 'Bearer test-token')
-        .expect(200);
-
-      expect(response.body).toBeInstanceOf(Array);
-    });
-
-    it('should require authentication', async () => {
-      await request(app)
-        .get('/api/documents')
-        .expect(401);
-    });
-  });
-
-  describe('POST /api/documents', () => {
-    it('should create a new document', async () => {
-      const newDocument = {
-        title: 'Test Document',
-        content: 'Test content',
-        framework: 'ISO27001'
-      };
-
-      const response = await request(app)
-        .post('/api/documents')
-        .set('Authorization', 'Bearer test-token')
-        .send(newDocument)
-        .expect(201);
-
-      expect(response.body).toMatchObject({
-        title: newDocument.title,
-        content: newDocument.content
-      });
-    });
-
-    it('should validate required fields', async () => {
-      await request(app)
-        .post('/api/documents')
-        .set('Authorization', 'Bearer test-token')
-        .send({})
-        .expect(400);
-    });
-  });
-});
-```
-
-**Example: Testing Database Operations**
-
-```typescript
-// tests/integration/storage.test.ts
-import { describe, it, expect, beforeEach } from 'vitest';
-import { db } from '../../server/db';
-import { users } from '../../shared/schema';
-
-describe('Database Operations', () => {
-  beforeEach(async () => {
-    // Clean test data
-    await db.delete(users);
-  });
-
-  it('should create and retrieve users', async () => {
-    // Create user
-    const [user] = await db.insert(users).values({
-      email: 'test@example.com',
-      username: 'testuser'
-    }).returning();
-
-    expect(user).toBeDefined();
-    expect(user.email).toBe('test@example.com');
-
-    // Retrieve user
-    const retrieved = await db.select()
-      .from(users)
-      .where(eq(users.id, user.id));
-
-    expect(retrieved).toHaveLength(1);
-    expect(retrieved[0].email).toBe('test@example.com');
-  });
-});
-```
-
-### Component Tests
-
-Test React components in isolation.
-
-**Example: Testing Error Boundary**
-
-```typescript
-// tests/components/ErrorBoundary.test.tsx
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import { ErrorBoundary } from '../../client/src/components/ErrorBoundary';
-
-// Component that throws an error
-const ThrowError = () => {
-  throw new Error('Test error');
-};
-
-describe('ErrorBoundary', () => {
-  it('should render children when no error', () => {
-    render(
-      <ErrorBoundary>
-        <div>Test content</div>
-      </ErrorBoundary>
-    );
-
-    expect(screen.getByText('Test content')).toBeInTheDocument();
-  });
-
-  it('should render error UI when error occurs', () => {
-    // Suppress console.error for this test
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation();
-
-    render(
-      <ErrorBoundary>
-        <ThrowError />
-      </ErrorBoundary>
-    );
-
-    expect(screen.getByText(/something went wrong/i)).toBeInTheDocument();
-
-    consoleSpy.mockRestore();
-  });
-});
-```
-
-**Example: Testing Form Component**
-
-```typescript
-// tests/components/LoginForm.test.tsx
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { LoginForm } from '../../client/src/components/LoginForm';
-
-describe('LoginForm', () => {
-  it('should render login form', () => {
-    render(<LoginForm onSubmit={vi.fn()} />);
-
-    expect(screen.getByLabelText(/email/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/password/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /login/i })).toBeInTheDocument();
-  });
-
-  it('should call onSubmit with form data', async () => {
-    const onSubmit = vi.fn();
-    render(<LoginForm onSubmit={onSubmit} />);
-
-    await userEvent.type(screen.getByLabelText(/email/i), 'test@example.com');
-    await userEvent.type(screen.getByLabelText(/password/i), 'password123');
-    fireEvent.click(screen.getByRole('button', { name: /login/i }));
-
-    await waitFor(() => {
-      expect(onSubmit).toHaveBeenCalledWith({
-        email: 'test@example.com',
-        password: 'password123'
-      });
-    });
-  });
-
-  it('should display validation errors', async () => {
-    render(<LoginForm onSubmit={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole('button', { name: /login/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/email is required/i)).toBeInTheDocument();
-    });
-  });
-});
-```
-
-## Mocking and Fixtures
-
-### Mocking Modules
-
-```typescript
-import { vi } from 'vitest';
-
-// Mock entire module
-vi.mock('../../server/services/openai', () => ({
-  generateDocument: vi.fn().mockResolvedValue({
-    content: 'Mocked content'
-  })
-}));
-```
-
-### Mocking Functions
-
-```typescript
-const mockFn = vi.fn();
-mockFn.mockReturnValue('mocked value');
-mockFn.mockResolvedValue('async mocked value');
-mockFn.mockRejectedValue(new Error('mock error'));
-```
-
-### Test Fixtures
-
-Create reusable test data:
-
-```typescript
-// tests/fixtures/users.ts
-export const mockUser = {
-  id: '1',
-  email: 'test@example.com',
-  username: 'testuser',
-  createdAt: new Date('2024-01-01')
-};
-
-export const mockUsers = [
-  mockUser,
-  { ...mockUser, id: '2', email: 'user2@example.com' }
-];
-```
-
-## Code Coverage
-
-### Generate Coverage Report
-
-```bash
-npm test -- --coverage
-```
-
-### Coverage Thresholds
-
-Current enforced global gate:
-- **Statements**: 80%
-- **Branches**: 78%
-- **Functions**: 80%
-- **Lines**: 80%
-
-### View Coverage Report
-
-Coverage reports are generated in `coverage/` directory:
-
-```bash
-# Open HTML report
-open coverage/index.html
-```
-
-### Focus Areas for Coverage
-
-1. **Critical Business Logic** (aim for 100%)
-   - Authentication and authorization
-   - Payment processing
-   - Document generation
-   - Compliance calculations
-
-2. **API Endpoints** (aim for 90%)
-   - All routes tested
-   - Error handling covered
-
-3. **Utilities** (aim for 85%)
-   - Validation functions
-   - Data transformations
-   - Helpers
-
-## Continuous Integration
-
-### GitHub Actions Workflow
-
-Tests run automatically on:
-- Pull requests
-- Pushes to main branch
-- Scheduled daily runs
-
-Example workflow:
-
-```yaml
-name: Tests
-
-on: [push, pull_request]
-
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-node@v3
-        with:
-          node-version: '20'
-      - run: npm ci
-      - run: npm run check
-      - run: npm run test:coverage
-      - uses: codecov/codecov-action@v3
-```
-
-## Best Practices
-
-### Test Naming
-
-✅ **Good:**
-```typescript
-it('should create document with valid data')
-it('should return 400 when email is invalid')
-it('should redirect to login when not authenticated')
-```
-
-❌ **Bad:**
-```typescript
-it('works')
-it('test 1')
-it('document test')
-```
-
-### Test Independence
-
-Each test should:
-- Set up its own data
-- Clean up after itself
-- Not depend on other tests
-- Be runnable in isolation
-
-```typescript
-describe('Document API', () => {
-  beforeEach(async () => {
-    // Clean slate for each test
-    await db.delete(documents);
-  });
-
-  it('test 1', () => {
-    // Test with its own data
-  });
-
-  it('test 2', () => {
-    // Doesn't depend on test 1
-  });
-});
-```
-
-### Avoid Testing Implementation Details
-
-❌ **Bad:** Testing internal state
-```typescript
-it('should set loading to true', () => {
-  const component = render(<Component />);
-  expect(component.state.loading).toBe(true);
-});
-```
-
-✅ **Good:** Testing user-visible behavior
-```typescript
-it('should show loading spinner', () => {
-  render(<Component />);
-  expect(screen.getByRole('progressbar')).toBeInTheDocument();
-});
-```
-
-### Use Descriptive Assertions
-
-```typescript
-// Not helpful
-expect(result).toBeTruthy();
-
-// Clear and specific
-expect(result.status).toBe('success');
-expect(result.data).toHaveLength(5);
-expect(result.errors).toBeUndefined();
-```
-
-## Troubleshooting
-
-### Tests Timeout
-
-```typescript
-// Increase timeout for slow operations
-it('should handle large file', async () => {
-  // Test code
-}, 10000); // 10 second timeout
-```
-
-### Database Connection Issues
-
-```bash
-# Ensure test database exists
-createdb cyberdocgen_test
-
-# Update DATABASE_URL for tests
-export DATABASE_URL=postgresql://localhost/cyberdocgen_test
-```
-
-### Port Already in Use
-
-```typescript
-// Use dynamic port for tests
-const port = process.env.TEST_PORT || 0; // 0 = random port
-```
-
-### Flaky Tests
-
-Common causes:
-- Race conditions
-- External dependencies
-- Shared state between tests
-- Timing issues
-
-Solutions:
-- Use `waitFor` for async operations
-- Mock external services
-- Isolate test data
-- Use `beforeEach` and `afterEach`
-
-### Mock Not Working
-
-```typescript
-// Mock must be called before importing module
-vi.mock('./module');
-import { functionToTest } from './module';
-```
-
-## Additional Resources
-
-- [Vitest Documentation](https://vitest.dev/)
-- [Testing Library](https://testing-library.com/)
-- [Supertest Documentation](https://github.com/visionmedia/supertest)
-- [Testing Best Practices](https://github.com/goldbergyoni/javascript-testing-best-practices)
+Comprehensive testing guide for CyberDocGen (`cyberdocgen@2.4.0`), covering Vitest unit, integration, component, and WCAG 2.1 AA accessibility suites, schema parity gates, bundle-size enforcement, and Playwright end-to-end tests.
 
 ---
 
-**Questions?** Check the [Troubleshooting Guide](TROUBLESHOOTING.md) or open an issue on GitHub.
+## Testing Stack & Architecture
+
+- **Unit, Integration & Component Runner**: **Vitest `4.1.x`** (`vitest.config.ts`) using `test.projects`:
+  - **`node` project**: `tests/unit/**/*.test.ts`, `tests/integration/**/*.test.ts`, `tests/ai/**/*.test.ts`, `tests/migrations/**/*.test.ts`, `server/**/*.test.ts`
+  - **`jsdom` project**: `tests/components/**/*.test.tsx`, `tests/accessibility/**/*.test.tsx`, `tests/pages/**/*.test.tsx`
+- **Accessibility Testing**: `jest-axe` + `axe-core` (`tests/accessibility/`) verifying WCAG 2.1 AA compliance (`14/14` tests)
+- **End-to-End Testing**: **Playwright `1.57.x`** (`playwright.config.ts`, `tests/e2e/`)
+- **HTTP & React Utilities**: `supertest`, `@testing-library/react`, `@testing-library/jest-dom`, `@testing-library/user-event`
+- **Workspace Hygiene**: `pretest` / `posttest` hooks in `package.json` plus `tests/globalTeardown.ts` automatically remove temporary `.pgdata-test-*` directories so test runs leave **zero** workspace pollution.
+
+---
+
+## Test & Quality Gate Commands
+
+All commands below match `package.json` and run in CI (`.github/workflows/ci.yml`):
+
+```bash
+# Strict TypeScript checking (noImplicitAny: true across app + tsconfig.electron.json)
+npm run check
+
+# ESLint 9 + eslint-plugin-security
+npm run lint
+
+# Strict Drizzle <-> PostgreSQL/PGlite migration parity gate (76 tables, 194 indexes)
+npm run db:validate-parity
+
+# Run all unit, integration, component & accessibility tests (non-watch)
+npm run test:run
+
+# Run full Vitest suite with V8 coverage threshold enforcement
+npm run test:coverage
+
+# Rank uncovered lines by file/folder from coverage-final.json
+npm run test:coverage:hotspots
+
+# Run WCAG 2.1 AA accessibility test suite (14/14 tests)
+npm run test:a11y
+
+# Static semantic link & route verification
+npm run test:ui-semantics
+
+# Production build + frontend bundle size budget check
+npm run test:size
+
+# Playwright end-to-end test suite (LOCAL_SERVER=true supported cleanly under NODE_ENV=test)
+npm run test:e2e
+
+# Interactive watch mode / targeted file run
+npm test -- --watch
+npx vitest run tests/unit/postgresProvider.test.ts
+```
+
+---
+
+## Current Verified Baseline & Coverage Ratchet
+
+### Suite Baseline
+- **Unit, Integration & Component Suite**: **187 test files / 1,715 passing tests** (including Phase 2 theater-test rewrites against real production services and Phase 3–4 regression/strengthening tests for `PostgresDbProvider`, validation utilities, security headers, `POST /api/health/metrics` allowlisting, `digitalTwinService`, and frontend API contract alignment).
+- **Accessibility Suite (`npm run test:a11y`)**: **14/14 WCAG 2.1 AA tests passing** (with clean `aria-label` coverage and zero rule-suppression hacks).
+- **Schema Parity (`npm run db:validate-parity`)**: **76/76 tables** and **194/194 indexes** verified with **0 column drift** across PostgreSQL and PGlite migrations.
+
+### Enforced V8 Coverage Thresholds (`vitest.config.ts`)
+Coverage is measured honestly across all application source files (`client/src/**/*.{ts,tsx}`, `server/**/*.{ts,tsx}`, `shared/**/*.{ts,tsx}`, excluding UI primitive wrappers, stories, and declarations) with an enforced ratchet:
+
+| Metric | Enforced Minimum (`vitest.config.ts`) |
+|---|---|
+| **Lines** | `50%` |
+| **Functions** | `52%` |
+| **Branches** | `42%` |
+| **Statements** | `50%` |
+
+Use `npm run test:coverage:hotspots` to inspect the highest-impact uncovered files when raising the ratchet incrementally.
+
+---
+
+## Test Directory Structure
+
+```text
+tests/
+├── setup.ts                  # Shared test setup & environment defaults
+├── globalTeardown.ts         # Automatic cleanup of temporary PGlite test directories
+├── accessibility/            # WCAG 2.1 AA jest-axe component & page tests (14 tests)
+├── ai/                       # AI orchestration, guardrails & model routing tests
+├── components/               # React component, hook & page interaction tests (jsdom)
+│   └── utils/renderWithProviders.tsx
+├── e2e/                      # Playwright end-to-end browser suites
+├── integration/              # Express + PGlite HTTP/API integration suites
+├── migrations/               # Database migration & parity verification tests
+├── pages/                    # Full page smoke & routing tests
+└── unit/                     # Service, repository, middleware, Electron & provider unit tests
+```
+
+---
+
+## Writing High-Signal Tests
+
+### Principles
+1. **Test Production Code Directly**: Never write theater tests that assert against local stub copies or tautologies (`expect(true).toBe(true)`). Import and exercise the actual service, route, repository, or React component.
+2. **Isolate Tenant & Security Boundaries**: Include negative assertions for unauthorized `X-Organization-Id` headers (`403 ORG_ACCESS_DENIED`), missing CSRF tokens, invalid telemetry event types (`POST /api/health/metrics` rejecting `auditor_comment`/`dsar_deletion_request` with `400`), and pre-MFA session isolation.
+3. **Avoid Hardcoded Secrets & Workspace Pollution**: Use ephemeral temp paths (`os.tmpdir()`) for filesystem or PGlite tests and clean them up in `afterAll`/`afterEach`.
+
+### Example: Unit Test (Node Project)
+```typescript
+import { describe, it, expect } from 'vitest';
+import { normalizeDbFrameworkParam } from '../../server/routes/templates';
+
+describe('normalizeDbFrameworkParam', () => {
+  it('normalizes uppercase framework aliases cleanly', () => {
+    expect(normalizeDbFrameworkParam('ISO27001')).toBe('iso27001');
+    expect(normalizeDbFrameworkParam('SOC-2')).toBe('soc2');
+  });
+
+  it('rejects unsupported frameworks', () => {
+    expect(() => normalizeDbFrameworkParam('UNKNOWN')).toThrow();
+  });
+});
+```
+
+### Example: Component & Accessibility Test (jsdom Project)
+```typescript
+import { describe, it, expect } from 'vitest';
+import { render } from '@testing-library/react';
+import { axe, toHaveNoViolations } from 'jest-axe';
+import { ErrorBoundary } from '../../client/src/components/ErrorBoundary';
+
+expect.extend(toHaveNoViolations);
+
+describe('ErrorBoundary', () => {
+  it('renders children accessibly with zero axe violations', async () => {
+    const { container, getByText } = render(
+      <ErrorBoundary>
+        <main><h1>Compliance Workspace</h1></main>
+      </ErrorBoundary>
+    );
+    expect(getByText('Compliance Workspace')).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+```
+
+---
+
+## Continuous Integration (`.github/workflows/ci.yml`)
+
+GitHub Actions executes on every push to `main`, release tag `v*`, and pull request on Node.js `22.14.0`:
+1. **`lint`**: `npm run check`, `npm run lint`, `npm run test:ui-semantics`, `npm run db:validate-parity`
+2. **`test`**: `npm run test:coverage -- --run` and `npm run test:a11y`
+3. **`security` & `dependency-scan`**: `npm audit --omit=dev` (0 Critical CVEs; blocks all unwaived High advisories, with a time-boxed waiver strictly scoped to upstream-blocked `GHSA-mrhx-c7xc-m3w5` on `zod`/`openai` pending `drizzle-zod` v4 support) + CodeQL `security-extended`
+4. **`license-scan` & `sbom`**: Hard fail on `AGPL;SSPL` + CycloneDX SBOM upload
+5. **`build`**: Full production build + `npm run test:size` bundle budget gate
+6. **`e2e`**: Chromium Playwright E2E suite (`NODE_ENV=test`, `DEPLOYMENT_MODE=local`, `LOCAL_SERVER=true`)
+7. **`release-policy`** (tags `v*`): Windows Authenticode signing validation (`npm run windows:validate`), `npm run build:win:release`, and `scripts/verify-windows-signatures.ps1`
+
+---
+
+## Troubleshooting
+
+- **Playwright E2E server won't bind under `NODE_ENV=test`**: Ensure `LOCAL_SERVER=true` is set (configured automatically in `playwright.config.ts` and `.github/workflows/ci.yml`).
+- **Leftover `.pgdata-test-*` directories**: Run `npm run pretest` or let `tests/globalTeardown.ts` clean up after a full Vitest run.
+- **Individual test timeouts**: Default Vitest `testTimeout` and `hookTimeout` are `60000ms` (`vitest.config.ts`) to accommodate PGlite WASM cold starts on shared CI runners.
+
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for additional diagnostics.

@@ -223,7 +223,7 @@ class ComplianceGapAnalysisService {
   private buildGapAnalysisPrompt(
     companyProfile: CompanyProfile,
     framework: ComplianceFrameworkDefinition,
-    options: GapAnalysisOptions
+    _options: GapAnalysisOptions
   ): string {
     const cloudInfrastructure =
       Array.isArray(companyProfile.cloudInfrastructure) && companyProfile.cloudInfrastructure.length > 0
@@ -402,7 +402,7 @@ Analyze at least 15-20 key controls from the framework, focusing on the most cri
   private async generateRemediationRecommendations(
     findings: GapAnalysisFinding[],
     companyProfile: CompanyProfile,
-    framework: string
+    _framework: string
   ): Promise<RemediationRecommendation[]> {
     const recommendations: RemediationRecommendation[] = [];
 

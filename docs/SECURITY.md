@@ -7,12 +7,9 @@ CyberDocGen implements comprehensive, enterprise-grade security measures to prot
 ## Authentication & Access Control
 
 ### Primary Authentication
-- **Provider**: Replit OpenID Connect with OAuth 2.0
-- **Standards**: OAuth 2.0 with PKCE, OpenID Connect 1.0
-- **Session Management**: PostgreSQL-backed sessions with HTTPOnly, Secure, SameSite cookies
-- **Token Refresh**: Automatic token renewal for seamless user experience
-- **Session Timeout**: Configurable TTL with automatic expiration
-- **Session Rotation**: Periodic session ID rotation for security
+- **Providers**: Enterprise email/password with two-step TOTP MFA (`pendingMfaUserId` -> `POST /api/auth/enterprise/verify-mfa-login`), Microsoft Entra ID OIDC/PKCE (tenant-allowlisted), LDAP/Active Directory (LDAPS/StartTLS + RFC 4515 escaping), optional Replit OIDC, and loopback-only local desktop bypass (`LOCAL_IPC_TOKEN`)
+- **Session Management**: PostgreSQL-backed sessions (`connect-pg-simple` in cloud mode) with `httpOnly: true`, `secure: true` (cloud prod), and `sameSite: 'lax'` (preserving OAuth/OIDC redirects) plus explicit `req.session.save()` before redirects
+- **Session Timeout & Rotation**: Idle and absolute session timeouts, session ID regeneration (`req.session.regenerate()`) on login, MFA promotion, and OIDC callbacks, and session revocation on password reset/change
 
 ### Multi-Factor Authentication (MFA)
 - **Protocol**: TOTP (Time-based One-Time Password)
@@ -63,13 +60,13 @@ CyberDocGen implements comprehensive, enterprise-grade security measures to prot
 ## Security Headers & CORS
 
 ### Security Headers
+Authoritative HTTP security headers (`server/middleware/security.ts`, with no conflicting `<meta>` CSP in `client/index.html`):
 ```typescript
 {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
-  'X-XSS-Protection': '1; mode=block',
-  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'",
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains', // cloud HTTPS only (omitted in local HTTP mode)
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'nonce-<per-request-nonce>'; connect-src 'self' <optional-sentry-origin>",
   'Referrer-Policy': 'strict-origin-when-cross-origin'
 }
 ```
@@ -189,10 +186,9 @@ CyberDocGen implements comprehensive threat detection with pattern recognition:
 - **Certificate Pinning**: Optional certificate pinning for mobile apps
 
 **Session Security**:
-- **Session Encryption**: Encrypted session data in PostgreSQL
-- **Cookie Security**: HTTPOnly, Secure, SameSite=Strict flags
-- **Session Signing**: HMAC-SHA256 session signatures
-- **Session Rotation**: Periodic session ID rotation
+- **Session Persistence**: PostgreSQL-backed sessions (`connect-pg-simple`) in cloud mode
+- **Cookie Security**: `httpOnly: true`, `secure: true` (cloud production), `sameSite: 'lax'` (preserving OAuth/OIDC redirects) paired with session-bound `X-CSRF-Token` (`sameSite: 'strict'`) double-submit protection
+- **Session Signing & Rotation**: HMAC-SHA256 signed cookies (`SESSION_SECRET` >= 32 chars) and `req.session.regenerate()` on login, MFA promotion, and OIDC callbacks
 
 **Secrets Management**:
 - **Environment Variables**: Secure storage via Replit Secrets or .env

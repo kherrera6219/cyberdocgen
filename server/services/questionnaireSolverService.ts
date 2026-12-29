@@ -96,9 +96,11 @@ export class QuestionnaireSolverService {
         documents
       );
 
-      const answeredQuestions: Array<AnsweredQuestion | undefined> = new Array(
-        questions.length
-      );
+      const answeredQuestions = new Map<number, AnsweredQuestion>();
+      const getOrderedAnswers = (): AnsweredQuestion[] =>
+        Array.from(answeredQuestions.entries())
+          .sort(([a], [b]) => a - b)
+          .map(([, entry]) => entry);
       let completedCount = 0;
       let successfulCount = 0;
       let totalConfidence = 0;
@@ -120,9 +122,7 @@ export class QuestionnaireSolverService {
         lastFlushAt = now;
 
         const snapshotCompleted = completedCount;
-        const snapshotAnswers = answeredQuestions.filter(
-          (entry): entry is AnsweredQuestion => entry !== undefined
-        );
+        const snapshotAnswers = getOrderedAnswers();
         const snapshotAverage =
           successfulCount > 0
             ? (totalConfidence / successfulCount).toFixed(2)
@@ -177,12 +177,12 @@ export class QuestionnaireSolverService {
                 ragContext
               );
 
-              answeredQuestions[index] = {
+              answeredQuestions.set(index, {
                 question: questionText,
                 response: result.answer,
                 confidence: result.confidence,
                 citation: result.citation || "No specific policy cited",
-              };
+              });
 
               totalConfidence += result.confidence;
               successfulCount++;
@@ -214,12 +214,12 @@ export class QuestionnaireSolverService {
                 err
               );
 
-              answeredQuestions[index] = {
+              answeredQuestions.set(index, {
                 question: questionText,
                 response: "Failed to generate answer due to processing error.",
                 confidence: 0,
                 citation: "None",
-              };
+              });
 
               completedCount++;
               pendingSinceFlush++;
@@ -254,9 +254,7 @@ export class QuestionnaireSolverService {
       // Ensure any pending batched flush finishes, then write final state
       await flushChain;
 
-      const finalAnswers = answeredQuestions.filter(
-        (entry): entry is AnsweredQuestion => entry !== undefined
-      );
+      const finalAnswers = getOrderedAnswers();
       const finalAverage =
         successfulCount > 0
           ? (totalConfidence / successfulCount).toFixed(2)
@@ -366,7 +364,7 @@ export class QuestionnaireSolverService {
         }
 
         const candidate =
-          cells[questionColIndex] || cells.find((c) => c.length > 8) || "";
+          cells.at(questionColIndex) || cells.find((c) => c.length > 8) || "";
         if (candidate.length > 8 && !this.isHeaderValue(candidate)) {
           questions.push(candidate);
         }
@@ -439,7 +437,7 @@ export class QuestionnaireSolverService {
       }
 
       const candidate =
-        cells[questionColIndex] || cells.find((c) => c.length > 8) || "";
+        cells.at(questionColIndex) || cells.find((c) => c.length > 8) || "";
       if (candidate.length > 8 && !this.isHeaderValue(candidate)) {
         questions.push(candidate);
       }
@@ -460,11 +458,11 @@ export class QuestionnaireSolverService {
     let inQuotes = false;
 
     for (let i = 0; i < input.length; i++) {
-      const ch = input[i];
+      const ch = input.charAt(i);
 
       if (inQuotes) {
         if (ch === '"') {
-          if (i + 1 < input.length && input[i + 1] === '"') {
+          if (i + 1 < input.length && input.charAt(i + 1) === '"') {
             currentField += '"';
             i++; // Skip escaped quote
           } else {
@@ -480,7 +478,7 @@ export class QuestionnaireSolverService {
           currentRow.push(currentField);
           currentField = "";
         } else if (ch === "\r") {
-          if (i + 1 < input.length && input[i + 1] === "\n") {
+          if (i + 1 < input.length && input.charAt(i + 1) === "\n") {
             i++; // Consume LF of CRLF
           }
           currentRow.push(currentField);
@@ -691,9 +689,11 @@ export class QuestionnaireSolverService {
     let normA = 0;
     let normB = 0;
     for (let i = 0; i < len; i++) {
-      dot += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
+      const valA = a.at(i) ?? 0;
+      const valB = b.at(i) ?? 0;
+      dot += valA * valB;
+      normA += valA * valA;
+      normB += valB * valB;
     }
     const denom = Math.sqrt(normA) * Math.sqrt(normB);
     return denom > 0 ? dot / denom : 0;

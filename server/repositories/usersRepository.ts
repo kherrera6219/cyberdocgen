@@ -90,6 +90,10 @@ export function createUsersRepository(dbClient: typeof db) {
           .values(cleanInsertUser)
           .returning();
 
+        if (!user) {
+          throw new Error("Failed to create user");
+        }
+
         if (organizationId) {
           await tx
             .insert(userOrganizations)
@@ -158,6 +162,10 @@ export function createUsersRepository(dbClient: typeof db) {
             set: conflictSet as Partial<typeof users.$inferInsert>,
           })
           .returning();
+
+        if (!user) {
+          throw new Error("Failed to upsert user");
+        }
 
         if (organizationId) {
           await tx

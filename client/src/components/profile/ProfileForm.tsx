@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { User } from "lucide-react";
-import type { ProfileData } from "@/pages/profile-settings";
+import type { ProfileData } from "./types";
 
 // Re-export or duplicate schema if needed. Defining here for self-contained component.
 const profileFormSchema = z.object({

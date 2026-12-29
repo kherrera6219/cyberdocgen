@@ -7,8 +7,8 @@
  */
 
 import crypto from 'crypto';
-import { writeFileSync, existsSync } from 'fs';
-import { join } from 'path';
+import path from 'path';
+import { pathToFileURL } from 'url';
 
 function generateEncryptionKey(): string {
   // Generate a cryptographically secure 32-byte (256-bit) key
@@ -60,14 +60,14 @@ function main() {
     // Return the key for programmatic use (not logged)
     return encryptionKey;
     
-  } catch (error: any) {
+  } catch {
     console.error('Failed to generate encryption key');
     process.exit(1);
   }
 }
 
 // Run if called directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   main();
 }
 

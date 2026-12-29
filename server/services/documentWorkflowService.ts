@@ -3,12 +3,9 @@
  * Automates document lifecycle management, approval workflows, and status transitions
  */
 
-import { db } from "../db";
 import { logger } from "../utils/logger";
 import { auditService, AuditAction, RiskLevel } from "./auditService";
 import { storage } from "../storage";
-import { documents, documentApprovals, notifications } from "../../shared/schema";
-import { eq, and, sql, inArray } from "drizzle-orm";
 
 export type DocumentStatus = "draft" | "review" | "approved" | "published" | "archived";
 export type WorkflowAction = "submit_for_review" | "approve" | "reject" | "publish" | "archive" | "restore";

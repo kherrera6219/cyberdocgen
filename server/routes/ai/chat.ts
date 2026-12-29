@@ -22,9 +22,7 @@ import {
 } from './shared';
 import { chatMessageSchema, multimodalChatSchema } from '../../validation/requestSchemas';
 import { getClientIp } from '../../utils/errorHandling';
-import { db } from '../../db';
-import { aiSessions } from '@shared/schema';
-import { and, eq } from 'drizzle-orm';
+import { aiSessionsRepository } from '../../repositories/aiSessionsRepository';
 
 // 500 KB limit on base64-encoded data URL payloads to prevent memory DoS
 const MAX_DATA_URL_BYTES = 500 * 1024;
@@ -71,11 +69,7 @@ export function registerChatRoutes(router: Router) {
 
       // Verify session ownership if sessionId is provided
       if (sessionId) {
-        const [session] = await db
-          .select()
-          .from(aiSessions)
-          .where(and(eq(aiSessions.id, sessionId), eq(aiSessions.organizationId, organizationId)))
-          .limit(1);
+        const session = await aiSessionsRepository.getSessionByOrg(sessionId, organizationId);
 
         if (!session) {
           throw new NotFoundError('Conversation session not found');
@@ -150,11 +144,7 @@ export function registerChatRoutes(router: Router) {
 
       // Verify session ownership if sessionId is provided
       if (sessionId) {
-        const [session] = await db
-          .select()
-          .from(aiSessions)
-          .where(and(eq(aiSessions.id, sessionId), eq(aiSessions.organizationId, organizationId)))
-          .limit(1);
+        const session = await aiSessionsRepository.getSessionByOrg(sessionId, organizationId);
 
         if (!session) {
           throw new NotFoundError('Conversation session not found');

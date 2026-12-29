@@ -98,6 +98,7 @@ let backendRestartAttempts = 0;
 let isQuitting = false;
 let isShutdownInProgress = false;
 let isShutdownComplete = false;
+let shutdownPromise: Promise<void> | null = null;
 let isHandlingFatalException = false;
 let sessionSecurityConfigured = false;
 
@@ -317,13 +318,11 @@ async function resolveSafeExportPath(requestedPath: string, forWrite: boolean): 
     throw new Error('Invalid file path: access is restricted to the exports directory');
   }
 
+  // Note: DENIED_USER_DATA_DIRS is enforced only against the top-level directory directly
+  // under userData (above), so legitimate nested export paths like `exports/security/policy.md`
+  // are permitted while traversal (`..`), symlinks, and protected userData dirs remain blocked.
   const relativeFromExports = path.relative(exportsRoot, resolvedPath);
   const segments = relativeFromExports.split(path.sep).filter(Boolean);
-  for (const segment of segments) {
-    if (DENIED_USER_DATA_DIRS.has(segment.toLowerCase())) {
-      throw new Error('Invalid file path: protected directory segment is not allowed');
-    }
-  }
 
   // Enforce safe file extension allowlist
   const ext = path.extname(resolvedPath).toLowerCase();
@@ -493,16 +492,13 @@ function setupSessionSecurity(): void {
           "frame-ancestors 'none'",
         ];
 
-    const responseHeaders: Record<string, string[]> = {};
-    if (details.responseHeaders) {
-      for (const [headerName, headerValue] of Object.entries(details.responseHeaders)) {
-        if (headerName.toLowerCase() === 'content-security-policy') {
-          continue;
-        }
-        responseHeaders[headerName] = headerValue;
-      }
-    }
-    responseHeaders['Content-Security-Policy'] = [cspDirectives.join('; ')];
+    const filteredHeaders = Object.entries(details.responseHeaders ?? {}).filter(
+      ([headerName]) => headerName.toLowerCase() !== 'content-security-policy',
+    );
+    const responseHeaders: Record<string, string[]> = {
+      ...Object.fromEntries(filteredHeaders),
+      'Content-Security-Policy': [cspDirectives.join('; ')],
+    };
 
     callback({ responseHeaders });
   });
@@ -933,12 +929,15 @@ function resolveWindowIconPath(): string | undefined {
   const candidates = app.isPackaged
     ? [
         path.join(process.resourcesPath, 'app.asar.unpacked', 'build', 'icon.ico'),
-        path.join(process.resourcesPath, 'app.asar.unpacked', 'public', 'favicon.ico'),
+        path.join(process.resourcesPath, 'build', 'icon.ico'),
         path.join(app.getAppPath(), 'build', 'icon.ico'),
+        path.join(process.resourcesPath, 'app.asar.unpacked', 'public', 'favicon.ico'),
         path.join(app.getAppPath(), 'public', 'favicon.ico'),
       ]
     : [
         path.join(__dirname, '../../build/icon.ico'),
+        path.join(__dirname, '../build/icon.ico'),
+        path.join(process.cwd(), 'build/icon.ico'),
         path.join(__dirname, '../../public/favicon.ico'),
       ];
 
@@ -1047,12 +1046,16 @@ function createWindow(): void {
       });
   });
 
-  // Security: Open external HTTP(S) links in system browser only
+  // Security: Open external HTTP(S) links in system browser only; block non-http(s) schemes
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     try {
       const parsed = new URL(targetUrl);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         void shell.openExternal(parsed.toString());
+      } else {
+        startupLogger.warn('Blocked external window with disallowed scheme', {
+          protocol: parsed.protocol,
+        });
       }
     } catch {
       startupLogger.warn('Blocked malformed external window URL');
@@ -1060,7 +1063,8 @@ function createWindow(): void {
     return { action: 'deny' };
   });
 
-  // SEC-H14: Strict origin comparison on will-navigate (prevents prefix bypass like localhost.evil.com)
+  // SEC-H14 / MED-08: Strict origin comparison on will-navigate; safely open external http(s)
+  // URLs in the system browser while blocking non-http(s) schemes (`file:`, `javascript:`, etc.)
   mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
     try {
       const parsed = new URL(navigationUrl);
@@ -1070,10 +1074,17 @@ function createWindow(): void {
 
       if (parsed.origin !== allowedOrigin) {
         event.preventDefault();
-        startupLogger.warn('Blocked navigation to untrusted origin', {
-          attemptedOrigin: parsed.origin,
-          allowedOrigin,
-        });
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          startupLogger.info('Opening external navigation URL in system browser', {
+            origin: parsed.origin,
+          });
+          void shell.openExternal(parsed.toString());
+        } else {
+          startupLogger.warn('Blocked navigation to disallowed URL scheme', {
+            protocol: parsed.protocol,
+            allowedOrigin,
+          });
+        }
       }
     } catch {
       event.preventDefault();
@@ -1249,8 +1260,19 @@ function createMenu(): void {
  */
 function createTray(): void {
   const iconPath = resolveWindowIconPath();
-  const loadedIcon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
-  const icon = loadedIcon.isEmpty() ? nativeImage.createEmpty() : loadedIcon;
+  let icon = nativeImage.createEmpty();
+  if (iconPath) {
+    const loadedIcon = nativeImage.createFromPath(iconPath);
+    if (!loadedIcon.isEmpty()) {
+      icon = loadedIcon;
+    } else {
+      startupLogger.warn('Tray icon file loaded as empty; falling back to empty image', {
+        iconPath,
+      });
+    }
+  } else {
+    startupLogger.warn('Tray icon not found; falling back to empty image');
+  }
 
   tray = new Tray(icon);
   tray.setToolTip('CyberDocGen');
@@ -1478,8 +1500,11 @@ function setupAutoUpdater(): void {
         defaultId: 0,
         cancelId: 1,
       })
-      .then((result) => {
+      .then(async (result) => {
         if (result.response === 0) {
+          startupLogger.info('Stopping embedded backend gracefully before installing update');
+          isQuitting = true;
+          await performGracefulShutdown();
           autoUpdater.quitAndInstall();
         }
       })
@@ -1529,21 +1554,18 @@ app.on('activate', () => {
   }
 });
 
-// EHR-09 / CRM-08 / OPS-13: Coordinated async graceful shutdown
-app.on('before-quit', (event) => {
-  if (isShutdownComplete) {
-    return;
+/**
+ * Idempotent graceful shutdown shared by `before-quit` and auto-updater install flow.
+ */
+function performGracefulShutdown(): Promise<void> {
+  if (shutdownPromise) {
+    return shutdownPromise;
   }
 
-  event.preventDefault();
   isQuitting = true;
-
-  if (isShutdownInProgress) {
-    return;
-  }
   isShutdownInProgress = true;
 
-  void (async () => {
+  shutdownPromise = (async () => {
     try {
       startupLogger.info('Application shutting down');
       cleanupTimers();
@@ -1558,9 +1580,28 @@ app.on('before-quit', (event) => {
       console.error('[Electron] Error during graceful shutdown:', error);
     } finally {
       isShutdownComplete = true;
-      app.quit();
     }
   })();
+
+  return shutdownPromise;
+}
+
+// EHR-09 / CRM-08 / OPS-13: Coordinated async graceful shutdown
+app.on('before-quit', (event) => {
+  if (isShutdownComplete) {
+    return;
+  }
+
+  event.preventDefault();
+  isQuitting = true;
+
+  if (isShutdownInProgress) {
+    return;
+  }
+
+  void performGracefulShutdown().finally(() => {
+    app.quit();
+  });
 });
 
 /**

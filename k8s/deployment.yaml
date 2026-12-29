@@ -64,8 +64,6 @@ spec:
           env:
             - name: PORT
               value: "5000"
-            - name: LOCAL_SERVER
-              value: "true"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -114,6 +112,12 @@ spec:
                 secretKeyRef:
                   name: cyberdocgen-secrets
                   key: metrics-api-key
+                  optional: true
+            - name: SENTRY_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: cyberdocgen-secrets
+                  key: sentry-dsn
                   optional: true
           lifecycle:
             preStop:

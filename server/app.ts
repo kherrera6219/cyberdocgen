@@ -20,7 +20,6 @@ import { initializeGoogleCloudOperations, mountGcpErrorHandler, reportGcpError }
 import { startDiskMonitor, stopDiskMonitor } from "./monitoring/diskMonitor";
 import { securityHeaders } from "./middleware/security";
 import { tracingMiddleware } from "./middleware/tracing";
-import { maintenanceReadOnlyGuard } from "./config/featureFlags";
 import { globalErrorHandler } from "./utils/errorHandling";
 
 type LocalApiKeyEnvironmentVariable =
@@ -157,7 +156,6 @@ export async function initializeApp(
   app.get("/health", healthCheckHandler);
   app.get("/ready", readinessCheckHandler);
   app.get("/live", livenessCheckHandler);
-  app.use(maintenanceReadOnlyGuard);
 
   // 4. Initialize core providers (DB, storage, secrets, auth)
   logger.info("Initializing providers...");

@@ -1,18 +1,12 @@
 import { Router, Response } from 'express';
 import { z } from 'zod';
-import { eq, desc, and, sql } from 'drizzle-orm';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
-import { db } from '../db';
 import { storage } from '../storage';
-import {
-  cloudFiles,
-  evidenceControlMappings,
-  evidenceSnapshots,
-  insertEvidenceControlMappingSchema,
-} from '@shared/schema';
+import { evidenceRepository } from '../repositories/evidenceRepository';
+import { insertEvidenceControlMappingSchema } from '@shared/schema';
 import { objectStorageService } from '../services/objectStorageService';
 import { auditService, AuditAction } from '../services/auditService';
 import { snapshotService } from '../services/snapshotService';
@@ -283,16 +277,7 @@ export function registerEvidenceRoutes(app: Router) {
       >;
 
       // SEC-M11: Verify snapshotId belongs to req.organizationId
-      const [snapshot] = await db
-        .select({ id: evidenceSnapshots.id })
-        .from(evidenceSnapshots)
-        .where(
-          and(
-            eq(evidenceSnapshots.id, snapshotId),
-            eq(evidenceSnapshots.organizationId, organizationId)
-          )
-        )
-        .limit(1);
+      const snapshot = await evidenceRepository.findSnapshotInOrg(snapshotId, organizationId);
 
       if (!snapshot) {
         throw new NotFoundError('Evidence snapshot not found');
@@ -362,27 +347,12 @@ export function registerEvidenceRoutes(app: Router) {
       >;
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-      const filters = [eq(cloudFiles.organizationId, organizationId)];
-      if (query.snapshotId && query.snapshotId.trim().length > 0) {
-        filters.push(eq(cloudFiles.snapshotId, query.snapshotId.trim()));
-      }
-
-      const whereClause = and(...filters);
-      const [evidenceFiles, countRows] = await Promise.all([
-        db
-          .select()
-          .from(cloudFiles)
-          .where(whereClause)
-          .orderBy(desc(cloudFiles.createdAt))
-          .limit(query.limit)
-          .offset(offset),
-        db
-          .select({ total: sql<number>`count(*)::int` })
-          .from(cloudFiles)
-          .where(whereClause),
-      ]);
-
-      const total = Number(countRows[0]?.total ?? evidenceFiles.length);
+      const { evidenceFiles, total } = await evidenceRepository.listEvidenceFiles({
+        organizationId,
+        snapshotId: query.snapshotId,
+        limit: query.limit,
+        offset,
+      });
 
       res.json({
         success: true,
@@ -429,20 +399,19 @@ export function registerEvidenceRoutes(app: Router) {
       });
 
       // Verify evidence file belongs to current organization
-      const evidenceFile = await db.query.cloudFiles.findFirst({
-        where: and(eq(cloudFiles.id, payload.evidenceId), eq(cloudFiles.organizationId, organizationId)),
-      });
+      const evidenceFile = await evidenceRepository.findEvidenceFileInOrg(
+        payload.evidenceId,
+        organizationId
+      );
       if (!evidenceFile) {
         throw new NotFoundError('Evidence file not found');
       }
 
-      const existing = await db.query.evidenceControlMappings.findFirst({
-        where: and(
-          eq(evidenceControlMappings.organizationId, organizationId),
-          eq(evidenceControlMappings.evidenceId, payload.evidenceId),
-          sql`LOWER(${evidenceControlMappings.framework}) = LOWER(${payload.framework})`,
-          eq(evidenceControlMappings.controlId, payload.controlId)
-        ),
+      const existing = await evidenceRepository.findExistingMapping({
+        organizationId,
+        evidenceId: payload.evidenceId,
+        framework: payload.framework,
+        controlId: payload.controlId,
       });
 
       if (existing) {
@@ -450,14 +419,11 @@ export function registerEvidenceRoutes(app: Router) {
         return;
       }
 
-      const [mapping] = await db
-        .insert(evidenceControlMappings)
-        .values({
-          ...payload,
-          organizationId,
-          mappedBy: userId,
-        })
-        .returning();
+      const mapping = await evidenceRepository.createMapping({
+        ...payload,
+        organizationId,
+        mappedBy: userId,
+      });
 
       if (!mapping) {
         throw new AppError('Failed to create evidence mapping', 500, 'INTERNAL_ERROR');
@@ -492,17 +458,11 @@ export function registerEvidenceRoutes(app: Router) {
       >;
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-      const filters = [eq(evidenceControlMappings.organizationId, organizationId)];
-      if (query.framework) {
-        filters.push(sql`LOWER(${evidenceControlMappings.framework}) = LOWER(${query.framework})`);
-      }
-      if (query.controlId) filters.push(eq(evidenceControlMappings.controlId, query.controlId));
-      if (query.evidenceId) filters.push(eq(evidenceControlMappings.evidenceId, query.evidenceId));
-
-      const mappings = await db.query.evidenceControlMappings.findMany({
-        where: and(...filters),
-        with: { evidence: true },
-        orderBy: (m, { desc: descOrder }) => [descOrder(m.createdAt)],
+      const mappings = await evidenceRepository.listMappings({
+        organizationId,
+        framework: query.framework,
+        controlId: query.controlId,
+        evidenceId: query.evidenceId,
         limit: query.limit,
         offset,
       });
@@ -525,15 +485,7 @@ export function registerEvidenceRoutes(app: Router) {
       const userId = getRequiredUserId(req);
       const { id } = req.params;
 
-      const [deleted] = await db
-        .delete(evidenceControlMappings)
-        .where(
-          and(
-            eq(evidenceControlMappings.id, id),
-            eq(evidenceControlMappings.organizationId, organizationId)
-          )
-        )
-        .returning();
+      const deleted = await evidenceRepository.deleteMapping(id, organizationId);
 
       if (!deleted) throw new NotFoundError('Mapping not found');
 
@@ -564,9 +516,7 @@ export function registerEvidenceRoutes(app: Router) {
       const { id } = req.params;
       const { framework, controlId, prompt } = req.body as z.infer<typeof auditVisionBodySchema>;
 
-      const fileRecord = await db.query.cloudFiles.findFirst({
-        where: and(eq(cloudFiles.id, id), eq(cloudFiles.organizationId, organizationId)),
-      });
+      const fileRecord = await evidenceRepository.findEvidenceFileInOrg(id, organizationId);
 
       if (!fileRecord) {
         throw new NotFoundError('Evidence file not found');
@@ -642,6 +592,10 @@ export function registerEvidenceRoutes(app: Router) {
         reviewedBy: userId,
         reviewedAt: new Date(),
       });
+
+      if (!analysis) {
+        throw new AppError('Failed to persist evidence vision analysis', 500, 'INTERNAL_ERROR');
+      }
 
       await auditService.logAction({
         action: AuditAction.ANALYZE,

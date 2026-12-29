@@ -27,7 +27,7 @@
 - **1,000+ TypeScript files** across frontend and backend
 - **37 specialized service modules** handling compliance and AI operations
 - **100+ pre-built compliance templates** across 4 major frameworks
-- **Multi-model AI integration** (GPT-5.4, Claude Sonnet 4.6, Gemini 3.1 Pro Preview)
+- **Multi-model AI integration** (GPT-5.4 / GPT-5-mini, Claude Sonnet 4.6 / Opus 4.6, Gemini 2.5 Pro / Flash)
 - **Enterprise-ready architecture** with multi-tenancy, RBAC, MFA, and audit trails
 - **5,000-7,000+ lines of duplicate code** identified for consolidation
 - **Validation tracked via repo test scripts** (`npm run test:run`, `npm run test:coverage`)
@@ -338,7 +338,7 @@ class AIOrchestrator {
 ```
 
 **Key Features:**
-- Multi-model coordination (GPT-5.4, Claude Sonnet 4.6, Gemini 3.1 Pro Preview)
+- Multi-model coordination (GPT-5.4 / GPT-5-mini, Claude Sonnet 4.6 / Opus 4.6, Gemini 2.5 Pro / Flash)
 - Automatic fallback on model failure
 - Quality scoring and validation
 - Batch processing with progress updates

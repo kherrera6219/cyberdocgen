@@ -1,8 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
-import { eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../db';
-import { users } from '@shared/schema';
+import { userProfileRepository } from '../repositories/userProfileRepository';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import { sanitizeUser } from '../repositories/utils';
 import { logger } from '../utils/logger';
@@ -50,26 +48,7 @@ const updateProfileSchema = z.object({
 router.get('/me', isAuthenticated, secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const [user] = await db
-    .select({
-      id: users.id,
-      email: users.email,
-      firstName: users.firstName,
-      lastName: users.lastName,
-      profileImageUrl: users.profileImageUrl,
-      role: users.role,
-      phoneNumber: users.phoneNumber,
-      emailVerified: users.emailVerified,
-      phoneVerified: users.phoneVerified,
-      twoFactorEnabled: users.twoFactorEnabled,
-      profilePreferences: users.profilePreferences,
-      notificationSettings: users.notificationSettings,
-      createdAt: users.createdAt,
-      lastLoginAt: users.lastLoginAt,
-    })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
+  const user = await userProfileRepository.getPublicProfile(userId);
 
   if (!user) {
     throw new NotFoundError('User not found');
@@ -95,11 +74,7 @@ router.patch('/me', isAuthenticated, validateInput(updateProfileSchema), secureH
   if (profilePreferences !== undefined) updates.profilePreferences = profilePreferences;
   if (notificationSettings !== undefined) updates.notificationSettings = notificationSettings;
 
-  const [updated] = await db
-    .update(users)
-    .set(updates)
-    .where(eq(users.id, userId))
-    .returning();
+  const updated = await userProfileRepository.updateProfile(userId, updates);
 
   if (!updated) {
     throw new NotFoundError('User not found');
@@ -115,11 +90,7 @@ router.patch('/me', isAuthenticated, validateInput(updateProfileSchema), secureH
 router.patch('/me/preferences', isAuthenticated, validateInput(profilePreferencesSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const [user] = await db
-    .select({ id: users.id, profilePreferences: users.profilePreferences })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
+  const user = await userProfileRepository.getPreferences(userId);
   if (!user) {
     throw new NotFoundError('User not found');
   }
@@ -127,11 +98,10 @@ router.patch('/me/preferences', isAuthenticated, validateInput(profilePreference
   const currentPrefs = user.profilePreferences || {};
   const newPrefs = { ...currentPrefs, ...req.body };
 
-  const [updated] = await db
-    .update(users)
-    .set({ profilePreferences: newPrefs, updatedAt: new Date() })
-    .where(eq(users.id, userId))
-    .returning({ profilePreferences: users.profilePreferences });
+  const updated = await userProfileRepository.updatePreferences(userId, newPrefs);
+  if (!updated) {
+    throw new NotFoundError('User not found');
+  }
 
   res.json({ success: true, data: { profilePreferences: updated.profilePreferences } });
 }, { audit: { action: 'update', entityType: 'userPreferences' } }));
@@ -142,11 +112,7 @@ router.patch('/me/preferences', isAuthenticated, validateInput(profilePreference
 router.patch('/me/notifications', isAuthenticated, validateInput(notificationSettingsSchema), secureHandler(async (req: MultiTenantRequest, res: Response, _next: NextFunction) => {
   const userId = getRequiredUserId(req);
 
-  const [user] = await db
-    .select({ id: users.id, notificationSettings: users.notificationSettings })
-    .from(users)
-    .where(eq(users.id, userId))
-    .limit(1);
+  const user = await userProfileRepository.getNotificationSettings(userId);
   if (!user) {
     throw new NotFoundError('User not found');
   }
@@ -154,11 +120,10 @@ router.patch('/me/notifications', isAuthenticated, validateInput(notificationSet
   const currentSettings = user.notificationSettings || {};
   const newSettings = { ...currentSettings, ...req.body };
 
-  const [updated] = await db
-    .update(users)
-    .set({ notificationSettings: newSettings, updatedAt: new Date() })
-    .where(eq(users.id, userId))
-    .returning({ notificationSettings: users.notificationSettings });
+  const updated = await userProfileRepository.updateNotificationSettings(userId, newSettings);
+  if (!updated) {
+    throw new NotFoundError('User not found');
+  }
 
   res.json({ success: true, data: { notificationSettings: updated.notificationSettings } });
 }, { audit: { action: 'update', entityType: 'notificationSettings' } }));

@@ -34,6 +34,7 @@ import { validateRouteAccess, logRoutePerformance } from "./middleware/routeVali
 import { egressControlMiddleware } from "./middleware/egressControl";
 import { isLocalMode, getRuntimeConfig } from "./config/runtime";
 import { localAuthBypassMiddleware } from "./providers/auth/localBypass";
+import { maintenanceReadOnlyGuard } from "./config/featureFlags";
 import { safeCompareStrings } from "./utils/cryptoCompare";
 import { sanitizeUser } from "./repositories/utils";
 
@@ -430,6 +431,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Multi-tenant context extraction - extracts organization context for authenticated users
   app.use("/api", extractOrganizationContext);
+
+  // BE-M01: Mount maintenanceReadOnlyGuard AFTER /api/v1 rewrite and extractOrganizationContext
+  // so /api/v1/logout is exempted and org-level feature flag overrides evaluate with req.organizationId.
+  app.use(maintenanceReadOnlyGuard);
 
   const fallbackCsrfSecret =
     isLocalMode() || !isProduction ? crypto.randomBytes(32).toString("hex") : undefined;

@@ -127,8 +127,9 @@ const storageOperationsTotal = new Counter({
 
 class MetricsCollector {
   private metrics: Metrics;
+  private statusCounts = new Map<number, number>();
+  private endpointCounts = new Map<string, number>();
   private connectorTypeMetrics = new Map<string, ConnectorTypeMetrics>();
-  private endpointCount = 0;
   private customCounters = new Map<string, number>();
 
   constructor() {
@@ -139,8 +140,8 @@ class MetricsCollector {
     return {
       requests: {
         total: 0,
-        byStatus: {},
-        byEndpoint: {},
+        byStatus: Object.create(null) as Record<number, number>,
+        byEndpoint: Object.create(null) as Record<string, number>,
         responseTimes: [],
       },
       ai: {
@@ -183,19 +184,19 @@ class MetricsCollector {
         const route = normalizeRouteLabel(req, statusCode);
 
         this.metrics.requests.total++;
-        this.metrics.requests.byStatus[statusCode] =
-          (this.metrics.requests.byStatus[statusCode] || 0) + 1;
+        const nextStatusCount = (this.statusCounts.get(statusCode) ?? 0) + 1;
+        this.statusCounts.set(statusCode, nextStatusCount);
+        Reflect.set(this.metrics.requests.byStatus, statusCode, nextStatusCount);
 
         let endpointKey = route;
-        if (!(endpointKey in this.metrics.requests.byEndpoint)) {
-          if (this.endpointCount >= MAX_ENDPOINT_CARDINALITY) {
+        if (!this.endpointCounts.has(endpointKey)) {
+          if (this.endpointCounts.size >= MAX_ENDPOINT_CARDINALITY) {
             endpointKey = 'OTHER';
-          } else {
-            this.endpointCount++;
           }
         }
-        this.metrics.requests.byEndpoint[endpointKey] =
-          (this.metrics.requests.byEndpoint[endpointKey] || 0) + 1;
+        const nextEndpointCount = (this.endpointCounts.get(endpointKey) ?? 0) + 1;
+        this.endpointCounts.set(endpointKey, nextEndpointCount);
+        Reflect.set(this.metrics.requests.byEndpoint, endpointKey, nextEndpointCount);
 
         this.metrics.requests.responseTimes.push(responseTimeMs);
         if (this.metrics.requests.responseTimes.length > 1000) {
@@ -360,9 +361,12 @@ class MetricsCollector {
       ? [...responseTimes].sort((a, b) => a - b)[Math.floor(responseTimes.length * 0.95)]
       : 0;
 
-    const serverErrors = Object.keys(this.metrics.requests.byStatus)
-      .filter((status) => Number(status) >= 500)
-      .reduce((acc, status) => acc + this.metrics.requests.byStatus[Number(status)], 0);
+    let serverErrors = 0;
+    for (const [status, count] of this.statusCounts.entries()) {
+      if (status >= 500) {
+        serverErrors += count;
+      }
+    }
 
     return {
       ...this.metrics,
@@ -386,9 +390,10 @@ class MetricsCollector {
 
   // Reset metrics (for testing or periodic resets)
   reset() {
+    this.statusCounts.clear();
+    this.endpointCounts.clear();
     this.connectorTypeMetrics.clear();
     this.customCounters.clear();
-    this.endpointCount = 0;
     this.metrics = this.createEmptyMetrics();
     httpRequestsTotal.reset();
     httpRequestDurationSeconds.reset();

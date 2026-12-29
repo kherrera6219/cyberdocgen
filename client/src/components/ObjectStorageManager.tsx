@@ -76,7 +76,7 @@ export function ObjectStorageManager() {
   });
 
   // List all files
-  const { data: allFiles, isLoading: filesLoading } = useQuery<FileListResponse>({
+  const { isLoading: filesLoading } = useQuery<FileListResponse>({
     queryKey: ["/api/storage/list"],
   });
 
@@ -190,7 +190,7 @@ export function ObjectStorageManager() {
         });
       };
       reader.readAsDataURL(file);
-    } catch (error) {
+    } catch {
       toast({
         title: "File Read Error",
         description: "Failed to read the selected file",

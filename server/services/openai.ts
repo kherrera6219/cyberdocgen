@@ -1,4 +1,3 @@
-import OpenAI from "openai";
 import { logger } from "../utils/logger";
 import { type CompanyProfile, type RepositoryFinding } from "@shared/schema";
 import { getOpenAIClient } from "./aiClients";

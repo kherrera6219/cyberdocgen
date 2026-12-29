@@ -13,16 +13,11 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDes
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { 
-  Settings, 
-  FileText, 
-  Brain, 
-  Target, 
-  Users, 
-  Shield,
-  CheckCircle,
+import {
+  Settings,
+  Brain,
   AlertCircle,
-  Info
+  Info,
 } from "lucide-react";
 
 const generationSchema = z.object({

@@ -1,8 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
-import { eq, and, desc } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../db';
-import { projects, projectMemberships, users, userOrganizations } from '@shared/schema';
+import { projectsRepository } from '../repositories/projectsRepository';
 import { isAuthenticated, getRequiredUserId } from '../replitAuth';
 import { logger } from '../utils/logger';
 import {
@@ -63,25 +61,7 @@ router.get(
       const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
       const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-      const userProjects = await db
-        .select({
-          id: projects.id,
-          name: projects.name,
-          description: projects.description,
-          status: projects.status,
-          framework: projects.framework,
-          targetCompletionDate: projects.targetCompletionDate,
-          organizationId: projects.organizationId,
-          memberRole: projectMemberships.role,
-          createdAt: projects.createdAt,
-          updatedAt: projects.updatedAt,
-        })
-        .from(projects)
-        .innerJoin(projectMemberships, eq(projects.id, projectMemberships.projectId))
-        .where(eq(projectMemberships.userId, userId))
-        .orderBy(desc(projects.updatedAt))
-        .limit(query.limit)
-        .offset(offset);
+      const userProjects = await projectsRepository.listUserProjects(userId, query.limit, offset);
 
       res.json({ success: true, data: userProjects, pagination: { limit: query.limit, offset } });
     },
@@ -102,23 +82,13 @@ router.get(
     const query = (req.validatedQuery ?? paginationQuerySchema.parse(req.query)) as PaginationQueryInput;
     const offset = query.page ? (query.page - 1) * query.limit : query.offset;
 
-    const [membership] = await db
-      .select()
-      .from(userOrganizations)
-      .where(and(eq(userOrganizations.userId, userId), eq(userOrganizations.organizationId, orgId)))
-      .limit(1);
+    const membership = await projectsRepository.getOrgMembership(userId, orgId);
 
     if (!membership) {
       throw new ForbiddenError('Not a member of this organization');
     }
 
-    const orgProjects = await db
-      .select()
-      .from(projects)
-      .where(eq(projects.organizationId, orgId))
-      .orderBy(desc(projects.updatedAt))
-      .limit(query.limit)
-      .offset(offset);
+    const orgProjects = await projectsRepository.listOrganizationProjects(orgId, query.limit, offset);
 
     res.json({ success: true, data: orgProjects, pagination: { limit: query.limit, offset } });
   })
@@ -135,17 +105,13 @@ router.get(
       const userId = getRequiredUserId(req);
       const projectId = req.params.id;
 
-      const [membership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, userId)))
-        .limit(1);
+      const membership = await projectsRepository.getProjectMembership(projectId, userId);
 
       if (!membership) {
         throw new ForbiddenError('Not a member of this project');
       }
 
-      const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+      const project = await projectsRepository.getProjectById(projectId);
       if (!project) {
         throw new NotFoundError('Project not found');
       }
@@ -179,14 +145,10 @@ router.post(
         createdBy: userId,
       };
 
-      const [newProject] = await db.insert(projects).values(projectData).returning();
+      const newProject = await projectsRepository.createProject(projectData);
 
       // Add creator as owner
-      await db.insert(projectMemberships).values({
-        projectId: newProject.id,
-        userId,
-        role: 'owner',
-      });
+      await projectsRepository.addProjectMember(newProject.id, userId, 'owner');
 
       res.locals.auditEntityId = newProject.id;
       logger.info('Project created', { projectId: newProject.id, createdBy: userId, organizationId });
@@ -208,11 +170,7 @@ router.patch(
       const userId = getRequiredUserId(req);
       const projectId = req.params.id;
 
-      const [membership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, userId)))
-        .limit(1);
+      const membership = await projectsRepository.getProjectMembership(projectId, userId);
 
       if (!membership || membership.role === 'viewer') {
         throw new ForbiddenError('Edit access required');
@@ -227,11 +185,7 @@ router.patch(
       if (framework !== undefined) updates.framework = framework;
       if (targetCompletionDate !== undefined) updates.targetCompletionDate = new Date(targetCompletionDate);
 
-      const [updated] = await db
-        .update(projects)
-        .set(updates)
-        .where(eq(projects.id, projectId))
-        .returning();
+      const updated = await projectsRepository.updateProject(projectId, updates);
 
       if (!updated) {
         throw new NotFoundError('Project not found');
@@ -253,17 +207,13 @@ router.delete(
       const userId = getRequiredUserId(req);
       const projectId = req.params.id;
 
-      const [membership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, userId)))
-        .limit(1);
+      const membership = await projectsRepository.getProjectMembership(projectId, userId);
 
       if (!membership || membership.role !== 'owner') {
         throw new ForbiddenError('Owner access required');
       }
 
-      await db.delete(projects).where(eq(projects.id, projectId));
+      await projectsRepository.deleteProject(projectId);
       logger.info('Project deleted', { projectId, deletedBy: userId });
       res.json({ success: true, message: 'Project deleted' });
     },
@@ -281,30 +231,13 @@ router.get(
     const userId = getRequiredUserId(req);
     const projectId = req.params.id;
 
-    const [membership] = await db
-      .select()
-      .from(projectMemberships)
-      .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, userId)))
-      .limit(1);
+    const membership = await projectsRepository.getProjectMembership(projectId, userId);
 
     if (!membership) {
       throw new ForbiddenError('Not a member of this project');
     }
 
-    const members = await db
-      .select({
-        id: projectMemberships.id,
-        userId: projectMemberships.userId,
-        role: projectMemberships.role,
-        joinedAt: projectMemberships.joinedAt,
-        email: users.email,
-        firstName: users.firstName,
-        lastName: users.lastName,
-        profileImageUrl: users.profileImageUrl,
-      })
-      .from(projectMemberships)
-      .innerJoin(users, eq(projectMemberships.userId, users.id))
-      .where(eq(projectMemberships.projectId, projectId));
+    const members = await projectsRepository.listProjectMembers(projectId);
 
     res.json({ success: true, data: members });
   })
@@ -324,53 +257,39 @@ router.post(
       const { userId: targetUserId, role } = req.body;
 
       // Check current user is owner
-      const [currentMembership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, currentUserId)))
-        .limit(1);
+      const currentMembership = await projectsRepository.getProjectMembership(
+        projectId,
+        currentUserId
+      );
 
       if (!currentMembership || currentMembership.role !== 'owner') {
         throw new ForbiddenError('Owner access required to add members');
       }
 
       // Get project to check org
-      const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+      const project = await projectsRepository.getProjectById(projectId);
       if (!project) {
         throw new NotFoundError('Project not found');
       }
 
       // Verify target user is in org
-      const [targetOrgMembership] = await db
-        .select()
-        .from(userOrganizations)
-        .where(
-          and(
-            eq(userOrganizations.userId, targetUserId),
-            eq(userOrganizations.organizationId, project.organizationId)
-          )
-        )
-        .limit(1);
+      const targetOrgMembership = await projectsRepository.getOrgMembership(
+        targetUserId,
+        project.organizationId
+      );
 
       if (!targetOrgMembership) {
         throw new ForbiddenError('User must be a member of the organization');
       }
 
       // Check for existing membership
-      const [existing] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, targetUserId)))
-        .limit(1);
+      const existing = await projectsRepository.getProjectMembership(projectId, targetUserId);
 
       if (existing) {
         throw new ConflictError('User is already a member');
       }
 
-      const [newMember] = await db
-        .insert(projectMemberships)
-        .values({ projectId, userId: targetUserId, role })
-        .returning();
+      const newMember = await projectsRepository.addProjectMember(projectId, targetUserId, role);
 
       logger.info('Project member added', { projectId, userId: targetUserId, role, addedBy: currentUserId });
       res.status(201).json({ success: true, data: newMember });
@@ -392,21 +311,16 @@ router.patch(
       const { id: projectId, memberId } = req.params;
       const { role } = req.body;
 
-      const [currentMembership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, currentUserId)))
-        .limit(1);
+      const currentMembership = await projectsRepository.getProjectMembership(
+        projectId,
+        currentUserId
+      );
 
       if (!currentMembership || currentMembership.role !== 'owner') {
         throw new ForbiddenError('Owner access required');
       }
 
-      const [updated] = await db
-        .update(projectMemberships)
-        .set({ role })
-        .where(and(eq(projectMemberships.id, memberId), eq(projectMemberships.projectId, projectId)))
-        .returning();
+      const updated = await projectsRepository.updateProjectMemberRole(memberId, projectId, role);
 
       if (!updated) {
         throw new NotFoundError('Member not found');
@@ -428,21 +342,19 @@ router.delete(
       const currentUserId = getRequiredUserId(req);
       const { id: projectId, memberId } = req.params;
 
-      const [currentMembership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.projectId, projectId), eq(projectMemberships.userId, currentUserId)))
-        .limit(1);
+      const currentMembership = await projectsRepository.getProjectMembership(
+        projectId,
+        currentUserId
+      );
 
       if (!currentMembership || currentMembership.role !== 'owner') {
         throw new ForbiddenError('Owner access required to remove members');
       }
 
-      const [targetMembership] = await db
-        .select()
-        .from(projectMemberships)
-        .where(and(eq(projectMemberships.id, memberId), eq(projectMemberships.projectId, projectId)))
-        .limit(1);
+      const targetMembership = await projectsRepository.getProjectMembershipById(
+        memberId,
+        projectId
+      );
 
       if (!targetMembership) {
         throw new NotFoundError('Member not found');
@@ -451,9 +363,7 @@ router.delete(
         throw new ForbiddenError('Cannot remove yourself from the project');
       }
 
-      await db
-        .delete(projectMemberships)
-        .where(and(eq(projectMemberships.id, memberId), eq(projectMemberships.projectId, projectId)));
+      await projectsRepository.deleteProjectMember(memberId, projectId);
       logger.info('Project member removed', { projectId, memberId, removedBy: currentUserId });
       res.json({ success: true, message: 'Member removed' });
     },
