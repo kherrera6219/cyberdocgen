@@ -126,7 +126,7 @@ jobs:
       # Always publish immutable sha-<short> and semver tags; never publish unverified :latest
       - name: Extract Docker metadata (immutable tags & OCI labels)
         id: meta
-        uses: docker/metadata-action@v5.6.1 # dependabot-managed
+        uses: docker/metadata-action@v6.2.0 # dependabot-managed
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
