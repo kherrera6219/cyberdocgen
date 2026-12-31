@@ -13,7 +13,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9%20Strict-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![PostgreSQL](https://img.shields.io/badge/Schema-76%20Tables%20%7C%20194%20Indexes%20%7C%2025--Table%20RLS-4169E1?logo=postgresql&logoColor=white)](docs/ARCHITECTURE.md)
 [![AI Engine](https://img.shields.io/badge/AI-Gemini%202.5%20%7C%20GPT--5.4%20%7C%20Claude%204.6-blueviolet)](#ai--llm-integration)
-[![Tests](https://img.shields.io/badge/Tests-1%2C676%2B%20Unit%20%7C%2014%20WCAG%20AA%20%7C%20E2E-brightgreen)](#validation--quality-gates)
+[![Tests](https://img.shields.io/badge/Tests-1%2C760%20Unit%20%7C%2014%20WCAG%20AA%20%7C%2019%20E2E-brightgreen)](#validation--quality-gates)
 [![Security](https://img.shields.io/badge/Critical%20CVEs-0-success)](SECURITY.md)
 [![NIST OSCAL](https://img.shields.io/badge/NIST-OSCAL%201.1-orange)](#1-oscal-11-machine-readable-export-engine)
 [![License: PolyForm NC 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
@@ -35,7 +35,7 @@
 | **Database & Schema Parity** | **76** PostgreSQL tables, **194** indexes — **100% parity** across embedded PGlite WASM & PostgreSQL 16+ (`npm run db:validate-parity`) |
 | **Multi-Tenant Security** | **25-table** PostgreSQL Row-Level Security (RLS), fail-closed RBAC & org scoping, immutable `audit_logs` trigger + SHA-256/HMAC chain |
 | **Supply Chain & AppSec** | **0 Critical CVEs**, DNS-pinned IPv4/IPv6 SSRF protection (`ipaddr.js`), linear ReDoS-safe AI guardrails, non-root UID `10001` containers |
-| **Quality & Accessibility** | **1,715** Vitest unit/integration tests (**187** suites) + **14/14** WCAG 2.1 AA (`axe-core`) tests + Playwright E2E + bundle-size budgets |
+| **Quality & Accessibility** | **1,760** Vitest unit/integration tests (**191** suites; V8 ratchet `54/54/44/53%`) + **14/14** WCAG 2.1 AA (`axe-core`) + **19/19** Playwright E2E + bundle-size budgets |
 | **AI Model Catalog** | Google (`gemini-2.5-pro` / `gemini-2.5-flash`), OpenAI (`gpt-5.4` / `gpt-5-mini`), Anthropic (`claude-sonnet-4-6` / `claude-opus-4-6`) |
 
 ---
@@ -63,7 +63,7 @@
 <br/><br/>
 
 ### Real-Time Document Workspace & Multi-Framework Authoring
-*Audit-ready policy authoring, version control, real binary PDF export (`pdf-lib`), and multi-model AI synthesis across SOC 2, ISO 27001, FedRAMP, and NIST.*
+*Audit-ready policy authoring, version control, native binary PDF (`pdf-lib`) & Word (`.docx`) export, and multi-model AI synthesis across SOC 2, ISO 27001, FedRAMP, and NIST.*
 <img src="docs/screenshots/documents_workspace.png" alt="Document Workspace" width="95%" />
 
 <br/><br/>
@@ -148,7 +148,7 @@ Run it **local-first** as a self-contained Windows Electron desktop application 
 
 ### Multi-Framework Documentation Engine
 - Synchronous deterministic template generation (`POST /api/documents/from-template`), cancellable asynchronous multi-document AI batch generation (`POST /api/documents/generate` / `POST /api/generation-jobs` with shared `AbortController` cancellation), and framework spreadsheet autofill (`/api/frameworks/spreadsheet-templates`, `/api/frameworks/autofill`, `/api/frameworks/template-data`).
-- Framework-aligned policy templates across **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5** with atomic version numbering, diff comparison, approvals, real binary PDF export (`pdf-lib`), and policy acknowledgments.
+- Framework-aligned policy templates across **ISO 27001:2022**, **SOC 2 Type II**, **FedRAMP Moderate & High**, and **NIST SP 800-53 Rev. 5** with atomic version numbering, diff comparison, approvals, native binary PDF (`pdf-lib`) & Word (`.docx`) export, and policy acknowledgments.
 
 ### Gated Customer Trust Center Portal
 - Organization-scoped compliance portal serving approved, non-deleted policies with HMAC-signed buyer NDAs, continuous download audit ledger, and dynamic per-buyer **PDF watermarking** (`pdfSecurityService` watermark overlays; native AES-256 PDF password encryption is not applied by `pdf-lib`).
@@ -234,7 +234,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical arch
 | **Desktop Packaging** | Electron `45.8.x` + `electron-builder` | Native Windows desktop installer (`dist/release/CyberDocGen-Setup-2.4.0.exe`) |
 | **AI Providers** | `@google/genai`, `openai`, `@anthropic-ai/sdk` | Multi-model orchestration with linear fail-closed PII/secret guardrails |
 | **Observability** | OpenTelemetry OTLP + `prom-client` + Sentry `10.54.0` | Distributed tracing, `/metrics` Prometheus scrape, error tracking & Web Vitals RUM |
-| **Testing** | Vitest `4.1.x` + Playwright `1.57.x` + `axe-core` | 1,676+ unit/integration, 14 a11y, bundle-size, schema parity & E2E verification |
+| **Testing** | Vitest `4.1.x` + Playwright `1.57.x` + `axe-core` | 1,760 unit/integration (191 suites), 14 a11y, 19 Playwright E2E, bundle-size & schema parity gates |
 
 ---
 
@@ -377,11 +377,11 @@ All quality gates run locally and in GitHub Actions (`.github/workflows/ci.yml`)
 npm run check               # Strict TypeScript check (noImplicitAny: true across app + tsconfig.electron.json)
 npm run lint                # ESLint 9 + eslint-plugin-security
 npm run db:validate-parity  # Strict Drizzle <-> Postgres/PGlite migration parity gate (76 tables, 194 indexes)
-npm run test:coverage       # Vitest 1,715 unit/integration tests (187 files) with V8 coverage ratchet (0 .pgdata pollution)
+npm run test:coverage       # Vitest 1,760 unit/integration tests (191 files) with V8 54/54/44/53% ratchet (0 .pgdata pollution)
 npm run test:a11y           # WCAG 2.1 AA accessibility suite (14/14 axe-core tests)
 npm run test:ui-semantics   # Static semantic link & route integrity check
 npm run test:size           # Production build + frontend bundle size budget enforcement
-npm run test:e2e            # Playwright end-to-end suite
+npm run test:e2e            # Playwright end-to-end suite (19/19 Chromium E2E tests)
 npm run build               # Production Vite client + esbuild server & CJS Electron bundles
 npm run build:win           # Windows NSIS installer build via electron-builder
 ```

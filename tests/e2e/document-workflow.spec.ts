@@ -41,6 +41,22 @@ async function mockAuthenticatedDocumentSession(page: Page) {
     fedramp: [],
   };
 
+  const evidenceMappings: Array<{
+    id: string;
+    evidenceId: string;
+    framework: string;
+    controlId: string;
+    organizationId: string;
+  }> = [
+    {
+      id: "map-cc11-1",
+      evidenceId: "ev-linked-1",
+      framework: "soc2",
+      controlId: "CC1.1",
+      organizationId: "org-1",
+    },
+  ];
+
   await page.route("**/api/config", async (route) => {
     await route.fulfill({
       status: 200,
@@ -103,7 +119,7 @@ async function mockAuthenticatedDocumentSession(page: Page) {
     });
   });
 
-  await page.route("**/api/notifications*", async (route) => {
+  await page.route("**/api/notifications**", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -111,7 +127,7 @@ async function mockAuthenticatedDocumentSession(page: Page) {
     });
   });
 
-  await page.route("**/api/frameworks/*/control-statuses*", async (route) => {
+  await page.route(/\/api\/frameworks\/[^/]+\/control-statuses(?:\/.*|\?.*)?$/, async (route) => {
     const url = route.request().url();
     const method = route.request().method();
     const fwMatch = url.match(/\/api\/frameworks\/(soc2|nist|iso27001|fedramp)\/control-statuses/);
@@ -154,7 +170,59 @@ async function mockAuthenticatedDocumentSession(page: Page) {
     });
   });
 
-  await page.route("**/api/evidence?framework=*", async (route) => {
+  await page.route("**/api/evidence/mappings*", async (route) => {
+    const method = route.request().method();
+    if (method === "POST") {
+      const body = route.request().postDataJSON() as {
+        evidenceId: string;
+        framework: string;
+        controlId: string;
+        organizationId?: string;
+      };
+      const created = {
+        id: `map-${evidenceMappings.length + 1}`,
+        evidenceId: body.evidenceId,
+        framework: body.framework,
+        controlId: body.controlId,
+        organizationId: body.organizationId ?? "org-1",
+      };
+      evidenceMappings.push(created);
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true, data: created }),
+      });
+      return;
+    }
+
+    if (method === "DELETE") {
+      const url = route.request().url();
+      const id = decodeURIComponent(url.split("/").pop() ?? "");
+      const idx = evidenceMappings.findIndex((m) => m.id === id);
+      if (idx !== -1) {
+        evidenceMappings.splice(idx, 1);
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true }),
+      });
+      return;
+    }
+
+    const urlObj = new URL(route.request().url());
+    const fw = urlObj.searchParams.get("framework");
+    const filtered = fw
+      ? evidenceMappings.filter((m) => m.framework === fw)
+      : evidenceMappings;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(filtered),
+    });
+  });
+
+  await page.route(/\/api\/evidence(?:\?.*)?$/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -185,14 +253,6 @@ async function mockAuthenticatedDocumentSession(page: Page) {
       }),
     });
   });
-
-  await page.route("**/api/evidence/*/controls", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ success: true }),
-    });
-  });
 }
 
 test.describe("Document Library Workflows", () => {
@@ -205,13 +265,13 @@ test.describe("Document Library Workflows", () => {
 
     await expect(page.getByRole("heading", { level: 1, name: /document library/i })).toBeVisible();
     await expect(page.getByText("Documents (2)")).toBeVisible();
-    await expect(page.getByText("Information Security Policy").first()).toBeVisible();
-    await expect(page.getByText("Access Control Procedure").first()).toBeVisible();
+    await expect(page.getByRole("row", { name: /Information Security Policy/i })).toBeVisible();
+    await expect(page.getByRole("row", { name: /Access Control Procedure/i })).toBeVisible();
 
     // Search filters visible documents
     await page.getByTestId("input-search-documents").fill("Information Security");
     await expect(page.getByText("Documents (1)")).toBeVisible();
-    await expect(page.getByText("Access Control Procedure")).toHaveCount(0);
+    await expect(page.getByRole("row", { name: /Access Control Procedure/i })).toHaveCount(0);
 
     // Clear search and filter by Draft status
     await page.getByTestId("input-search-documents").fill("");
@@ -220,7 +280,7 @@ test.describe("Document Library Workflows", () => {
     await page.getByTestId("select-status-filter").click();
     await page.getByRole("option", { name: /^draft$/i }).click();
     await expect(page.getByText("Documents (1)")).toBeVisible();
-    await expect(page.getByText("Access Control Procedure").first()).toBeVisible();
+    await expect(page.getByRole("row", { name: /Access Control Procedure/i })).toBeVisible();
 
     // Open New Document dialog
     await page.getByTestId("button-new-document").click();
@@ -283,11 +343,17 @@ test.describe("Unified Compliance Framework Pages", () => {
 
     const linkPromise = page.waitForRequest(
       (req) =>
-        req.url().includes("/api/evidence/ev-unlinked-2/controls") &&
+        req.url().includes("/api/evidence/mappings") &&
         req.method() === "POST",
     );
     await page.getByTestId("button-link-evidence-ev-unlinked-2").click();
-    await linkPromise;
+    const linkReq = await linkPromise;
+    expect(linkReq.postDataJSON()).toMatchObject({
+      evidenceId: "ev-unlinked-2",
+      framework: "soc2",
+      controlId: "CC1.1",
+    });
+    await expect(page.getByTestId("button-unlink-evidence-ev-unlinked-2")).toBeVisible();
   });
 
   test("NIST, ISO 27001, and FedRAMP framework pages render compliance trackers and filters", async ({

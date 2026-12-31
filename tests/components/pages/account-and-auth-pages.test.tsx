@@ -173,13 +173,18 @@ describe("Account and auth page coverage", () => {
         expect(toastMock).toHaveBeenCalledTimes(1);
       });
 
-      await user.click(screen.getByTestId("button-export-excel"));
+      await user.click(screen.getByTestId("button-export-docx"));
       await waitFor(() => {
         expect(toastMock).toHaveBeenCalledTimes(2);
       });
 
+      await user.click(screen.getByTestId("button-export-excel"));
+      await waitFor(() => {
+        expect(toastMock).toHaveBeenCalledTimes(3);
+      });
+
       expect(screen.getByTestId("button-export-json")).toBeInTheDocument();
-      expect(screen.queryByTestId("button-export-docx")).not.toBeInTheDocument();
+      expect(screen.getByTestId("button-export-docx")).toBeInTheDocument();
     } finally {
       fetchSpy.mockRestore();
       URL.createObjectURL = originalCreateObjectURL;

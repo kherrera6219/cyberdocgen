@@ -27,7 +27,7 @@ import { getUserFriendlyErrorMessage, parseApiErrorBody } from "@/lib/errorForma
 import { formatLocalDateTime } from "@/i18n";
 import type { Document } from "@shared/types/schema";
 
-type DocumentExportFormat = "pdf" | "json" | "html" | "md" | "txt";
+type DocumentExportFormat = "pdf" | "docx" | "json" | "html" | "md" | "txt";
 
 interface RecentExportRecord {
   id: string;
@@ -308,7 +308,7 @@ export default function ExportCenter() {
         <CardHeader className="p-4 sm:p-6">
           <CardTitle className="text-base sm:text-lg">Select Document to Export</CardTitle>
           <CardDescription className="text-xs sm:text-sm">
-            Choose a compliance document for PDF, HTML, Markdown, JSON, or Plain Text export
+            Choose a compliance document for PDF, Word (.docx), HTML, Markdown, JSON, or Plain Text export
           </CardDescription>
         </CardHeader>
         <CardContent className="p-4 sm:p-6 pt-0">
@@ -348,16 +348,16 @@ export default function ExportCenter() {
                 <FileText className="h-5 w-5 text-primary" />
               </div>
               <div>
-                <CardTitle className="text-base sm:text-lg">PDF Export</CardTitle>
+                <CardTitle className="text-base sm:text-lg">PDF & Word Export</CardTitle>
                 <CardDescription className="text-xs sm:text-sm">
-                  Export selected document as a PDF file
+                  Export selected document as binary PDF or Word (.docx)
                 </CardDescription>
               </div>
             </div>
           </CardHeader>
-          <CardContent className="p-4 sm:p-6 pt-0">
+          <CardContent className="p-4 sm:p-6 pt-0 flex gap-2">
             <Button
-              className="w-full"
+              className="flex-1"
               data-testid="button-export-pdf"
               disabled={isBusy}
               onClick={() => void handleDocumentExport("pdf")}
@@ -367,7 +367,21 @@ export default function ExportCenter() {
               ) : (
                 <Download className="h-4 w-4 mr-2" />
               )}
-              {exportingFormat === "pdf" ? "Exporting PDF..." : "Export to PDF"}
+              {exportingFormat === "pdf" ? "Exporting PDF..." : "Export PDF"}
+            </Button>
+            <Button
+              variant="outline"
+              className="flex-1"
+              data-testid="button-export-docx"
+              disabled={isBusy}
+              onClick={() => void handleDocumentExport("docx")}
+            >
+              {exportingFormat === "docx" ? (
+                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4 mr-2" />
+              )}
+              {exportingFormat === "docx" ? "Exporting Word..." : "Word (.docx)"}
             </Button>
           </CardContent>
         </Card>

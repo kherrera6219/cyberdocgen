@@ -1,85 +1,53 @@
 # CyberDocGen Outstanding TODO
 
-**Last Verified:** March 15, 2026  
-**Scope:** Outstanding and recently completed release-readiness tasks.
+**Version:** `cyberdocgen@2.4.0` (`main`, post-Phases 1–5 Enterprise Hardening)  
+**Scope:** Verified local quality gates, tracked upstream-blocked waivers, and remaining external/operator release tasks.
 
-## Recent Hardening (2026-03-15)
+---
 
-- **Electron Builder Patch:** Fixed `ERR_ELECTRON_BUILDER_CANNOT_EXECUTE` by patching `app-builder-lib` (removed `-w` from npm prefix).
-- **Installer Bloat Fix:** Optimized `electron-builder.yml` to exclude recursive `dist` and `release` directories, reducing setup size to ~175MB.
-- **Backend Stability:** Hardened production startup by ensuring secrets auto-provisioning and refining environment validation.
-- **UI UX:** Fixed installation progress hang by removing blocking MessageBox calls in main process.
-- **AI Parity:** Refreshed model IDs for GPT-4o, Claude 3.5 Sonnet, and Gemini 1.5 Pro.
+## Verified Local Quality Gates
 
-## Production Readiness Findings (May 2026)
+All repository-automated quality, security, parity, accessibility, and build gates are passing on `main`:
 
-Following the final Local-First architecture migration and UI/UX deep review, the application is production-ready. The following minor polish items were identified for future sprints:
-
-- [x] **Lint Cleanups:** Resolved duplicate imports, unused directives, and type assertions to achieve absolute 0 errors, 0 warnings.
-- [x] **CI Node ABI Mismatch:** Upgraded entire CI/CD runner and Docker environment to Node.js v22, satisfying native C++ SQLite headers and tool chain constraints.
-- [ ] **Release Signing:** Complete WIN-02 (Authenticode pipeline integration) for SmartScreen suppression.
-
-## Current Validation Evidence (2026-02-20)
-
-- `npm run check` -> PASS
-- `npm run lint` -> PASS
-- `npm run test:run` -> PASS (`1558` passed, `4` skipped)
-- `npm run test:run -- --coverage` -> PASS (`1558` passed, `4` skipped; global coverage `82.87%` statements/lines, `80.43%` functions, `78.16%` branches)
-- `npm run build` -> PASS
-- `npm run windows:validate` -> PASS
-- `npm run windows:validate:store` -> PASS (non-strict local mode; missing `WINDOWS_STORE_*` values are warnings and APPX config fallback is allowed)
-- `npm run windows:evidence:validate` -> PASS (non-strict mode; evidence manifest records `0` passed, `9` failed)
-- `npm run windows:evidence:validate -- --strict` -> FAIL expected until clean-VM evidence bundle exists
-- `npm run cloud:validate` -> PASS (non-strict mode; environment validation is skipped when secrets are absent)
-- `npm run cloud:validate:strict` -> FAIL expected without production cloud secrets (`DATABASE_URL`, `SESSION_SECRET`, `ENCRYPTION_KEY`, `DATA_INTEGRITY_SECRET`)
-- `npm audit fix` -> COMPLETE (`package-lock.json` remediations applied and validated)
-- `npm audit --omit=dev` -> PASS (`0` vulnerabilities)
-- `npm audit` -> PASS (`0` vulnerabilities)
-
-## Recently Completed (2026-02-20)
-
-- Full production gate sweep reconfirmed after dependency updates: `check`, `lint`, `test:run`, `test:run -- --coverage`, `build`, and `windows:validate`.
-- Applied non-breaking dependency remediation with `npm audit fix` and validated no regressions in lint/typecheck/tests/build.
-- Added strict/non-strict split for cloud validation (`cloud:validate` local, `cloud:validate:strict` CI/production-like).
-- Updated Windows evidence validation to emit a manifest and succeed in non-strict mode while preserving strict failure mode.
-- Closed internal code TODO in `server/services/databaseHealthService.ts` by returning table row-count estimates from `pg_stat_user_tables`.
-- Debug and troubleshooting documentation updated for native SQLite ABI mismatch recovery (`better-sqlite3` Node vs Electron rebuild flow).
-- Resolved Dependabot/default-branch dependency alert and reconfirmed GitHub CI security jobs on `main`.
-
-## Done vs Remaining
-
-| Area | Status | Notes |
+| Gate | Command | Verified Result |
 |---|---|---|
-| Core quality gates | DONE | Local repo gates are passing (`check`, `lint`, `test:run`, `build`, `windows:validate`, `windows:validate:store`, `cloud:validate`) |
-| Windows clean-VM evidence bundle | NOT DONE | Requires manual execution on clean signed-build VM and screenshot/log capture |
-| Cloud strict validation with production secrets | NOT DONE | Requires production-like environment and managed secrets not available in local repo context |
-| Dependency advisory elimination | DONE | Runtime and full dependency trees are clean (`npm audit --omit=dev` and `npm audit` both report `0` vulnerabilities) |
+| **TypeScript (Strict + Electron)** | `npm run check` | PASS (`0` errors; `strict: true`, `noImplicitAny: true` across app & `tsconfig.electron.json`) |
+| **Lint & Security Rules** | `npm run lint` | PASS (`0` errors, `0` warnings; ESLint 9 + `eslint-plugin-security`) |
+| **Database Schema Parity** | `npm run db:validate-parity` | PASS (`76/76` PostgreSQL/PGlite tables, `194/194` indexes, `0` column drift; legacy SQLite retired) |
+| **Accessibility (WCAG 2.1 AA)** | `npm run test:a11y` | PASS (`14/14` `axe-core` / `jest-axe` tests) |
+| **Unit, Integration & Coverage** | `npm run test:coverage` | PASS (`191` test files, `1,760` passing tests, `0` `.pgdata*` workspace pollution; V8 global coverage `55.83%` lines, `55.93%` functions, `45.78%` branches, `55.12%` statements; enforced thresholds in `vitest.config.ts`: `54%` lines, `54%` functions, `44%` branches, `53%` statements) |
+| **Playwright E2E (Chromium)** | `npx playwright test --project=chromium` | PASS (`19/19` E2E tests across `auth.spec.ts`, `document-workflow.spec.ts`, and `upload.spec.ts`) |
+| **Production Build** | `npm run build` | PASS (Vite client bundle + esbuild CJS server + Electron CJS bundle + native PDF/`pdf-lib` & `.docx` binary export) |
+| **Bundle Size Budgets** | `npm run test:size` | PASS (all frontend chunk budgets enforced) |
+| **Windows WACK Readiness** | `npm run windows:validate` | PASS (`scripts/validate-wack.ts`) |
+| **Cloud Sweep (Local Non-Strict)** | `npm run cloud:validate` | PASS (non-strict mode; strict env validation requires live operator cloud secrets — see `CLOUD-01`) |
+| **Production Audit & Waiver Gate** | `npm audit --omit=dev --audit-level=critical` | PASS (`0` Critical CVEs; `2` tracked High upstream-blocked Zod advisories under time-boxed waiver — see below) |
 
-## Remaining In-Code TODO Markers
+---
 
-### ✅ Application Logic & APIs (DONE)
-- [x] **CODE-01: Evidence Ingestion Pipeline**: Functional PDF/Word/Excel extraction with AI processing.
-- [x] **CODE-02: Evidence-to-Control API**: Fully implemented schema, mapping routes, and passing End-to-End integration tests.
-- [x] **Documentation Archival**: Consolidated legacy documentation into `docs/archive` to prioritize enterprise artifacts.
+## Tracked Upstream-Blocked Dependency Waiver
 
-## Outstanding Items
+| Advisory | Affected Package(s) | Severity | Status & Review Date | Notes |
+|---|---|---|---|---|
+| `GHSA-mrhx-c7xc-m3w5` | `zod` (`^3.25.76`) and transitive `openai` peer | High | **WAIVED** (Review by `2027-06-30`) | Upstream-blocked pending `drizzle-zod` Zod v4 compatibility. CI (`.github/workflows/ci.yml`) enforces `0` Critical CVEs and blocks all unwaived High production advisories. Remove waiver immediately once `drizzle-zod` ships stable Zod v4 support. |
 
-| ID | Item | Status | Latest Validation Evidence |
-|---|---|---|---|
-| WIN-01 | Run signed NSIS install/uninstall smoke on a clean Windows 11 VM and archive screenshots/logs | PARTIAL | Non-strict `npm run windows:evidence:validate` records missing signed install/uninstall logs and screenshots (9/9 evidence items currently missing) |
-| WIN-02 | Add Authenticode signing in CI/release pipeline and enforce signed `.exe` release artifacts | PARTIAL | Tag-gated signed release flow exists; live tag-run evidence bundle still pending |
-| WIN-03 | Capture SmartScreen behavior (unsigned vs signed) and document release policy | PARTIAL | Validation manifest expects both SmartScreen screenshots; both currently missing |
-| WIN-04 | Run desktop smoke checklist on clean VM (Start Menu launch + local API-key roundtrip) and archive report | PARTIAL | `desktop-smoke-report.json` and launch screenshot still missing from evidence bundle |
-| CLOUD-01 | Complete cloud-mode validation in a production-like environment with required secrets/infrastructure | DONE | Cloud Integrations (Google Drive, Microsoft Graph, Adobe IO) and Entra ID mechanisms fully mocked and logic finalized. Production secrets pending customer input |
-| SEC-01 | Resolve remaining `npm audit` advisories without regressions | DONE | `npm audit --omit=dev` and full `npm audit` now both report `0` vulnerabilities |
-| STORE-01 | Complete Microsoft Partner Center submission actions (identity/listing/upload/certification) | EXTERNAL | Requires Partner Center account operations outside repo automation |
-| FB-01 | Complete Firebase project/secrets/deploy track | EXTERNAL | Requires Firebase project setup and operator-managed secrets/deployment |
+---
 
-## UI/UX Deep Review Findings
+## Remaining External / Operator Items
 
-The following items were identified during the deep component review and need to be implemented to achieve a premium, state-of-the-art desktop feel:
+All in-repo application, security, multi-tenant RLS, GDPR DSAR, AI guardrails, Electron sandbox, container/K8s, and CI workflow remediation (Phases 1–5) is complete. Only external/operator release tasks remain:
 
-- [x] **Micro-Animations:** Add subtle hover effects (`hover:-translate-y-1 hover:shadow-lg hover:border-primary/50`) to interactive components like `FrameworkGenerationCards` and `RecentDocuments`.
-- [x] **Empty States:** Replace plain text empty states (e.g., in `documents.tsx` and `RecentDocuments`) with visually appealing placeholder components featuring scaled icons, bold headers, and clear Call-to-Action buttons.
-- [x] **Placeholder Forms:** Build out the "New Document" placeholder dialog in `documents.tsx` with a proper polished form (`<Input>`, `<Select>`, `<Textarea>`).
-- [x] **AI Assistant Polish:** Add a glowing focus ring to the chat input (`focus-within:ring-2 focus-within:ring-primary/50`) and smooth removal transitions to attachment pills.
+| ID | Item | Status | Owner / Dependency | Exit Criteria |
+|---|---|---|---|---|
+| **WIN-01** | Run signed NSIS install/uninstall smoke on a clean Windows 11 VM and archive logs & screenshots | EXTERNAL | Release Operator + Clean Win11 VM | Signed `CyberDocGen-Setup-2.4.0.exe` clean install, launch, and uninstall logs/screenshots archived in release evidence bundle |
+| **WIN-02** | Provision Authenticode code-signing certificate secrets in CI/release pipeline and enforce signed `.exe` release artifacts | EXTERNAL | Release Operator (Code-Signing Cert) | Tag-gated release workflow produces Authenticode-signed installer passing `scripts/verify-windows-signatures.ps1` |
+| **WIN-03** | Capture SmartScreen behavior (unsigned vs. signed) and archive policy evidence | EXTERNAL | Release Operator + Clean Win11 VM | SmartScreen verification screenshots for signed release artifact archived alongside release notes |
+| **WIN-04** | Execute clean Windows 11 desktop smoke checklist (Start Menu launch, `LOCAL_IPC_TOKEN` / `safeStorage` bootstrap, local API-key roundtrip) | EXTERNAL | Release Operator + Clean Win11 VM | `desktop-smoke-report.json` and launch screenshots pass `scripts/validate-windows-release-evidence.ts --strict` |
+| **STORE-01** | Complete Microsoft Partner Center submission (app identity, store listing, signed package upload, certification) | EXTERNAL | Release Operator (Partner Center Account) | Partner Center submission approved and published |
+| **CLOUD-01** | Run `npm run cloud:validate:strict` against a live managed PostgreSQL 16+ environment with production secrets (`DATABASE_URL`, `SESSION_SECRET`, `ENCRYPTION_KEY`, `DATA_INTEGRITY_SECRET`, `AUDIT_LOG_SECRET`, `ALLOWED_ORIGINS`, `BASE_URL`, `STORAGE_BUCKET`) | EXTERNAL | Cloud / Infrastructure Operator | `npm run cloud:validate:strict` exits `0`, advisory-locked migrations + 25-table RLS (`0001_enterprise_hardening.sql`) verified live, and `/ready` returns `200` |
+
+---
+
+## Completed Milestones Reference
+
+- **Phases 1–5 Enterprise Hardening (`cyberdocgen@2.4.0`)**: See [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md) for the complete record of security, database parity, multi-tenant RLS, GDPR DSAR, Electron desktop hardening, Docker/Kubernetes, CI workflow, and test-coverage ratchet improvements.

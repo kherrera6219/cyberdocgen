@@ -9,12 +9,18 @@ import path from "path";
 const runCrossBrowser = process.env.PLAYWRIGHT_CROSS_BROWSER === "true";
 const runVisual = process.env.PLAYWRIGHT_VISUAL === "true";
 
-// Use an isolated temporary directory for E2E PGlite state so repeated runs
-// never leak state or pollute the repository root.
-const e2eLocalDataPath =
-  process.env.LOCAL_DATA_PATH ||
-  path.join(os.tmpdir(), "cyberdocgen-e2e-local");
-process.env.LOCAL_DATA_PATH = e2eLocalDataPath;
+// Use an isolated per-run temporary directory for E2E PGlite state so repeated
+// runs never leak state, never pollute the repository root, and never have
+// globalSetup delete an active PGlite database after webServer boots.
+const hasExternalDataPath = Boolean(process.env.LOCAL_DATA_PATH?.trim());
+const e2eLocalDataPath = hasExternalDataPath
+  ? path.resolve(process.env.LOCAL_DATA_PATH!.trim())
+  : path.join(os.tmpdir(), `cyberdocgen-e2e-${process.pid}-${Date.now()}`);
+
+if (!hasExternalDataPath) {
+  process.env.LOCAL_DATA_PATH = e2eLocalDataPath;
+  process.env.PLAYWRIGHT_E2E_MANAGED_DATA_PATH = e2eLocalDataPath;
+}
 
 const projects = [
   {
@@ -58,15 +64,15 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: process.env.CI ? 1 : undefined,
+  /* Cap parallel workers to avoid Vite dev cold-start contention; serialize on CI. */
+  workers: process.env.CI ? 1 : 4,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
   reporter: [["html", { open: "never" }], ["list"]],
   /* Global timeout settings to prevent hanging tests */
   timeout: 30 * 1000, // 30 seconds per test
   globalTimeout: 10 * 60 * 1000, // 10 minutes max for entire test run
   expect: {
-    timeout: 5000, // 5 seconds for expect assertions
+    timeout: 10000, // 10 seconds for expect assertions (accounts for Vite lazy chunk load)
     toHaveScreenshot: {
       maxDiffPixelRatio: 0.02,
       threshold: 0.2,
@@ -77,6 +83,8 @@ export default defineConfig({
   use: {
     /* Base URL to use in actions like `await page.goto('/')`. */
     baseURL: "http://localhost:5000",
+    /* Block /sw.js so PWA service worker cannot bypass Playwright route handlers */
+    serviceWorkers: "block",
     /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
     trace: "on-first-retry",
     /* Take screenshot on failure */
@@ -88,12 +96,22 @@ export default defineConfig({
 
   /* Run your local dev server before starting the tests */
   webServer: {
+    // Run in development mode (not NODE_ENV=test) so the Vite client bundle does not
+    // short-circuit useAuth() and real CSRF/auth middleware is exercised end-to-end,
+    // while explicitly disabling both local and dev admin auto-login bypasses.
     command:
-      "cross-env DEPLOYMENT_MODE=local LOCAL_AUTH_BYPASS=false LOCAL_SERVER=true NODE_ENV=test HOST=127.0.0.1 PORT=5000 LOCAL_PORT=5000 tsx server/index.ts",
+      "cross-env DEPLOYMENT_MODE=local LOCAL_AUTH_BYPASS=false ENABLE_DEV_ADMIN_BYPASS=false LOCAL_SERVER=true NODE_ENV=development HOST=127.0.0.1 PORT=5000 LOCAL_PORT=5000 tsx server/index.ts",
     env: {
       ...process.env,
+      NODE_ENV: "development",
+      DEPLOYMENT_MODE: "local",
+      LOCAL_AUTH_BYPASS: "false",
+      ENABLE_DEV_ADMIN_BYPASS: "false",
       LOCAL_SERVER: "true",
       LOCAL_DATA_PATH: e2eLocalDataPath,
+      RATE_LIMIT_AUTH: "100",
+      RATE_LIMIT_AUTH_IP: "200",
+      RATE_LIMIT_GENERAL: "5000",
     },
     url: "http://localhost:5000",
     reuseExistingServer: !process.env.CI,

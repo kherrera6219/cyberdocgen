@@ -13,7 +13,10 @@ export function useAuth() {
   const { data: user, isLoading, isFetching, status } = useQuery<User | null>({
     queryKey: ["/api/auth/user"],
     queryFn: async ({ signal }) => {
-      if (process.env.NODE_ENV === "test") {
+      const isVitestRuntime =
+        Boolean((globalThis as { __vitest_worker__?: unknown }).__vitest_worker__) ||
+        Boolean(import.meta.env?.VITEST);
+      if (isVitestRuntime) {
         return null;
       }
       try {
