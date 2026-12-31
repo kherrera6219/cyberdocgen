@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
 # Production multi-stage Dockerfile for CyberDocGen
 # Pin image digest for air-gapped / immutable enterprise releases:
-#   node:22.14.0-alpine@sha256:<verified-digest>
+#   node:22-alpine@sha256:<verified-digest>
 
 # -----------------------------------------------------------------------------
 # Stage 1: Builder
 # -----------------------------------------------------------------------------
-FROM node:22.14.0-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -29,9 +29,24 @@ ENV NODE_ENV=production \
 RUN npm run build
 
 # -----------------------------------------------------------------------------
-# Stage 2: Hardened Production Runtime
+# Stage 2: Production Dependencies
 # -----------------------------------------------------------------------------
-FROM node:22.14.0-alpine AS production
+FROM node:22-alpine AS prod-deps
+
+WORKDIR /app
+
+ENV NPM_CONFIG_CACHE=/tmp/.npm
+
+# Install production-only dependencies cleanly and purge npm cache
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts \
+    && npm cache clean --force \
+    && rm -rf /tmp/.npm
+
+# -----------------------------------------------------------------------------
+# Stage 3: Hardened Production Runtime
+# -----------------------------------------------------------------------------
+FROM node:22-alpine AS production
 
 WORKDIR /app
 
@@ -44,28 +59,31 @@ ENV NODE_ENV=production \
     LOCAL_SERVER=true \
     HOST=0.0.0.0 \
     PORT=5000 \
-    NPM_CONFIG_CACHE=/tmp/.npm \
     BUILD_SHA=$BUILD_SHA \
     APP_VERSION=$BUILD_REF
 
-# Create explicit non-root UID/GID 10001 aligned with Kubernetes securityContext
-# and prepare /app and writable npm cache directory before switching to non-root
-RUN addgroup -g 10001 -S appgroup \
+# Apply latest Alpine security patches, strip unused global package managers
+# (npm/corepack/yarn are never invoked at runtime), and create non-root UID/GID 10001
+# aligned with Kubernetes securityContext
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm \
+              /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm \
+              /usr/local/bin/npx \
+              /usr/local/bin/corepack \
+              /opt/yarn* \
+              /usr/local/bin/yarn* \
+    && addgroup -g 10001 -S appgroup \
     && adduser -u 10001 -S appuser -G appgroup \
     && chown 10001:10001 /app \
-    && mkdir -p /tmp/.npm \
-    && chown 10001:10001 /tmp/.npm \
     && chmod 1777 /tmp
 
-# Switch to non-root before installing dependencies to avoid a 100+ MB duplicate
-# layer from a post-install recursive chown -R
+# Switch to explicit non-root UID/GID 10001 before copying runtime artifacts
 USER 10001:10001
 
-# Install production-only dependencies as non-root UID/GID 10001
-COPY --chown=10001:10001 package*.json ./
-RUN npm ci --omit=dev --ignore-scripts \
-    && npm cache clean --force \
-    && rm -rf /tmp/.npm
+# Copy production-only dependencies and package manifest owned by UID/GID 10001
+COPY --from=prod-deps --chown=10001:10001 /app/package.json ./package.json
+COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
 
 # Copy complete dist artifact (dist/index.cjs, dist/public, dist/migrations/postgres,
 # dist/migrations/pglite, and any dist/server/* modules) owned by UID/GID 10001
