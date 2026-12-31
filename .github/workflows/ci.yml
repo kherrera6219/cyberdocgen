@@ -358,7 +358,8 @@ jobs:
 # ─────────────────────────────────────────────────────────────────────────────
   e2e:
     name: Playwright E2E
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 LTS for Playwright Chromium browser dependency compatibility
+    runs-on: ubuntu-24.04
     needs: [build]
     permissions:
       contents: read
@@ -395,6 +396,7 @@ jobs:
         with:
           name: playwright-report-${{ github.sha }}
           path: playwright-report/
+          if-no-files-found: ignore
           retention-days: 14
 
 # ─────────────────────────────────────────────────────────────────────────────

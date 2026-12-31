@@ -800,6 +800,21 @@ export const cloudIntegrationsRelations = relations(cloudIntegrations, ({ many }
   files: many(cloudFiles),
 }));
 
+export const cloudFilesRelations = relations(cloudFiles, ({ one }) => ({
+  integration: one(cloudIntegrations, {
+    fields: [cloudFiles.integrationId],
+    references: [cloudIntegrations.id],
+  }),
+  organization: one(organizations, {
+    fields: [cloudFiles.organizationId],
+    references: [organizations.id],
+  }),
+  snapshot: one(evidenceSnapshots, {
+    fields: [cloudFiles.snapshotId],
+    references: [evidenceSnapshots.id],
+  }),
+}));
+
 export const connectorConfigsRelations = relations(connectorConfigs, ({ one }) => ({
   integration: one(cloudIntegrations, {
     fields: [connectorConfigs.integrationId],

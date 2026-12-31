@@ -42,7 +42,7 @@ Please include:
 
 ## Implemented Security Controls & Attestation Boundaries
 
-This section documents the **actual, verified security controls** implemented in `cyberdocgen@2.4.0` (through Phase 4 Enterprise Hardening) as well as explicit boundaries where capabilities are not claimed.
+This section documents the **actual, verified security controls** implemented in `cyberdocgen@2.4.0` (through Phase 5 Enterprise Hardening) as well as explicit boundaries where capabilities are not claimed.
 
 ### Authentication, Sessions & Access Control
 - **Session Hardening:** PostgreSQL-backed sessions (`connect-pg-simple` sharing the managed `pg.Pool` in cloud mode), minimum 32-character `SESSION_SECRET` enforced at cloud startup, `httpOnly: true`, `secure: isProduction && !isLocalMode()`, and `sameSite: 'lax'` with explicit `req.session.save()` before OAuth/SSO redirects so Entra ID, Google Drive, OneDrive, and OIDC callbacks preserve session state without CSRF degradation. Session IDs regenerate (`req.session.regenerate()`) on enterprise login, MFA promotion, and OIDC/Entra ID callbacks; password reset/change revokes active sessions, and reset/verification tokens are stored as SHA-256 hashes (30-minute reset TTL).
@@ -59,7 +59,7 @@ This section documents the **actual, verified security controls** implemented in
 - **Explicit Attestation Boundaries (No Overstated Claims):**
   - **E-Signature Seals / HSM:** Default signature envelopes emit `SoftwareHMAC:` seals rather than hardware TPM 2.0 HSM attestations. Hardware-backed sealing and key storage require integrating an external HSM/KMS via the `HSM_PROVIDER` / `IKmsKeyStore` extension points.
   - **WebAuthn / Document Sign-Offs:** `POST /api/auditor-vault/sign` sets `verified: true` **only** after cryptographic verification against a supplied public key or registered `passkeyCredentials` record.
-  - **PDF Downloads & Exports:** `POST /api/export-document` generates valid binary PDF files via `pdf-lib` (and rejects unsupported binary formats rather than serving raw markdown under a binary MIME type). `pdfSecurityService` and Trust Center downloads apply dynamic per-buyer text watermarks ephemerally (`encryptionLevel: 'NONE_WATERMARK_ONLY'`, `passwordProtected: false`); native AES-256 PDF password encryption is **not** performed by `pdf-lib`.
+  - **PDF & Word (`.docx`) Exports:** `POST /api/export-document` generates valid binary PDF files via `pdf-lib` and native Office Open XML Word documents (`.docx`) via `docx`, rejecting unsupported formats with HTTP `400` rather than serving raw markdown under a binary MIME type. `pdfSecurityService` and Trust Center downloads apply dynamic per-buyer text watermarks ephemerally (`encryptionLevel: 'NONE_WATERMARK_ONLY'`, `passwordProtected: false`); native AES-256 PDF password encryption is **not** performed by `pdf-lib`.
   - **Standalone Auditor Vault (`.html`):** Exports a self-contained, XSS-escaped HTML package with a strict per-export nonce `<meta http-equiv="Content-Security-Policy">` and SHA-256 evidence digests. It is **not** an encrypted archive.
 
 ### Auditability, Privacy & AI Guardrails

@@ -152,7 +152,7 @@ Collection endpoints accept Zod-validated query parameters:
 | POST | `/api/documents/upload-and-extract` | Yes (org) | Extract company profile data from uploaded multipart file (`PDF`/`DOCX`/`TXT`, auth before Multer) or JSON `{ content }` via `companyDataExtractionService` |
 | GET | `/api/documents/acknowledgments` | Yes (org) | List policy acknowledgment histories |
 | POST | `/api/documents/:id/acknowledge` | Yes (org) | Cryptographically sign and seal policy acknowledgment envelope |
-| POST | `/api/export-document` | Yes | Export document as real binary PDF (`pdf-lib`), sanitized CSP-hardened HTML, Markdown, JSON, or plain text (`X-Content-Type-Options: nosniff`; unsupported binary formats rejected with `400`) |
+| POST | `/api/export-document` | Yes | Export document as native binary PDF (`pdf-lib`), native Office Open XML Word (`.docx` via `docx`), sanitized CSP-hardened HTML, Markdown, JSON, or plain text (`X-Content-Type-Options: nosniff`; unsupported formats rejected with `400`) |
 | POST | `/api/generate-document` | Yes (org) | Guardrail-enforced AI document synthesis respecting caller-validated `selectedModel` |
 
 ---

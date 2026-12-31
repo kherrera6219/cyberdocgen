@@ -61,19 +61,20 @@ npx vitest run tests/unit/postgresProvider.test.ts
 ## Current Verified Baseline & Coverage Ratchet
 
 ### Suite Baseline
-- **Unit, Integration & Component Suite**: **187 test files / 1,715 passing tests** (including Phase 2 theater-test rewrites against real production services and Phase 3–4 regression/strengthening tests for `PostgresDbProvider`, validation utilities, security headers, `POST /api/health/metrics` allowlisting, `digitalTwinService`, and frontend API contract alignment).
+- **Unit, Integration & Component Suite**: **191 test files / 1,760 passing tests** (including Phase 2 theater-test rewrites against real production services and Phases 3–5 regression/strengthening tests for `PostgresDbProvider`, validation utilities, security headers, `POST /api/health/metrics` allowlisting, `digitalTwinService`, admin routes, native PDF/`.docx` export routes, local loopback auth bypass, GDPR privacy/retention, and frontend API contract alignment).
 - **Accessibility Suite (`npm run test:a11y`)**: **14/14 WCAG 2.1 AA tests passing** (with clean `aria-label` coverage and zero rule-suppression hacks).
+- **Playwright End-to-End Suite (`npx playwright test --project=chromium`)**: **19/19 Chromium E2E tests passing** across `auth.spec.ts` (11), `document-workflow.spec.ts` (5), and `upload.spec.ts` (3).
 - **Schema Parity (`npm run db:validate-parity`)**: **76/76 tables** and **194/194 indexes** verified with **0 column drift** across PostgreSQL and PGlite migrations.
 
 ### Enforced V8 Coverage Thresholds (`vitest.config.ts`)
 Coverage is measured honestly across all application source files (`client/src/**/*.{ts,tsx}`, `server/**/*.{ts,tsx}`, `shared/**/*.{ts,tsx}`, excluding UI primitive wrappers, stories, and declarations) with an enforced ratchet:
 
-| Metric | Enforced Minimum (`vitest.config.ts`) |
-|---|---|
-| **Lines** | `50%` |
-| **Functions** | `52%` |
-| **Branches** | `42%` |
-| **Statements** | `50%` |
+| Metric | Verified Actual | Enforced Minimum (`vitest.config.ts`) |
+|---|---|---|
+| **Lines** | `55.83%` | `54%` |
+| **Functions** | `55.93%` | `54%` |
+| **Branches** | `45.78%` | `44%` |
+| **Statements** | `55.12%` | `53%` |
 
 Use `npm run test:coverage:hotspots` to inspect the highest-impact uncovered files when raising the ratchet incrementally.
 

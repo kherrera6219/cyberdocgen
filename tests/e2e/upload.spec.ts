@@ -66,11 +66,19 @@ async function mockAuthenticatedUploadSession(page: Page) {
     });
   });
 
-  await page.route("**/api/notifications*", async (route) => {
+  await page.route("**/api/notifications**", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ notifications: [], unreadCount: 0 }),
+    });
+  });
+
+  await page.route("**/api/documents*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([]),
     });
   });
 
@@ -191,15 +199,21 @@ test.describe("Evidence Ingestion & File Upload Workflows", () => {
     await expect(page.getByTestId("text-page-title")).toHaveText("Evidence Ingestion");
     await expect(page.getByText("Select a snapshot above to enable upload.")).toBeVisible();
 
+    const categoryCombobox = page.getByRole("combobox").nth(1);
+    const webImportButton = page.getByRole("button", { name: /web import/i });
     const fileInput = page.locator("input[type='file']");
-    await expect(fileInput).toBeDisabled();
+
+    // Upload controls are gated until an audit snapshot is selected
+    await expect(categoryCombobox).toBeDisabled();
+    await expect(webImportButton).toBeDisabled();
 
     // Select an audit snapshot from SnapshotManager
     await page.getByRole("combobox").first().click();
     await page.getByRole("option", { name: /Q4 2026 SOC 2 Audit/i }).click();
 
     await expect(page.getByText("Select a snapshot above to enable upload.")).toHaveCount(0);
-    await expect(fileInput).toBeEnabled();
+    await expect(categoryCombobox).toBeEnabled();
+    await expect(webImportButton).toBeEnabled();
 
     // Upload a PDF file through the dropzone file input and verify backend POST payload
     const uploadRequestPromise = page.waitForRequest(
@@ -224,7 +238,7 @@ test.describe("Evidence Ingestion & File Upload Workflows", () => {
 
     await expect(page.getByText("Upload Queue")).toBeVisible();
     await expect(page.getByText("audit-evidence.pdf")).toBeVisible();
-    await expect(page.getByText("Ready")).toBeVisible();
+    await expect(page.getByText("Ready", { exact: true })).toBeVisible();
   });
 });
 
@@ -248,7 +262,7 @@ test.describe("Cloud Storage & Connectors Hub", () => {
     await page.goto("/connectors");
 
     await expect(page.getByRole("heading", { level: 1, name: /connectors hub/i })).toBeVisible();
-    const newConnectorButton = page.getByRole("button", { name: /new connector/i });
+    const newConnectorButton = page.getByRole("button", { name: /^new connector$/i });
     await expect(newConnectorButton).toBeDisabled();
 
     // Select snapshot to unlock connector creation
@@ -257,12 +271,12 @@ test.describe("Cloud Storage & Connectors Hub", () => {
     await expect(newConnectorButton).toBeEnabled();
 
     await newConnectorButton.click();
-    await page.getByPlaceholder(/sharepoint|connector|name/i).first().fill("Security SharePoint");
+    await page.getByPlaceholder(/engineering jira board/i).fill("Security SharePoint");
 
     const createRequestPromise = page.waitForRequest(
       (req) => req.url().includes("/api/connectors") && req.method() === "POST",
     );
-    await page.getByRole("button", { name: /create|save/i }).last().click();
+    await page.getByRole("button", { name: /^create$/i }).click();
     await createRequestPromise;
 
     await expect(page.getByText("Security SharePoint")).toBeVisible();

@@ -114,6 +114,15 @@ async function mockFullAuthAndDashboardLifecycle(page: Page) {
     });
   });
 
+  await page.route("**/api/auth/enterprise/logout", async (route) => {
+    authenticatedUser = null;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true }),
+    });
+  });
+
   await page.route("**/api/logout", async (route) => {
     authenticatedUser = null;
     await route.fulfill({
@@ -156,7 +165,7 @@ async function mockFullAuthAndDashboardLifecycle(page: Page) {
     });
   });
 
-  await page.route("**/api/notifications*", async (route) => {
+  await page.route("**/api/notifications**", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -263,16 +272,17 @@ test.describe("Protected Routes & Unauthenticated Enforcement", () => {
     for (const routePath of protectedRoutes) {
       await page.goto(routePath);
 
+      // Wait for the public fallback / redirect UI to finish mounting before asserting
+      const publicFallback = page
+        .locator("input[name='identifier']")
+        .or(page.getByTestId("button-go-home"))
+        .or(page.getByTestId("button-get-started"));
+      await expect(publicFallback.first()).toBeVisible({ timeout: 10000 });
+
       // Authenticated navigation shell and protected page titles must never appear
       await expect(page.getByTestId("button-user-menu")).toHaveCount(0);
       await expect(page.getByRole("heading", { name: /document library/i })).toHaveCount(0);
       await expect(page.getByRole("heading", { name: /admin settings/i })).toHaveCount(0);
-
-      // Must present an actionable path back to public entry/login (never silently render protected content)
-      const hasLoginForm = (await page.locator("input[name='identifier']").count()) > 0;
-      const hasReturnHome = (await page.getByTestId("button-go-home").count()) > 0;
-      const hasGetStarted = (await page.getByTestId("button-get-started").count()) > 0;
-      expect(hasLoginForm || hasReturnHome || hasGetStarted).toBe(true);
     }
   });
 });
