@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -190,7 +190,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -262,7 +262,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -287,7 +287,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -323,7 +323,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -367,7 +367,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
@@ -413,7 +413,7 @@ jobs:
       - uses: actions/checkout@v4.2.2 # dependabot-managed
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4.1.0 # dependabot-managed
+        uses: actions/setup-node@v7.2.0 # dependabot-managed
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
