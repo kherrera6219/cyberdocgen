@@ -31,7 +31,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Setup Node.js
         uses: actions/setup-node@v4.1.0 # dependabot-managed
@@ -111,7 +111,7 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4.2.2 # dependabot-managed
+      - uses: actions/checkout@v7.0.1 # dependabot-managed
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3.7.1 # dependabot-managed
