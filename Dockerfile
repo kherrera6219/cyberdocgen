@@ -6,7 +6,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Builder
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -31,7 +31,7 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 # Stage 2: Production Dependencies
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS prod-deps
+FROM node:26-alpine AS prod-deps
 
 WORKDIR /app
 
@@ -46,7 +46,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 # -----------------------------------------------------------------------------
 # Stage 3: Hardened Production Runtime
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS production
+FROM node:26-alpine AS production
 
 WORKDIR /app
 
