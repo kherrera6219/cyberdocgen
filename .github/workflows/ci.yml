@@ -95,7 +95,7 @@ jobs:
 
       - name: Upload coverage report
         if: always()
-        uses: codecov/codecov-action@v4.6.0 # dependabot-managed
+        uses: codecov/codecov-action@v7.2.0 # dependabot-managed
         with:
           fail_ci_if_error: false
         continue-on-error: true
